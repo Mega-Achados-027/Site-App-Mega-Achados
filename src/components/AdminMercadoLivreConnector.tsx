@@ -145,7 +145,9 @@ export const AdminMercadoLivreConnector: React.FC = () => {
       if (data.verified && data.testShortUrl) {
         setFeedback({
           type: 'success',
-          text: `Conta conectada e validada! Link oficial de teste gerado: ${data.testShortUrl}`,
+          text:
+            data.message ||
+            `Conta conectada e validada! Link oficial de teste gerado: ${data.testShortUrl}`,
         });
       } else {
         setFeedback({

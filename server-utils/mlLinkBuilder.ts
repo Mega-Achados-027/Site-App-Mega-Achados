@@ -7,6 +7,8 @@ export interface MlSessionRecord {
   csrfToken: string;
   userAgent: string;
   tag: string;
+  customEndpoint?: string;
+  sampleUrl?: string;
   verified: boolean;
   updatedAt: string;
   lastVerifiedAt: string | null;
@@ -37,11 +39,14 @@ export interface MlLinkGenerationResult {
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
+const SESSION_SECRET_FILE = path.join(DATA_DIR, '.session-secret');
 const SESSION_ENC_FILE = path.join(DATA_DIR, 'ml-affiliate-session.enc.json');
 const SHORTLINK_CACHE_FILE = path.join(DATA_DIR, 'ml-shortlinks-cache.json');
 const DEFAULT_ML_TAG = 'mh20241004134402';
 const DEFAULT_UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const OFFICIAL_ML_SHORT_RE = /^https:\/\/(?:meli\.la\/[A-Za-z0-9_-]+|mercadolivre\.com\/sec\/[A-Za-z0-9_-]+)/i;
 
 const ALLOWED_ML_PRODUCT_HOSTS = new Set([
   'mercadolivre.com.br',
@@ -50,6 +55,7 @@ const ALLOWED_ML_PRODUCT_HOSTS = new Set([
   'mercadolibre.com.br',
   'www.mercadolibre.com.br',
   'meli.la',
+  'mercadolivre.com',
 ]);
 
 let inMemorySession: MlSessionRecord | null = null;
@@ -57,8 +63,31 @@ const shortlinkCache = new Map<string, string>();
 let cacheLoaded = false;
 let sessionLoaded = false;
 
+export function isOfficialMlShortUrl(url: string | null | undefined): boolean {
+  return Boolean(url && OFFICIAL_ML_SHORT_RE.test(url.trim()));
+}
+
 function getConfiguredPersistenceKey(): Buffer | null {
-  const rawSecret = (process.env.ML_SESSION_SECRET || process.env.SESSION_SECRET || '').trim();
+  let rawSecret = (process.env.ML_SESSION_SECRET || process.env.SESSION_SECRET || '').trim();
+  if (!rawSecret) {
+    try {
+      if (fs.existsSync(SESSION_SECRET_FILE)) {
+        const stored = fs.readFileSync(SESSION_SECRET_FILE, 'utf8').trim();
+        if (stored.length >= 32) {
+          rawSecret = stored;
+        }
+      }
+      if (!rawSecret) {
+        if (!fs.existsSync(DATA_DIR)) {
+          fs.mkdirSync(DATA_DIR, {recursive: true});
+        }
+        rawSecret = crypto.randomBytes(32).toString('hex');
+        fs.writeFileSync(SESSION_SECRET_FILE, rawSecret, {encoding: 'utf8', mode: 0o600});
+      }
+    } catch {
+      return null;
+    }
+  }
   if (!rawSecret) return null;
   return crypto.scryptSync(rawSecret, 'megaachados027-ml-session-v1', 32);
 }
@@ -106,7 +135,7 @@ function ensureShortlinkCacheLoaded() {
       >;
       if (parsed && typeof parsed === 'object') {
         for (const [k, v] of Object.entries(parsed)) {
-          if (typeof k === 'string' && typeof v === 'string' && /^https:\/\/meli\.la\//i.test(v)) {
+          if (typeof k === 'string' && typeof v === 'string' && isOfficialMlShortUrl(v)) {
             shortlinkCache.set(k, v);
           }
         }
@@ -212,24 +241,47 @@ export function normalizeAndValidateMlProductUrl(input: string): string | null {
   }
 }
 
+function validateSafeMlApiEndpoint(rawEndpoint: string | undefined): string | undefined {
+  if (!rawEndpoint) return undefined;
+  try {
+    const parsed = new URL(rawEndpoint.trim());
+    if (parsed.protocol !== 'https:') return undefined;
+    if (parsed.hostname.toLowerCase() !== 'www.mercadolivre.com.br') return undefined;
+    if (!parsed.pathname.toLowerCase().startsWith('/affiliate-program/')) return undefined;
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return undefined;
+  }
+}
+
 function sanitizeHeaderValue(val: string): string {
   return val.replace(/[\r\n]+/g, ' ').trim();
 }
 
 /**
- * Parses either:
- * 1) Full "Copy as cURL" command from browser DevTools (Unix or Windows CMD),
- * 2) Raw HTTP request headers containing Cookie / x-csrf-token,
- * 3) Plain Cookie string (ssid=...; _csrf=...; ...)
+ * Parses:
+ * 1) Full "Copy as cURL" command from browser DevTools (Bash or Windows CMD),
+ * 2) "Copy as fetch" / "Copy as PowerShell" from DevTools,
+ * 3) Raw HTTP request headers containing Cookie / x-csrf-token,
+ * 4) Plain Cookie string (ssid=...; _csrf=...; ...)
  */
 export function parseMlSessionInput(
   rawInput: string,
   fallbackTag = DEFAULT_ML_TAG,
-): {cookie: string; csrfToken: string; userAgent: string; tag: string} | null {
+): {
+  cookie: string;
+  csrfToken: string;
+  userAgent: string;
+  tag: string;
+  customEndpoint?: string;
+  sampleUrl?: string;
+} | null {
   const cleaned = rawInput
     .replace(/\^\r?\n/g, ' ')
     .replace(/\\\r?\n/g, ' ')
     .replace(/\^"/g, '"')
+    .replace(/\^%/g, '%')
+    .replace(/\^\^/g, '^')
     .trim();
 
   if (!cleaned) return null;
@@ -238,6 +290,16 @@ export function parseMlSessionInput(
   let csrfToken = '';
   let userAgent = DEFAULT_UA;
   let tag = sanitizeHeaderValue(fallbackTag) || DEFAULT_ML_TAG;
+  let customEndpoint: string | undefined;
+  let sampleUrl: string | undefined;
+
+  // 0. Capture safe affiliate-program endpoint URL from cURL or fetch if present
+  const endpointMatch = cleaned.match(
+    /https:\/\/www\.mercadolivre\.com\.br\/affiliate-program\/[a-zA-Z0-9/_-]+/i,
+  );
+  if (endpointMatch?.[0]) {
+    customEndpoint = validateSafeMlApiEndpoint(endpointMatch[0]);
+  }
 
   // 1. Extract -b / --cookie flag from cURL
   const curlCookieFlag =
@@ -247,21 +309,24 @@ export function parseMlSessionInput(
     cookie = sanitizeHeaderValue(curlCookieFlag[1]);
   }
 
-  // 2. Extract -H 'cookie: ...' or raw "Cookie: ..." header
+  // 2. Extract -H 'cookie: ...', JSON "cookie": "...", or raw "Cookie: ..." header
   if (!cookie) {
     const headerCookie =
       cleaned.match(/-H\s+'cookie:\s*([^']+)'/i) ||
       cleaned.match(/-H\s+"cookie:\s*([^"]+)"/i) ||
+      cleaned.match(/"cookie"\s*:\s*"([^"]+)"/i) ||
       cleaned.match(/(?:^|\n)cookie:\s*([^\r\n]+)/i);
     if (headerCookie?.[1]) {
       cookie = sanitizeHeaderValue(headerCookie[1]);
     }
   }
 
-  // 3. Extract x-csrf-token header
+  // 3. Extract x-csrf-token header (cURL, fetch JSON, PowerShell, or raw headers)
   const csrfMatch =
     cleaned.match(/-H\s+'x-csrf-token:\s*([^']+)'/i) ||
     cleaned.match(/-H\s+"x-csrf-token:\s*([^"]+)"/i) ||
+    cleaned.match(/"x-csrf-token"\s*:\s*"([^"]+)"/i) ||
+    cleaned.match(/"x-csrf-token"\s*=\s*"([^"]+)"/i) ||
     cleaned.match(/(?:^|\n)x-csrf-token:\s*([^\r\n]+)/i);
   if (csrfMatch?.[1]) {
     csrfToken = sanitizeHeaderValue(csrfMatch[1]);
@@ -271,19 +336,26 @@ export function parseMlSessionInput(
   const uaMatch =
     cleaned.match(/-H\s+'user-agent:\s*([^']+)'/i) ||
     cleaned.match(/-H\s+"user-agent:\s*([^"]+)"/i) ||
+    cleaned.match(/"user-agent"\s*:\s*"([^"]+)"/i) ||
     cleaned.match(/(?:^|\n)user-agent:\s*([^\r\n]+)/i);
   if (uaMatch?.[1]) {
     userAgent = sanitizeHeaderValue(uaMatch[1]);
   }
 
-  // 5. Extract tag from cURL JSON body if present
-  const tagMatch = cleaned.match(/"tag"\s*:\s*"([a-zA-Z0-9._-]{3,64})"/);
+  // 5. Extract tag & sample product URL from cURL/fetch JSON body if present
+  const tagMatch = cleaned.match(/\\?"tag\\?"\s*:\s*\\?"([a-zA-Z0-9._-]{3,64})\\?"/);
   if (tagMatch?.[1]) {
     tag = tagMatch[1];
   }
+  const sampleProductMatch = cleaned.match(
+    /https:\/\/(?:www\.|produto\.)?mercadolivre\.com\.br\/[^"'\s\\]+(?:\/p\/MLB\d+|\/MLB-?\d{6,})[^"'\s\\]*/i,
+  );
+  if (sampleProductMatch?.[0]) {
+    sampleUrl = normalizeAndValidateMlProductUrl(sampleProductMatch[0]) || undefined;
+  }
 
-  // 6. If input wasn't cURL/headers, treat raw input as a direct cookie string
-  if (!cookie && !/^curl\s+/i.test(cleaned) && cleaned.includes('=')) {
+  // 6. If input wasn't cURL/fetch/headers, treat raw input as a direct cookie string
+  if (!cookie && !/^(?:curl|fetch)\s*/i.test(cleaned) && cleaned.includes('=')) {
     cookie = sanitizeHeaderValue(cleaned.replace(/^cookie:\s*/i, ''));
   }
 
@@ -291,7 +363,7 @@ export function parseMlSessionInput(
     return null;
   }
 
-  return {cookie, csrfToken, userAgent, tag};
+  return {cookie, csrfToken, userAgent, tag, customEndpoint, sampleUrl};
 }
 
 export function getMlSessionStatus(): MlSessionPublicStatus {
@@ -322,6 +394,8 @@ export function saveMlSession(parsed: {
   csrfToken: string;
   userAgent: string;
   tag: string;
+  customEndpoint?: string;
+  sampleUrl?: string;
 }): MlSessionPublicStatus {
   ensureSessionLoaded();
   inMemorySession = {
@@ -329,6 +403,8 @@ export function saveMlSession(parsed: {
     csrfToken: parsed.csrfToken,
     userAgent: parsed.userAgent || DEFAULT_UA,
     tag: parsed.tag || DEFAULT_ML_TAG,
+    customEndpoint: validateSafeMlApiEndpoint(parsed.customEndpoint),
+    sampleUrl: parsed.sampleUrl,
     verified: false,
     updatedAt: new Date().toISOString(),
     lastVerifiedAt: null,
@@ -350,8 +426,9 @@ function findShortUrlInJson(obj: unknown, depth = 0): {shortUrl: string | null; 
   if (depth > 6 || obj == null) return {shortUrl: null, longUrl: null};
 
   if (typeof obj === 'string') {
-    if (/^https:\/\/meli\.la\/[A-Za-z0-9_-]+/i.test(obj.trim())) {
-      return {shortUrl: obj.trim(), longUrl: null};
+    const trimmed = obj.trim();
+    if (isOfficialMlShortUrl(trimmed)) {
+      return {shortUrl: trimmed, longUrl: null};
     }
     return {shortUrl: null, longUrl: null};
   }
@@ -371,7 +448,7 @@ function findShortUrlInJson(obj: unknown, depth = 0): {shortUrl: string | null; 
       (typeof rec.shortUrl === 'string' && rec.shortUrl) ||
       (typeof rec.short_link === 'string' && rec.short_link) ||
       (typeof rec.shortLink === 'string' && rec.shortLink) ||
-      (typeof rec.link === 'string' && /^https:\/\/meli\.la\//i.test(rec.link) ? rec.link : '');
+      (typeof rec.link === 'string' && isOfficialMlShortUrl(rec.link) ? rec.link : '');
     const directLong =
       (typeof rec.long_url === 'string' && rec.long_url) ||
       (typeof rec.longUrl === 'string' && rec.longUrl) ||
@@ -450,8 +527,8 @@ export async function generateMlAffiliateLinkWithSession(
     };
   }
 
-  // Already a meli.la link
-  if (/^https:\/\/meli\.la\//i.test(validatedUrl)) {
+  // Already an official meli.la or mercadolivre.com/sec link
+  if (isOfficialMlShortUrl(validatedUrl)) {
     return {
       originalUrl: validatedUrl,
       shortUrl: validatedUrl,
@@ -492,6 +569,7 @@ export async function generateMlAffiliateLinkWithSession(
     accept: 'application/json, text/plain, */*',
     'accept-language': 'pt-BR,pt;q=0.9,en-US;q=0.8',
     'content-type': 'application/json',
+    'x-requested-with': 'XMLHttpRequest',
     origin: 'https://www.mercadolivre.com.br',
     referer: 'https://www.mercadolivre.com.br/afiliados/linkbuilder',
     cookie: session.cookie,
@@ -501,7 +579,14 @@ export async function generateMlAffiliateLinkWithSession(
     commonHeaders['x-csrf-token'] = csrfToken;
   }
 
-  const attempts: Array<{endpoint: string; body: Record<string, unknown>}> = [
+  const attempts: Array<{endpoint: string; body: Record<string, unknown>}> = [];
+  const safeCustom = validateSafeMlApiEndpoint(session.customEndpoint);
+  if (safeCustom) {
+    attempts.push({endpoint: safeCustom, body: {urls: [validatedUrl], tag: session.tag}});
+    attempts.push({endpoint: safeCustom, body: {url: validatedUrl, tag: session.tag}});
+  }
+
+  const defaultAttempts: Array<{endpoint: string; body: Record<string, unknown>}> = [
     {
       endpoint: 'https://www.mercadolivre.com.br/affiliate-program/api/v2/affiliates/createLink',
       body: {urls: [validatedUrl], tag: session.tag},
@@ -511,6 +596,11 @@ export async function generateMlAffiliateLinkWithSession(
       body: {url: validatedUrl, tag: session.tag},
     },
   ];
+  for (const d of defaultAttempts) {
+    if (!attempts.some((a) => a.endpoint === d.endpoint && JSON.stringify(a.body) === JSON.stringify(d.body))) {
+      attempts.push(d);
+    }
+  }
 
   let lastErr = 'O Mercado Livre não retornou um link encurtado meli.la.';
 

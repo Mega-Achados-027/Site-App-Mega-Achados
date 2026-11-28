@@ -50,6 +50,7 @@ import {
   getCachedMlShortUrl,
   getMlSessionStatus,
   isMlSessionConnected,
+  isOfficialMlShortUrl,
   parseMlSessionInput,
   saveMlSession,
 } from './server-utils/mlLinkBuilder.ts';
@@ -3938,7 +3939,7 @@ async function ensureDirectProductUrlsForDeals(
     const immediate = canonicalizeDirectStoreProductUrl(deal.rawUrl, store, deal.productName);
     if (immediate) {
       let affUrl = buildAffiliateUrl(immediate, store);
-      if (store.id === 'mercadolivre' && isMlSessionConnected() && !/^https:\/\/meli\.la\//i.test(affUrl)) {
+      if (store.id === 'mercadolivre' && isMlSessionConnected() && !isOfficialMlShortUrl(affUrl)) {
         const mlGen = await generateMlAffiliateLinkWithSession(immediate);
         if (mlGen.ok && mlGen.shortUrl) affUrl = mlGen.shortUrl;
       }
@@ -3962,7 +3963,7 @@ async function ensureDirectProductUrlsForDeals(
 
     if (directUrl && !isStoreSearchUrl(directUrl)) {
       let affUrl = buildAffiliateUrl(directUrl, store);
-      if (store.id === 'mercadolivre' && isMlSessionConnected() && !/^https:\/\/meli\.la\//i.test(affUrl)) {
+      if (store.id === 'mercadolivre' && isMlSessionConnected() && !isOfficialMlShortUrl(affUrl)) {
         const mlGen = await generateMlAffiliateLinkWithSession(directUrl);
         if (mlGen.ok && mlGen.shortUrl) affUrl = mlGen.shortUrl;
       }
@@ -6883,6 +6884,44 @@ async function startServer() {
     }
   }
 
+  async function upgradeActiveMlDealsToOfficialShortLinks(): Promise<{
+    convertedCount: number;
+    totalChecked: number;
+  }> {
+    if (!isMlSessionConnected()) {
+      return {convertedCount: 0, totalChecked: 0};
+    }
+    const mlStore = state.stores.find((s) => s.id === 'mercadolivre');
+    if (!mlStore) {
+      return {convertedCount: 0, totalChecked: 0};
+    }
+
+    const pendingMlDeals = state.announcedDeals.filter(
+      (d) => d.storeId === 'mercadolivre' && !isOfficialMlShortUrl(d.affiliateUrl),
+    );
+    const totalChecked = Math.min(pendingMlDeals.length, 25);
+    let convertedCount = 0;
+
+    for (let i = 0; i < totalChecked; i++) {
+      const deal = pendingMlDeals[i];
+      const gen = await generateMlAffiliateLinkWithSession(deal.rawUrl);
+      if (gen.ok && gen.shortUrl) {
+        convertedCount++;
+      }
+      if (i < totalChecked - 1 && !gen.cached) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+
+    if (convertedCount > 0) {
+      refreshAffiliateLinksForStore(mlStore);
+      saveState(state);
+      broadcast('state:synced', state);
+    }
+
+    return {convertedCount, totalChecked};
+  }
+
   app.get('/api/admin/mercadolivre-session', async (req, res) => {
     if (!(await verifyAdminRequest(req))) {
       res.status(403).json({error: 'Acesso restrito ao administrador.'});
@@ -6921,21 +6960,35 @@ async function startServer() {
         status: getMlSessionStatus(),
         verified: false,
         testShortUrl: null,
+        convertedDealsCount: 0,
       });
       return;
     }
 
-    const testResult = await generateMlAffiliateLinkWithSession(
-      'https://www.mercadolivre.com.br/p/MLB18917848',
-      {bypassCache: true},
-    );
+    const liveMlDealUrl = state.announcedDeals.find(
+      (d) => d.storeId === 'mercadolivre' && /^https?:\/\/(?:www\.|produto\.)?mercadolivre\.com\.br\//i.test(d.rawUrl),
+    )?.rawUrl;
+    const testTargetUrl =
+      parsed.sampleUrl || liveMlDealUrl || 'https://www.mercadolivre.com.br/p/MLB18917848';
+
+    const testResult = await generateMlAffiliateLinkWithSession(testTargetUrl, {bypassCache: true});
+
+    // Immediately convert all active Mercado Livre deals on the site to official meli.la links so clicks count right away!
+    let syncSummary = {convertedCount: 0, totalChecked: 0};
+    if (testResult.ok) {
+      syncSummary = await upgradeActiveMlDealsToOfficialShortLinks();
+    }
 
     res.json({
       status: getMlSessionStatus(),
       verified: testResult.ok,
       testShortUrl: testResult.shortUrl,
+      convertedDealsCount: syncSummary.convertedCount,
+      totalMlDealsChecked: syncSummary.totalChecked,
       message: testResult.ok
-        ? `Sessão validada com sucesso (${testResult.shortUrl}).`
+        ? syncSummary.convertedCount > 0
+          ? `Conta conectada e validada (${testResult.shortUrl})! ${syncSummary.convertedCount} oferta(s) do Mercado Livre no site já foram atualizadas para links oficiais meli.la.`
+          : `Conta conectada e validada (${testResult.shortUrl})! Todas as ofertas do Mercado Livre já estão usando links oficiais meli.la.`
         : testResult.error || 'Sessão salva, mas o teste de geração falhou.',
     });
   });
@@ -7005,31 +7058,11 @@ async function startServer() {
       return;
     }
 
-    const mlDeals = state.announcedDeals.filter(
-      (d) => d.storeId === 'mercadolivre' && !/^https:\/\/meli\.la\//i.test(d.affiliateUrl || ''),
-    );
-
-    let convertedCount = 0;
-    for (let i = 0; i < mlDeals.length && i < 20; i++) {
-      const deal = mlDeals[i];
-      const gen = await generateMlAffiliateLinkWithSession(deal.rawUrl);
-      if (gen.ok && gen.shortUrl) {
-        convertedCount++;
-      }
-      if (i < mlDeals.length - 1 && !gen.cached) {
-        await new Promise((r) => setTimeout(r, 300));
-      }
-    }
-
-    if (convertedCount > 0) {
-      refreshAffiliateLinksForStore(mlStore);
-      saveState(state);
-      broadcast('state:synced', state);
-    }
+    const {convertedCount, totalChecked} = await upgradeActiveMlDealsToOfficialShortLinks();
 
     res.json({
       convertedCount,
-      totalChecked: Math.min(mlDeals.length, 20),
+      totalChecked,
       status: getMlSessionStatus(),
     });
   });
@@ -9150,6 +9183,11 @@ async function startServer() {
     if (state.announcedDeals.length === 0 || Date.now() >= initialNextDealPublishMs) {
       void publishScheduledDealBatch();
     }
+  }
+
+  // If the admin's Mercado Livre session is already persisted on disk, upgrade any non-meli.la active ML deals on startup
+  if (isMlSessionConnected()) {
+    void upgradeActiveMlDealsToOfficialShortLinks();
   }
 
   setInterval(() => {
