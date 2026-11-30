@@ -34,6 +34,7 @@ import {
   normalizePhoneE164,
   normalizeWhatsappInviteUrl,
 } from '../utils/phone.ts';
+import {WhatsAppWebhookTutorialPanel} from './WhatsAppWebhookTutorialPanel.tsx';
 
 interface AdminWhatsAppForwarderViewProps {
   botConfig: BotConfig;
@@ -470,6 +471,20 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
           </p>
         </div>
       </div>
+
+      {/* Interactive Step-by-Step WhatsApp & Webhook Setup Tutorial */}
+      <WhatsAppWebhookTutorialPanel
+        currentWebhookUrl={webhookUrl}
+        currentGroupJid={groupJid}
+        currentGroupName={currentGroupName}
+        defaultOpen={true}
+        onApplyWebhook={(url, jid) => {
+          setWebhookUrl(url);
+          if (jid !== undefined && jid !== '') {
+            setGroupJid(jid);
+          }
+        }}
+      />
 
       {/* Main 2-Column Workspace: Left = Group & Sender Setup | Right = Auto Group Feed */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

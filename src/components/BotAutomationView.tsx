@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type {BotConfig, ParsedTelegramRule} from '../types.ts';
 import {formatBRL} from '../utils/format.ts';
+import {WhatsAppWebhookTutorialPanel} from './WhatsAppWebhookTutorialPanel.tsx';
 
 interface BotAutomationViewProps {
   botConfig: BotConfig;
@@ -180,6 +181,14 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
           <span>{botConfig.enabled ? 'Robô Ativo (Pausar)' : 'Robô Pausado (Ativar)'}</span>
         </button>
       </div>
+
+      <WhatsAppWebhookTutorialPanel
+        currentWebhookUrl={webhookUrl}
+        currentGroupJid={botConfig.whatsappGroupJid || ''}
+        currentGroupName={groupName || botConfig.whatsappGroupName}
+        defaultOpen={false}
+        onApplyWebhook={(url) => setWebhookUrl(url)}
+      />
 
       <form onSubmit={handleSaveSettings} className="grid grid-cols-1 xl:grid-cols-12 gap-6">
         {/* WhatsApp Dispatch Config */}

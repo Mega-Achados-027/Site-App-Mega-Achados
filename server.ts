@@ -7510,6 +7510,94 @@ async function startServer() {
     res.json(currentLog[idx]);
   });
 
+  app.post('/api/whatsapp-forwarder/test-webhook', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+
+    const rawWebhookUrl = String(req.body?.webhookUrl || state.botConfig.whatsappWebhookUrl || '').trim();
+    const parsedWebhook = parseSafePublicWebhookUrl(rawWebhookUrl);
+    if (!parsedWebhook) {
+      res.status(400).json({
+        error:
+          'URL de Webhook inválida ou bloqueada. Informe um endereço público válido (https://...).',
+      });
+      return;
+    }
+
+    const groupName = String(
+      req.body?.groupName || state.botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027',
+    ).trim();
+    const groupJid = String(req.body?.groupJid || state.botConfig.whatsappGroupJid || '').trim();
+    const senderPhone = String(state.botConfig.whatsappPhone || '').trim();
+    const sampleDeal = state.announcedDeals[0];
+
+    const sampleMessage = sampleDeal
+      ? buildGroupDealMessage(sampleDeal, groupName)
+      : `⚡ *${groupName} · Teste de Webhook*\n\nConexão confirmada! Seu Webhook do Mega Achados 027 está pronto para receber promoções automaticamente.`;
+
+    try {
+      const resp = await fetch(parsedWebhook.toString(), {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        signal: AbortSignal.timeout(8000),
+        body: JSON.stringify({
+          event: 'megaachados027.webhook_test',
+          targetType: 'group',
+          isTest: true,
+          senderPhone,
+          groupName,
+          groupJid,
+          groupInviteUrl: state.botConfig.whatsappGroupInviteUrl || '',
+          deal: sampleDeal
+            ? {
+                id: sampleDeal.id,
+                productId: sampleDeal.productId,
+                productName: sampleDeal.productName,
+                storeName: sampleDeal.storeName,
+                price: sampleDeal.announcedPrice,
+                referencePrice: sampleDeal.referencePrice,
+                discountPercent: sampleDeal.announcedDiscountPercent,
+                couponCode: sampleDeal.couponCode || null,
+                affiliateUrl: sampleDeal.affiliateUrl,
+                imageUrl: sampleDeal.imageUrl,
+              }
+            : {
+                id: 'test-deal',
+                productId: 'test-product',
+                productName: 'Teste de Conexão Mega Achados 027',
+                storeName: 'Amazon BR',
+                price: 199.9,
+                referencePrice: 299.9,
+                discountPercent: 33.3,
+                couponCode: null,
+                affiliateUrl: 'https://www.amazon.com.br/',
+                imageUrl: '',
+              },
+          message: sampleMessage,
+          timestamp: new Date().toISOString(),
+        }),
+      });
+
+      res.json({
+        ok: resp.ok,
+        httpStatus: resp.status,
+        detail: resp.ok
+          ? `Webhook validado com sucesso (HTTP ${resp.status})! Clique em "Preencher no Formulário" e depois em "Salvar Configuração".`
+          : `Seu Webhook respondeu com HTTP ${resp.status}. Verifique se o fluxo no n8n/Make está ativo em modo Production e aceitando POST.`,
+      });
+    } catch (err) {
+      res.json({
+        ok: false,
+        detail:
+          err instanceof Error
+            ? `Não foi possível conectar ao Webhook: ${err.message}`
+            : 'Tempo esgotado ou erro de conexão com o Webhook.',
+      });
+    }
+  });
+
   // --- Telegram Bot Migration ---
 
   app.post('/api/telegram/preview', (req, res) => {
