@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type {BotConfig, ParsedTelegramRule} from '../types.ts';
 import {formatBRL} from '../utils/format.ts';
+import {AdminWhatsAppDirectQrPanel} from './AdminWhatsAppDirectQrPanel.tsx';
 import {WhatsAppWebhookTutorialPanel} from './WhatsAppWebhookTutorialPanel.tsx';
 
 interface BotAutomationViewProps {
@@ -181,6 +182,19 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
           <span>{botConfig.enabled ? 'Robô Ativo (Pausar)' : 'Robô Pausado (Ativar)'}</span>
         </button>
       </div>
+
+      <AdminWhatsAppDirectQrPanel
+        currentGroupJid={botConfig.whatsappGroupJid || ''}
+        currentSenderPhone={phone || botConfig.whatsappPhone || ''}
+        onSelectGroup={async (picked) => {
+          setGroupName(picked.subject);
+          await onUpdateBotConfig({
+            whatsappGroupName: picked.subject,
+            whatsappGroupJid: picked.id,
+            autoForwardAllDealsToGroup: true,
+          });
+        }}
+      />
 
       <WhatsAppWebhookTutorialPanel
         currentWebhookUrl={webhookUrl}

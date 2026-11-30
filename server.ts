@@ -54,6 +54,16 @@ import {
   parseMlSessionInput,
   saveMlSession,
 } from './server-utils/mlLinkBuilder.ts';
+import {
+  autoRestoreWhatsappDirectSession,
+  disconnectWhatsappDirect,
+  getWhatsappDirectStatus,
+  isWhatsappDirectConnected,
+  listWhatsappDirectGroups,
+  sendWhatsappDirectToGroup,
+  sendWhatsappDirectToPhone,
+  startWhatsappDirectConnection,
+} from './server-utils/whatsappDirect.ts';
 
 function buildAffiliateUrl(rawUrl: string, store?: StoreConfig | null): string {
   if (store?.id === 'mercadolivre' && rawUrl) {
@@ -1501,11 +1511,29 @@ async function forwardDealsToWhatsappGroup(
 
     const message = buildGroupDealMessage(deal, groupName);
     let status: GroupForwardEntry['status'] = 'ready_for_group';
-    let lastAttemptDetail = parsedWebhook
+    const hasDirectQrReady = isWhatsappDirectConnected() && Boolean(groupJid);
+    let lastAttemptDetail = hasDirectQrReady
       ? undefined
-      : 'Pronto na fila do grupo (configure um Webhook para envio automático sem clique)';
+      : parsedWebhook
+        ? undefined
+        : isWhatsappDirectConnected()
+          ? 'WhatsApp conectado via QR Code — selecione o Grupo no painel acima para envio automático'
+          : 'Pronto na fila do grupo (conecte o WhatsApp via QR Code ou Webhook para envio automático)';
 
-    if (parsedWebhook) {
+    if (hasDirectQrReady) {
+      const directRes = await sendWhatsappDirectToGroup(groupJid, message);
+      if (directRes.ok) {
+        status = 'webhook_sent';
+        lastAttemptDetail = directRes.detail;
+      } else {
+        lastAttemptDetail = directRes.detail;
+      }
+      if (deals.length > 1) {
+        await new Promise((r) => setTimeout(r, 550));
+      }
+    }
+
+    if (status !== 'webhook_sent' && parsedWebhook) {
       try {
         const resp = await fetch(parsedWebhook.toString(), {
           method: 'POST',
@@ -5306,6 +5334,16 @@ async function refreshStoreCoupons(): Promise<{
 pruneExpiredAndInvalidDeals(false);
 
 async function dispatchOptionalWebhook(webhookUrl: string, alert: AlertNotification): Promise<boolean> {
+  if (isWhatsappDirectConnected()) {
+    const groupJid = String(state.botConfig.whatsappGroupJid || '').trim();
+    if (groupJid) {
+      const res = await sendWhatsappDirectToGroup(groupJid, alert.whatsappMessage);
+      if (res.ok) return true;
+    } else if (state.botConfig.whatsappPhone) {
+      const res = await sendWhatsappDirectToPhone(state.botConfig.whatsappPhone, alert.whatsappMessage);
+      if (res.ok) return true;
+    }
+  }
   if (!webhookUrl.trim()) return false;
   try {
     const controller = new AbortController();
@@ -7290,6 +7328,39 @@ async function startServer() {
       return;
     }
 
+    // Prefer direct WhatsApp QR Code session when connected (no Webhook required!)
+    if (isWhatsappDirectConnected()) {
+      const directResults: Array<{
+        uid: string;
+        phoneNumber: string;
+        displayName: string;
+        ok: boolean;
+        detail?: string;
+      }> = [];
+      for (let i = 0; i < recipients.length; i++) {
+        const recipient = recipients[i];
+        const sendRes = await sendWhatsappDirectToPhone(recipient.phoneNumber, message);
+        directResults.push({
+          ...recipient,
+          ok: sendRes.ok,
+          detail: sendRes.detail,
+        });
+        if (i < recipients.length - 1) {
+          await new Promise((r) => setTimeout(r, 550));
+        }
+      }
+      const sentCount = directResults.filter((r) => r.ok).length;
+      res.json({
+        sentCount,
+        failedCount: directResults.length - sentCount,
+        totalCount: directResults.length,
+        mode: 'webhook',
+        deliveryChannel: 'direct_qr',
+        results: directResults,
+      });
+      return;
+    }
+
     const webhookUrl = String(state.botConfig.whatsappWebhookUrl || '').trim();
     if (!webhookUrl) {
       res.json({
@@ -7300,7 +7371,7 @@ async function startServer() {
         results: recipients.map((r: {uid: string; phoneNumber: string; displayName: string}) => ({
           ...r,
           ok: false,
-          detail: 'Webhook automático não configurado. Utilize os botões de envio direto no WhatsApp.',
+          detail: 'Conecte o WhatsApp via QR Code ou configure um Webhook para disparo automático.',
         })),
       });
       return;
@@ -7386,6 +7457,9 @@ async function startServer() {
     const customMessage = typeof body.message === 'string' ? body.message.trim().slice(0, 2000) : '';
     const forwardAllActive = Boolean(body.forwardAllActive);
 
+    const directQrGroupReady =
+      isWhatsappDirectConnected() && Boolean(String(state.botConfig.whatsappGroupJid || '').trim());
+
     if (forwardAllActive) {
       const entries = await forwardDealsToWhatsappGroup(state.announcedDeals, {force: true});
       const sentCount = entries.filter((e) => e.status === 'webhook_sent').length;
@@ -7393,9 +7467,11 @@ async function startServer() {
         entries,
         sentCount,
         totalCount: entries.length,
-        mode: parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '')
-          ? 'webhook'
-          : 'manual_only',
+        mode: directQrGroupReady
+          ? 'direct_qr'
+          : parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '')
+            ? 'webhook'
+            : 'manual_only',
       });
       return;
     }
@@ -7412,9 +7488,11 @@ async function startServer() {
         entries,
         sentCount,
         totalCount: entries.length,
-        mode: parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '')
-          ? 'webhook'
-          : 'manual_only',
+        mode: directQrGroupReady
+          ? 'direct_qr'
+          : parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '')
+            ? 'webhook'
+            : 'manual_only',
       });
       return;
     }
@@ -7431,11 +7509,15 @@ async function startServer() {
     const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
 
     let status: GroupForwardEntry['status'] = 'ready_for_group';
-    let lastAttemptDetail = parsedWebhook
+    let lastAttemptDetail = directQrGroupReady || parsedWebhook
       ? undefined
       : 'Pronto para compartilhar no grupo pelo seu WhatsApp';
 
-    if (parsedWebhook) {
+    if (directQrGroupReady) {
+      const directRes = await sendWhatsappDirectToGroup(groupJid, customMessage);
+      status = directRes.ok ? 'webhook_sent' : 'ready_for_group';
+      lastAttemptDetail = directRes.detail;
+    } else if (parsedWebhook) {
       try {
         const resp = await fetch(parsedWebhook.toString(), {
           method: 'POST',
@@ -7488,7 +7570,7 @@ async function startServer() {
       entries: [entry],
       sentCount: status === 'webhook_sent' ? 1 : 0,
       totalCount: 1,
-      mode: parsedWebhook ? 'webhook' : 'manual_only',
+      mode: directQrGroupReady ? 'direct_qr' : parsedWebhook ? 'webhook' : 'manual_only',
     });
   });
 
@@ -7596,6 +7678,80 @@ async function startServer() {
             : 'Tempo esgotado ou erro de conexão com o Webhook.',
       });
     }
+  });
+
+  // --- Direct Built-in WhatsApp QR Code Connection (No Webhook Required · Admin Only) ---
+
+  app.get('/api/admin/whatsapp-direct/status', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    res.json(getWhatsappDirectStatus());
+  });
+
+  app.post('/api/admin/whatsapp-direct/connect', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    const pairingPhone =
+      typeof req.body?.pairingPhone === 'string' ? req.body.pairingPhone.trim() : '';
+    const forceFresh = Boolean(req.body?.forceFresh);
+    const status = await startWhatsappDirectConnection({
+      pairingPhone: pairingPhone || undefined,
+      forceFresh,
+    });
+    res.json(status);
+  });
+
+  app.post('/api/admin/whatsapp-direct/disconnect', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    const status = await disconnectWhatsappDirect();
+    res.json(status);
+  });
+
+  app.get('/api/admin/whatsapp-direct/groups', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    if (!isWhatsappDirectConnected()) {
+      res.status(400).json({error: 'Conecte o WhatsApp via QR Code primeiro.'});
+      return;
+    }
+    const groups = await listWhatsappDirectGroups();
+    res.json({groups});
+  });
+
+  app.post('/api/admin/whatsapp-direct/test-message', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    if (!isWhatsappDirectConnected()) {
+      res.status(400).json({error: 'Conecte o WhatsApp via QR Code primeiro.'});
+      return;
+    }
+    const groupJid = String(req.body?.groupJid || state.botConfig.whatsappGroupJid || '').trim();
+    const fallbackPhone = String(req.body?.phone || state.botConfig.whatsappPhone || '').trim();
+    const customMsg = String(req.body?.message || '').trim().slice(0, 1000);
+    const message =
+      customMsg ||
+      `⚡ *Mega Achados 027 · Teste de Conexão Direta*\n\nSeu WhatsApp foi vinculado direto pelo QR Code do site! A partir de agora as promoções serão encaminhadas automaticamente sem precisar de Webhook.`;
+
+    const result = groupJid
+      ? await sendWhatsappDirectToGroup(groupJid, message)
+      : await sendWhatsappDirectToPhone(fallbackPhone, message);
+
+    if (!result.ok) {
+      res.status(400).json({ok: false, error: result.detail});
+      return;
+    }
+    res.json({ok: true, detail: result.detail});
   });
 
   // --- Telegram Bot Migration ---
@@ -9277,6 +9433,9 @@ async function startServer() {
   if (isMlSessionConnected()) {
     void upgradeActiveMlDealsToOfficialShortLinks();
   }
+
+  // Restore saved direct WhatsApp QR session on startup if previously linked by admin
+  void autoRestoreWhatsappDirectSession();
 
   setInterval(() => {
     // 1. Always enforce 3-hour deal TTL & active discount verification

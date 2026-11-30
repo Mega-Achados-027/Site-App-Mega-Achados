@@ -34,6 +34,7 @@ import {
   normalizePhoneE164,
   normalizeWhatsappInviteUrl,
 } from '../utils/phone.ts';
+import {AdminWhatsAppDirectQrPanel} from './AdminWhatsAppDirectQrPanel.tsx';
 import {WhatsAppWebhookTutorialPanel} from './WhatsAppWebhookTutorialPanel.tsx';
 
 interface AdminWhatsAppForwarderViewProps {
@@ -101,6 +102,7 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
     forwarderSettings?.welcomeMessage || DEFAULT_WELCOME_MESSAGE,
   );
   const [webhookUrl, setWebhookUrl] = useState<string>(botConfig.whatsappWebhookUrl || '');
+  const [directQrConnected, setDirectQrConnected] = useState<boolean>(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsFeedback, setSettingsFeedback] = useState<{
     type: 'success' | 'error';
@@ -276,13 +278,17 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
       if (!resp.ok) {
         throw new Error(data?.error || 'Falha ao encaminhar ofertas ao grupo.');
       }
-      if (data.mode === 'webhook') {
+      if (data.mode === 'direct_qr') {
+        setGroupActionFeedback(
+          `${data.sentCount} de ${data.totalCount} oferta(s) ativa(s) enviada(s) direto pelo WhatsApp conectado via QR Code!`,
+        );
+      } else if (data.mode === 'webhook') {
         setGroupActionFeedback(
           `${data.sentCount} de ${data.totalCount} oferta(s) ativa(s) encaminhada(s) automaticamente ao grupo via Webhook.`,
         );
       } else {
         setGroupActionFeedback(
-          `${data.totalCount} oferta(s) ativa(s) sincronizada(s) na fila do grupo! Clique em "Enviar no Grupo" em cada item ou configure o Webhook para disparo automático.`,
+          `${data.totalCount} oferta(s) ativa(s) sincronizada(s) na fila do grupo! Clique em "Enviar no Grupo" em cada item, conecte pelo QR Code acima ou configure um Webhook.`,
         );
       }
     } catch (err) {
@@ -464,20 +470,50 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
         <div className="rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 p-4">
           <p className="text-xs text-zinc-500 dark:text-zinc-400">Modo de Disparo</p>
           <p className="mt-1 text-sm sm:text-base font-bold text-zinc-950 dark:text-white">
-            {hasWebhookConfigured ? 'Webhook Automático' : 'WhatsApp 1-Clique'}
+            {directQrConnected
+              ? 'QR Code Direto (Sem Webhook)'
+              : hasWebhookConfigured
+                ? 'Webhook Automático'
+                : 'WhatsApp 1-Clique'}
           </p>
           <p className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
-            {hasWebhookConfigured ? 'Posta sozinho no grupo' : 'Clique para postar no grupo'}
+            {directQrConnected
+              ? 'Conectado direto no site'
+              : hasWebhookConfigured
+                ? 'Posta sozinho via Webhook'
+                : 'Clique para postar ou leia o QR'}
           </p>
         </div>
       </div>
+
+      {/* Direct Built-in WhatsApp QR Code Connection (No Webhook Needed) */}
+      <AdminWhatsAppDirectQrPanel
+        currentGroupJid={groupJid}
+        currentSenderPhone={senderPhone}
+        onConnectionChange={(connected, connectedPhone) => {
+          setDirectQrConnected(connected);
+          if (connected && connectedPhone && !senderPhone.trim()) {
+            setSenderPhone(connectedPhone);
+          }
+        }}
+        onSelectGroup={async (picked) => {
+          setGroupJid(picked.id);
+          setGroupName(picked.subject);
+          await onUpdateBotConfig({
+            whatsappGroupName: picked.subject,
+            whatsappGroupJid: picked.id,
+            autoForwardAllDealsToGroup: true,
+          });
+          setAutoForwardAllDealsToGroup(true);
+        }}
+      />
 
       {/* Interactive Step-by-Step WhatsApp & Webhook Setup Tutorial */}
       <WhatsAppWebhookTutorialPanel
         currentWebhookUrl={webhookUrl}
         currentGroupJid={groupJid}
         currentGroupName={currentGroupName}
-        defaultOpen={true}
+        defaultOpen={false}
         onApplyWebhook={(url, jid) => {
           setWebhookUrl(url);
           if (jid !== undefined && jid !== '') {
@@ -893,7 +929,7 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          {hasWebhookConfigured && (
+          {(directQrConnected || hasWebhookConfigured) && (
             <button
               type="button"
               disabled={
@@ -908,7 +944,9 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
               <span>
                 {dispatchingPrivate
                   ? 'Encaminhando...'
-                  : `Disparar no Privado (${matchedPrivateSubscribers.length})`}
+                  : directQrConnected
+                    ? `Disparar no Privado via QR (${matchedPrivateSubscribers.length})`
+                    : `Disparar no Privado (${matchedPrivateSubscribers.length})`}
               </span>
             </button>
           )}

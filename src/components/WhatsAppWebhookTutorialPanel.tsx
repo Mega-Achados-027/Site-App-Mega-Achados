@@ -61,9 +61,9 @@ const GUIDE_TABS: GuideTab[] = [
       'No WhatsApp do seu celular, crie (ou abra) o seu Grupo Oficial de promoções e configure em "Configurações do grupo → Enviar mensagens" apenas para Administradores.',
       'Toque em "Convidar via link" no grupo, copie o endereço (https://chat.whatsapp.com/...) e cole no campo "Link de Convite do Grupo" abaixo.',
       'Informe o seu número remetente com DDD (ex: (27) 99842-7710), mantenha ativa a opção "Encaminhar TODAS as promoções ao Grupo" e clique em Salvar Configuração.',
-      'Pronto! Só com isso o site já mostra o botão do Grupo para os clientes e coloca toda promoção pronta na fila para envio em 1 clique. Para disparar sozinho sem clicar, siga a aba 2 (n8n/Evolution) ou 3 (Z-API).',
+      'Pronto! Para disparar 100% automático SEM Webhook, use o painel "Vincular WhatsApp Direto pelo QR Code" logo acima: basta escanear o QR Code (ou usar o código de 8 dígitos) e escolher seu grupo na lista. Se preferir usar Webhook externo, siga a aba 2 (n8n/Evolution) ou 3 (Z-API).',
     ],
-    tip: 'No privado, o Mega Achados 027 só libera disparo para clientes que escolheram exatamente aquele produto na conta deles — evitando spam e bloqueios no seu número.',
+    tip: 'Com o QR Code direto do site conectado, você não precisa de servidor externo, n8n, Evolution API nem Webhook — as promoções vão sozinhas para o grupo e para clientes que escolheram produtos no privado.',
   },
   {
     id: 'n8n-evolution',
