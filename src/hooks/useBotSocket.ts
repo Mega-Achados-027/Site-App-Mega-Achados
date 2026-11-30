@@ -11,6 +11,7 @@ import type {
   MonthlySavingsEntry,
   StoreConfig,
   StoreCoupon,
+  WhatsappQueueStatus,
 } from '../types.ts';
 
 export type ConnectionState = 'connecting' | 'connected' | 'reconnecting';
@@ -207,6 +208,11 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
               case 'groupForwardLog:synced': {
                 const groupForwardLog = msg.payload as GroupForwardEntry[];
                 setState((prev) => (prev ? {...prev, groupForwardLog} : prev));
+                break;
+              }
+              case 'whatsappQueue:synced': {
+                const whatsappQueueStatus = msg.payload as WhatsappQueueStatus;
+                setState((prev) => (prev ? {...prev, whatsappQueueStatus} : prev));
                 break;
               }
               default:

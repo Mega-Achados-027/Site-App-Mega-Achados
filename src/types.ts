@@ -241,6 +241,18 @@ export interface LiveProductStoreSearchResult {
   results: CrossStoreProductOffer[];
 }
 
+export interface WhatsappQueueStatus {
+  pendingCount: number;
+  isProcessing: boolean;
+  currentDealTitle: string | null;
+  nextDelaySec: number | null;
+  nextSendAt: string | null;
+  lastSentAt: string | null;
+  lastSentTitle: string | null;
+  minDelaySec: number;
+  maxDelaySec: number;
+}
+
 export interface AppStateSnapshot {
   products: MonitoredProduct[];
   stores: StoreConfig[];
@@ -251,6 +263,7 @@ export interface AppStateSnapshot {
   dealFeedMeta?: DealFeedMeta;
   publishedProductHistory?: string[];
   groupForwardLog?: GroupForwardEntry[];
+  whatsappQueueStatus?: WhatsappQueueStatus;
   coupons: StoreCoupon[];
   couponMeta: CouponSyncMeta;
 }

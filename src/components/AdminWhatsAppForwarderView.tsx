@@ -3,6 +3,7 @@ import {
   Bell,
   Check,
   CheckCheck,
+  Clock,
   Copy,
   ExternalLink,
   Link2,
@@ -24,8 +25,10 @@ import type {
   BotConfig,
   GroupForwardEntry,
   WhatsappForwarderDispatchResult,
+  WhatsappQueueStatus,
 } from '../types.ts';
 import {useAuth} from '../contexts/AuthContext.tsx';
+import {DEFAULT_WHATSAPP_TEMPLATE, formatWhatsAppPromoMessage} from '../utils/affiliate.ts';
 import {formatBRL, formatRelativeTime} from '../utils/format.ts';
 import {
   buildDirectWhatsAppLink,
@@ -41,33 +44,44 @@ interface AdminWhatsAppForwarderViewProps {
   botConfig: BotConfig;
   announcedDeals: AnnouncedDeal[];
   groupForwardLog: GroupForwardEntry[];
+  whatsappQueueStatus?: WhatsappQueueStatus;
   onUpdateBotConfig: (patch: Partial<BotConfig>) => Promise<void>;
 }
 
 const DEFAULT_WELCOME_MESSAGE =
   'Entre no Grupo Oficial para receber todas as ofertas do site, ou escolha produtos específicos abaixo para receber apenas eles no privado.';
 
-function buildDealPromoMessage(deal: AnnouncedDeal, titlePrefix: string): string {
-  const lines = [
-    `*${titlePrefix} · Oferta Relâmpago*`,
-    '',
-    `*${deal.productName}*`,
-    `Loja: ${deal.storeName}`,
-    `De ${formatBRL(deal.referencePrice)} por *${formatBRL(deal.announcedPrice)}* (-${Math.round(deal.announcedDiscountPercent)}%)`,
-  ];
-  if (deal.couponCode && !deal.couponIsPageActivation) {
-    lines.push(`Cupom: *${deal.couponCode}*${deal.couponLabel ? ` (${deal.couponLabel})` : ''}`);
-  } else if (deal.couponIsPageActivation) {
-    lines.push('Cupom: Ative o desconto direto na página da oferta');
-  }
-  lines.push('', `Link da oferta: ${deal.affiliateUrl}`);
-  return lines.join('\n');
+function buildDealPromoMessage(
+  deal: AnnouncedDeal,
+  template: string | undefined,
+  groupName: string,
+): string {
+  const couponValue =
+    deal.couponCode && !deal.couponIsPageActivation
+      ? deal.couponCode.trim()
+      : deal.couponIsPageActivation
+        ? 'Ative o cupom diretamente na página da oferta'
+        : '';
+
+  return formatWhatsAppPromoMessage({
+    template: template || DEFAULT_WHATSAPP_TEMPLATE,
+    productName: deal.productName,
+    storeName: deal.storeName,
+    oldPrice: deal.referencePrice,
+    newPrice: deal.announcedPrice,
+    discountPercent: deal.announcedDiscountPercent,
+    affiliateUrl: deal.affiliateUrl,
+    payment: deal.installments || '',
+    coupon: couponValue,
+    groupName,
+  });
 }
 
 export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProps> = ({
   botConfig,
   announcedDeals,
   groupForwardLog,
+  whatsappQueueStatus,
   onUpdateBotConfig,
 }) => {
   const {
@@ -146,10 +160,27 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
     }
   }, [forwarderSettings]);
 
+  const [queueRemainingSec, setQueueRemainingSec] = useState<number | null>(null);
+
   useEffect(() => {
     setWebhookUrl(botConfig.whatsappWebhookUrl || '');
     setGroupJid(botConfig.whatsappGroupJid || '');
   }, [botConfig.whatsappWebhookUrl, botConfig.whatsappGroupJid]);
+
+  useEffect(() => {
+    if (!whatsappQueueStatus?.nextSendAt) {
+      setQueueRemainingSec(null);
+      return;
+    }
+    const targetMs = new Date(whatsappQueueStatus.nextSendAt).getTime();
+    const updateRemaining = () => {
+      const diff = Math.max(0, Math.ceil((targetMs - Date.now()) / 1000));
+      setQueueRemainingSec(diff);
+    };
+    updateRemaining();
+    const timer = window.setInterval(updateRemaining, 1000);
+    return () => window.clearInterval(timer);
+  }, [whatsappQueueStatus?.nextSendAt]);
 
   const activeSubscribers = useMemo(
     () => adminSubscribers.filter((s) => s.optIn),
@@ -278,13 +309,14 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
       if (!resp.ok) {
         throw new Error(data?.error || 'Falha ao encaminhar ofertas ao grupo.');
       }
+      const queuedCount = typeof data.queuedCount === 'number' ? data.queuedCount : data.totalCount;
       if (data.mode === 'direct_qr') {
         setGroupActionFeedback(
-          `${data.sentCount} de ${data.totalCount} oferta(s) ativa(s) enviada(s) direto pelo WhatsApp conectado via QR Code!`,
+          `${queuedCount} oferta(s) ativa(s) adicionada(s) na fila anti-banimento do WhatsApp (envio automático com delay aleatório de 60s a 180s).`,
         );
       } else if (data.mode === 'webhook') {
         setGroupActionFeedback(
-          `${data.sentCount} de ${data.totalCount} oferta(s) ativa(s) encaminhada(s) automaticamente ao grupo via Webhook.`,
+          `${queuedCount} oferta(s) ativa(s) adicionada(s) na fila anti-banimento via Webhook (delay aleatório de 60s a 180s).`,
         );
       } else {
         setGroupActionFeedback(
@@ -325,7 +357,13 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
     const deal = announcedDeals.find((d) => d.id === dealId);
     if (!deal) return;
     setCustomPrivateKeyword('');
-    setComposerMessage(buildDealPromoMessage(deal, senderDisplayName.trim() || 'Mega Achados 027'));
+    setComposerMessage(
+      buildDealPromoMessage(
+        deal,
+        botConfig.whatsappTemplate,
+        senderDisplayName.trim() || 'Mega Achados 027',
+      ),
+    );
     setDispatchResult(null);
     setDispatchError(null);
     setSessionSentUids({});
@@ -448,14 +486,18 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
         </div>
 
         <div className="rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 p-4">
-          <p className="text-xs text-zinc-500 dark:text-zinc-400">Ofertas na Fila do Grupo</p>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">Fila Anti-Banimento</p>
           <p className="mt-1 text-xl sm:text-2xl font-bold font-mono-num text-amber-700 dark:text-yellow-400">
-            {groupForwardLog.length}
+            {whatsappQueueStatus?.pendingCount ?? 0}
           </p>
           <p className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
-            {pendingGroupCount > 0
-              ? `${pendingGroupCount} aguardando envio manual`
-              : 'Tudo encaminhado ao grupo'}
+            {whatsappQueueStatus?.currentDealTitle
+              ? 'Disparando oferta agora...'
+              : whatsappQueueStatus?.nextDelaySec
+                ? `Delay sorteado: ${whatsappQueueStatus.nextDelaySec}s${queueRemainingSec !== null ? ` (${queueRemainingSec}s)` : ''}`
+                : pendingGroupCount > 0
+                  ? `${pendingGroupCount} pronta(s) no histórico`
+                  : 'Fila vazia · delay 60s–180s'}
           </p>
         </div>
 
@@ -746,6 +788,33 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
                   : `Enviar ${announcedDeals.length} Ativas ao Grupo`}
               </span>
             </button>
+          </div>
+
+          <div className="rounded-xl border border-amber-500/25 bg-amber-50/60 dark:bg-yellow-400/5 px-3.5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="min-w-0 space-y-0.5">
+              <p className="text-xs font-bold text-zinc-950 dark:text-white flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-yellow-400 shrink-0" />
+                <span>
+                  Fila Anti-Banimento: {whatsappQueueStatus?.pendingCount ?? 0} oferta(s) aguardando envio
+                </span>
+              </p>
+              <p className="text-[11px] text-zinc-600 dark:text-zinc-400 truncate">
+                {whatsappQueueStatus?.currentDealTitle
+                  ? `Enviando agora: ${whatsappQueueStatus.currentDealTitle}`
+                  : whatsappQueueStatus?.nextDelaySec
+                    ? `Delay sorteado para o próximo disparo: ${whatsappQueueStatus.nextDelaySec}s${queueRemainingSec !== null ? ` · enviando em ${queueRemainingSec}s` : ''}`
+                    : whatsappQueueStatus?.lastSentTitle
+                      ? `Último envio concluído: ${whatsappQueueStatus.lastSentTitle}`
+                      : `Proteção ativa: intervalo aleatório de ${whatsappQueueStatus?.minDelaySec ?? 60}s a ${whatsappQueueStatus?.maxDelaySec ?? 180}s entre disparos (sem filas duplicadas).`}
+              </p>
+            </div>
+            <span className="text-[11px] font-mono-num font-semibold px-2.5 py-1 rounded-lg bg-white dark:bg-[#0B0C10] border border-zinc-200 dark:border-zinc-800 text-amber-700 dark:text-yellow-400 shrink-0 self-start sm:self-center">
+              {whatsappQueueStatus?.nextDelaySec
+                ? `Delay: ${whatsappQueueStatus.nextDelaySec}s`
+                : whatsappQueueStatus?.isProcessing
+                  ? 'Enviando...'
+                  : '60s–180s'}
+            </span>
           </div>
 
           {groupActionFeedback && (

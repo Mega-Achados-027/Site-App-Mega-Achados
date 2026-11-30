@@ -1,22 +1,27 @@
-import React, {useState} from 'react';
+import React, {useEffect, useState} from 'react';
 import {
   Bell,
   Bot,
   Check,
+  Clock,
   MessageCircle,
   Play,
   Pause,
+  RotateCcw,
   Save,
   Send,
+  ShieldCheck,
   Upload,
 } from 'lucide-react';
-import type {BotConfig, ParsedTelegramRule} from '../types.ts';
+import type {BotConfig, ParsedTelegramRule, WhatsappQueueStatus} from '../types.ts';
+import {DEFAULT_WHATSAPP_TEMPLATE} from '../utils/affiliate.ts';
 import {formatBRL} from '../utils/format.ts';
 import {AdminWhatsAppDirectQrPanel} from './AdminWhatsAppDirectQrPanel.tsx';
 import {WhatsAppWebhookTutorialPanel} from './WhatsAppWebhookTutorialPanel.tsx';
 
 interface BotAutomationViewProps {
   botConfig: BotConfig;
+  whatsappQueueStatus?: WhatsappQueueStatus;
   pushPermission: NotificationPermission | 'unsupported';
   onRequestPushPermission: () => Promise<NotificationPermission | 'unsupported'>;
   onUpdateBotConfig: (patch: Partial<BotConfig>) => Promise<void>;
@@ -54,6 +59,7 @@ const SAMPLE_TELEGRAM_BOT_PAYLOAD = `[
 
 export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   botConfig,
+  whatsappQueueStatus,
   pushPermission,
   onRequestPushPermission,
   onUpdateBotConfig,
@@ -64,9 +70,31 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   const [phone, setPhone] = useState(botConfig.whatsappPhone);
   const [groupName, setGroupName] = useState(botConfig.whatsappGroupName);
   const [webhookUrl, setWebhookUrl] = useState(botConfig.whatsappWebhookUrl);
-  const [template, setTemplate] = useState(botConfig.whatsappTemplate);
+  const [template, setTemplate] = useState(botConfig.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE);
   const [scanInterval, setScanInterval] = useState(String(botConfig.scanIntervalSec));
   const [autoDispatchWA, setAutoDispatchWA] = useState(botConfig.autoDispatchWhatsApp);
+  const [queueRemainingSec, setQueueRemainingSec] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (botConfig.whatsappTemplate) {
+      setTemplate(botConfig.whatsappTemplate);
+    }
+  }, [botConfig.whatsappTemplate]);
+
+  useEffect(() => {
+    if (!whatsappQueueStatus?.nextSendAt) {
+      setQueueRemainingSec(null);
+      return;
+    }
+    const targetMs = new Date(whatsappQueueStatus.nextSendAt).getTime();
+    const updateRemaining = () => {
+      const diff = Math.max(0, Math.ceil((targetMs - Date.now()) / 1000));
+      setQueueRemainingSec(diff);
+    };
+    updateRemaining();
+    const timer = window.setInterval(updateRemaining, 1000);
+    return () => window.clearInterval(timer);
+  }, [whatsappQueueStatus?.nextSendAt]);
 
   const [pushEnabled, setPushEnabled] = useState(botConfig.pushEnabled);
   const [pushMinDiscount, setPushMinDiscount] = useState(String(botConfig.pushMinDiscount));
@@ -294,27 +322,69 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
           <div>
             <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
               <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                Modelo da Mensagem WhatsApp (insere seu afiliado em {'{link}'})
+                Modelo da Mensagem WhatsApp (usado em todos os disparos reais)
               </label>
-              <div className="flex flex-wrap items-center gap-1">
-                {['{produto}', '{loja}', '{preco}', '{desconto}', '{link}'].map((v) => (
-                  <button
-                    key={v}
-                    type="button"
-                    onClick={() => insertVariable(v)}
-                    className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-[11px] font-mono text-zinc-700 dark:text-yellow-400 hover:bg-zinc-200 dark:hover:bg-zinc-700"
-                  >
-                    {v}
-                  </button>
-                ))}
-              </div>
+              <button
+                type="button"
+                onClick={() => setTemplate(DEFAULT_WHATSAPP_TEMPLATE)}
+                className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 inline-flex items-center gap-1"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Restaurar padrão</span>
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-1 mb-2">
+              {[
+                '{loja}',
+                '{produto}',
+                '{preco_anterior}',
+                '{preco}',
+                '{desconto}',
+                '{pagamento}',
+                '{cupom}',
+                '{link}',
+              ].map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => insertVariable(v)}
+                  className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-[11px] font-mono text-zinc-700 dark:text-yellow-400 hover:bg-zinc-200 dark:hover:bg-zinc-700"
+                >
+                  {v}
+                </button>
+              ))}
             </div>
             <textarea
-              rows={4}
+              rows={11}
               value={template}
               onChange={(e) => setTemplate(e.target.value)}
-              className="w-full p-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
+              className="w-full p-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs font-mono text-zinc-900 dark:text-white leading-relaxed focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
             />
+            <p className="mt-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+              Linhas com {'{pagamento}'} ou {'{cupom}'} são ocultadas automaticamente quando a oferta não tiver esses dados. Sem preço anterior, exibe apenas o preço atual.
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#0B0C10] p-3.5 space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-zinc-950 dark:text-white flex items-center gap-1.5">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span>Fila Anti-Banimento WhatsApp ({whatsappQueueStatus?.minDelaySec ?? 60}s–{whatsappQueueStatus?.maxDelaySec ?? 180}s)</span>
+              </p>
+              <span className="text-[11px] font-mono-num font-semibold text-amber-700 dark:text-yellow-400">
+                {whatsappQueueStatus?.pendingCount ?? 0} aguardando envio
+              </span>
+            </div>
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400 flex items-center gap-1.5">
+              <Clock className="w-3.5 h-3.5 shrink-0 text-zinc-400" />
+              <span>
+                {whatsappQueueStatus?.currentDealTitle
+                  ? `Enviando agora: ${whatsappQueueStatus.currentDealTitle}`
+                  : whatsappQueueStatus?.nextDelaySec
+                    ? `Delay sorteado: ${whatsappQueueStatus.nextDelaySec}s${queueRemainingSec !== null ? ` · próximo disparo em ${queueRemainingSec}s` : ''}`
+                    : 'Fila livre — novas ofertas da busca de 5 min entram automaticamente sem duplicar.'}
+              </span>
+            </p>
           </div>
 
           <label className="flex items-center gap-2.5 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">

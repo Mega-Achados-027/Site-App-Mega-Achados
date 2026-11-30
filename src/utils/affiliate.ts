@@ -327,28 +327,104 @@ export function extractAffiliateInfoFromUrl(inputUrl: string): DetectedAffiliate
   }
 }
 
+export const DEFAULT_WHATSAPP_TEMPLATE = [
+  '[{loja}] {produto}',
+  '',
+  '🔥 De ~{preco_anterior}~ por *{preco}* ({desconto} OFF)',
+  '💳 {pagamento}',
+  '🎟️ Cupom: {cupom}',
+  '',
+  '👉 Conferir oferta: {link}',
+  '',
+  '━━━━━━━━━━━━━━━',
+  '',
+  '🚨 Receba as melhores ofertas e cupons de desconto no Mega Achados 027 👇',
+  'https://megaachados027.onrender.com/',
+].join('\n');
+
 /**
  * Formats a WhatsApp promotional alert message using the user's template and affiliate URL.
+ * Supports optional fields ({pagamento}, {cupom}, {preco_anterior}) with clean conditional line removal.
  */
 export function formatWhatsAppPromoMessage(params: {
-  template: string;
+  template?: string;
   productName: string;
   storeName: string;
-  oldPrice: number;
+  oldPrice?: number | null;
   newPrice: number;
-  discountPercent: number;
+  discountPercent?: number | null;
   affiliateUrl: string;
+  payment?: string | null;
+  coupon?: string | null;
+  groupName?: string | null;
 }): string {
   const fmtBRL = (val: number) =>
     val.toLocaleString('pt-BR', {style: 'currency', currency: 'BRL'});
 
-  return params.template
-    .replace(/\{produto\}/g, params.productName)
-    .replace(/\{loja\}/g, params.storeName)
-    .replace(/\{preco_anterior\}/g, fmtBRL(params.oldPrice))
-    .replace(/\{preco\}/g, fmtBRL(params.newPrice))
-    .replace(/\{desconto\}/g, `${Math.round(params.discountPercent)}%`)
-    .replace(/\{link\}/g, params.affiliateUrl);
+  const rawTemplate =
+    typeof params.template === 'string' && params.template.trim()
+      ? params.template
+      : DEFAULT_WHATSAPP_TEMPLATE;
+
+  const oldPriceNum = typeof params.oldPrice === 'number' ? params.oldPrice : 0;
+  const newPriceNum = Number.isFinite(params.newPrice) ? params.newPrice : 0;
+  const hasPreviousPrice = Number.isFinite(oldPriceNum) && oldPriceNum > 0 && oldPriceNum > newPriceNum;
+  const computedDiscount =
+    typeof params.discountPercent === 'number' && params.discountPercent > 0
+      ? Math.round(params.discountPercent)
+      : hasPreviousPrice
+        ? Math.max(1, Math.round(((oldPriceNum - newPriceNum) / oldPriceNum) * 100))
+        : 0;
+
+  const paymentText = (params.payment || '').trim();
+  const couponText = (params.coupon || '').trim();
+  const groupText = (params.groupName || 'Mega Achados 027').trim();
+  const formattedPrice = fmtBRL(newPriceNum);
+  const formattedOldPrice = hasPreviousPrice ? fmtBRL(oldPriceNum) : '';
+  const formattedDiscount = computedDiscount > 0 ? `${computedDiscount}%` : '';
+
+  const processedLines: string[] = [];
+  for (const originalLine of rawTemplate.split(/\r?\n/)) {
+    let line = originalLine;
+
+    // Rule 1: Only show payment line if payment/installments info exists
+    if (line.includes('{pagamento}') && !paymentText) {
+      continue;
+    }
+
+    // Rule 2: Only show coupon line if a valid coupon exists
+    if (line.includes('{cupom}') && !couponText) {
+      continue;
+    }
+
+    // Rule 3: If there is no previous price, collapse "De ~{preco_anterior}~ por *{preco}* ({desconto} OFF)" into "*{preco}*"
+    if (line.includes('{preco_anterior}') && !hasPreviousPrice) {
+      line = line
+        .replace(
+          /De\s*~?\{preco_anterior\}~?\s*por\s*\*?\{preco\}\*?(?:\s*\(\s*\{desconto\}[^)]*\))?/gi,
+          `*{preco}*`,
+        )
+        .replace(/~?\{preco_anterior\}~?/g, '')
+        .replace(/\(\s*\{desconto\}[^)]*\)/gi, '')
+        .replace(/\s{2,}/g, ' ')
+        .trimEnd();
+    }
+
+    line = line
+      .replace(/\{produto\}/g, params.productName)
+      .replace(/\{loja\}/g, params.storeName)
+      .replace(/\{preco_anterior\}/g, formattedOldPrice)
+      .replace(/\{preco\}/g, formattedPrice)
+      .replace(/\{desconto\}/g, formattedDiscount)
+      .replace(/\{pagamento\}/g, paymentText)
+      .replace(/\{cupom\}/g, couponText)
+      .replace(/\{link\}/g, params.affiliateUrl)
+      .replace(/\{grupo\}/g, groupText);
+
+    processedLines.push(line);
+  }
+
+  return processedLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 /**

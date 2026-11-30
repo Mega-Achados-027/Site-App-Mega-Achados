@@ -1227,6 +1227,7 @@ export default function App() {
               {activeTab === 'automation' && botConfig && (
                 <BotAutomationView
                   botConfig={botConfig}
+                  whatsappQueueStatus={state?.whatsappQueueStatus}
                   pushPermission={pushPermission}
                   onRequestPushPermission={requestPermission}
                   onUpdateBotConfig={handleUpdateBotConfig}
@@ -1260,6 +1261,7 @@ export default function App() {
                   botConfig={botConfig}
                   announcedDeals={announcedDeals}
                   groupForwardLog={groupForwardLog}
+                  whatsappQueueStatus={state?.whatsappQueueStatus}
                   onUpdateBotConfig={handleUpdateBotConfig}
                 />
               )}
