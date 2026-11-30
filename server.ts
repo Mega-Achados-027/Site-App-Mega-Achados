@@ -7695,14 +7695,23 @@ async function startServer() {
       res.status(403).json({error: 'Acesso restrito ao administrador.'});
       return;
     }
-    const pairingPhone =
-      typeof req.body?.pairingPhone === 'string' ? req.body.pairingPhone.trim() : '';
-    const forceFresh = Boolean(req.body?.forceFresh);
-    const status = await startWhatsappDirectConnection({
-      pairingPhone: pairingPhone || undefined,
-      forceFresh,
-    });
-    res.json(status);
+    try {
+      const pairingPhone =
+        typeof req.body?.pairingPhone === 'string' ? req.body.pairingPhone.trim() : '';
+      const forceFresh = Boolean(req.body?.forceFresh);
+      const status = await startWhatsappDirectConnection({
+        pairingPhone: pairingPhone || undefined,
+        forceFresh,
+      });
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? `Erro ao iniciar conexão com WhatsApp: ${err.message}`
+            : 'Erro interno ao iniciar conexão com WhatsApp.',
+      });
+    }
   });
 
   app.post('/api/admin/whatsapp-direct/disconnect', async (req, res) => {
@@ -7710,8 +7719,17 @@ async function startServer() {
       res.status(403).json({error: 'Acesso restrito ao administrador.'});
       return;
     }
-    const status = await disconnectWhatsappDirect();
-    res.json(status);
+    try {
+      const status = await disconnectWhatsappDirect();
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? `Erro ao desconectar WhatsApp: ${err.message}`
+            : 'Erro interno ao desconectar WhatsApp.',
+      });
+    }
   });
 
   app.get('/api/admin/whatsapp-direct/groups', async (req, res) => {
@@ -7723,8 +7741,17 @@ async function startServer() {
       res.status(400).json({error: 'Conecte o WhatsApp via QR Code primeiro.'});
       return;
     }
-    const groups = await listWhatsappDirectGroups();
-    res.json({groups});
+    try {
+      const groups = await listWhatsappDirectGroups();
+      res.json({groups});
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? `Erro ao carregar grupos: ${err.message}`
+            : 'Erro interno ao carregar grupos do WhatsApp.',
+      });
+    }
   });
 
   app.post('/api/admin/whatsapp-direct/test-message', async (req, res) => {
@@ -7736,22 +7763,37 @@ async function startServer() {
       res.status(400).json({error: 'Conecte o WhatsApp via QR Code primeiro.'});
       return;
     }
-    const groupJid = String(req.body?.groupJid || state.botConfig.whatsappGroupJid || '').trim();
-    const fallbackPhone = String(req.body?.phone || state.botConfig.whatsappPhone || '').trim();
-    const customMsg = String(req.body?.message || '').trim().slice(0, 1000);
-    const message =
-      customMsg ||
-      `⚡ *Mega Achados 027 · Teste de Conexão Direta*\n\nSeu WhatsApp foi vinculado direto pelo QR Code do site! A partir de agora as promoções serão encaminhadas automaticamente sem precisar de Webhook.`;
+    try {
+      const targetMode = req.body?.targetMode === 'self' ? 'self' : 'group';
+      const groupJid = String(req.body?.groupJid || state.botConfig.whatsappGroupJid || '').trim();
+      const directStatus = getWhatsappDirectStatus();
+      const fallbackPhone = String(
+        req.body?.phone || directStatus.connectedPhone || state.botConfig.whatsappPhone || '',
+      ).trim();
+      const customMsg = String(req.body?.message || '').trim().slice(0, 1000);
+      const message =
+        customMsg ||
+        `⚡ *Mega Achados 027 · Teste de Conexão Direta*\n\nSeu WhatsApp foi vinculado direto pelo QR Code do site! A partir de agora as promoções serão encaminhadas automaticamente sem precisar de Webhook.`;
 
-    const result = groupJid
-      ? await sendWhatsappDirectToGroup(groupJid, message)
-      : await sendWhatsappDirectToPhone(fallbackPhone, message);
+      const result =
+        targetMode === 'group' && groupJid
+          ? await sendWhatsappDirectToGroup(groupJid, message)
+          : await sendWhatsappDirectToPhone(fallbackPhone, message);
 
-    if (!result.ok) {
-      res.status(400).json({ok: false, error: result.detail});
-      return;
+      if (!result.ok) {
+        res.status(400).json({ok: false, error: result.detail});
+        return;
+      }
+      res.json({ok: true, detail: result.detail});
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error:
+          err instanceof Error
+            ? `Erro interno ao enviar mensagem de teste: ${err.message}`
+            : 'Erro interno ao enviar mensagem de teste.',
+      });
     }
-    res.json({ok: true, detail: result.detail});
   });
 
   // --- Telegram Bot Migration ---

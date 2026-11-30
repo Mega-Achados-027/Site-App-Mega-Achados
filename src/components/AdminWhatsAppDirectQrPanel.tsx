@@ -30,6 +30,18 @@ interface WhatsappDirectGroup {
   id: string;
   subject: string;
   size: number;
+  announce?: boolean;
+  isCommunityAnnounce?: boolean;
+}
+
+async function parseSafeJson<T>(res: Response): Promise<{data: T | null; rawText: string}> {
+  const rawText = await res.text();
+  if (!rawText) return {data: null, rawText: ''};
+  try {
+    return {data: JSON.parse(rawText) as T, rawText};
+  } catch {
+    return {data: null, rawText};
+  }
 }
 
 interface AdminWhatsAppDirectQrPanelProps {
@@ -59,7 +71,7 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
   const [selectedGroupId, setSelectedGroupId] = useState(currentGroupJid || '');
   const [savingGroup, setSavingGroup] = useState(false);
 
-  const [sendingTest, setSendingTest] = useState(false);
+  const [sendingTestMode, setSendingTestMode] = useState<'group' | 'self' | null>(null);
   const [feedback, setFeedback] = useState<{type: 'success' | 'error'; text: string} | null>(null);
 
   useEffect(() => {
@@ -144,11 +156,13 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
           forceFresh,
         }),
       });
-      const data = (await res.json()) as WhatsappDirectStatusPayload & {error?: string};
-      if (!res.ok) {
+      const {data} = await parseSafeJson<WhatsappDirectStatusPayload & {error?: string}>(res);
+      if (!res.ok || !data) {
         setFeedback({
           type: 'error',
-          text: data.error || 'Não foi possível gerar o QR Code agora.',
+          text:
+            data?.error ||
+            `Não foi possível gerar o QR Code agora (HTTP ${res.status}). Tente novamente.`,
         });
         return;
       }
@@ -157,10 +171,13 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
       if (data.lastError) {
         setFeedback({type: 'error', text: data.lastError});
       }
-    } catch {
+    } catch (err) {
       setFeedback({
         type: 'error',
-        text: 'Erro de conexão com o servidor ao iniciar o pareamento do WhatsApp.',
+        text:
+          err instanceof Error
+            ? `Erro de conexão com o servidor ao iniciar o pareamento: ${err.message}`
+            : 'Erro de conexão com o servidor ao iniciar o pareamento do WhatsApp.',
       });
     } finally {
       setBusyConnect(false);
@@ -176,14 +193,19 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
         method: 'POST',
         headers,
       });
-      if (res.ok) {
-        const data = (await res.json()) as WhatsappDirectStatusPayload;
+      const {data} = await parseSafeJson<WhatsappDirectStatusPayload & {error?: string}>(res);
+      if (res.ok && data) {
         setStatus(data);
         setGroups([]);
         onConnectionChange?.(false, null);
         setFeedback({
           type: 'success',
           text: 'WhatsApp desconectado e sessão removida com segurança.',
+        });
+      } else {
+        setFeedback({
+          type: 'error',
+          text: data?.error || `Falha ao desconectar (HTTP ${res.status}).`,
         });
       }
     } finally {
@@ -209,11 +231,12 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
     }
   };
 
-  const handleSendTestMessage = async () => {
-    setSendingTest(true);
+  const handleSendTestMessage = async (targetMode: 'group' | 'self' = 'group') => {
+    setSendingTestMode(targetMode);
     setFeedback(null);
     try {
       const headers = await getAdminAuthHeaders();
+      const effectiveGroupJid = selectedGroupId || currentGroupJid;
       const res = await fetch('/api/admin/whatsapp-direct/test-message', {
         method: 'POST',
         headers: {
@@ -221,28 +244,40 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          groupJid: selectedGroupId || currentGroupJid,
+          targetMode,
+          groupJid: targetMode === 'group' ? effectiveGroupJid : '',
           phone: status?.connectedPhone || currentSenderPhone,
         }),
       });
-      const data = (await res.json()) as {ok?: boolean; detail?: string; error?: string};
-      if (!res.ok || !data.ok) {
+      const {data} = await parseSafeJson<{ok?: boolean; detail?: string; error?: string}>(res);
+      if (!res.ok || !data?.ok) {
+        const fallbackHttpMsg =
+          res.status === 502 || res.status === 504
+            ? `O servidor demorou para receber confirmação do WhatsApp (HTTP ${res.status}). Tente clicar novamente em alguns segundos.`
+            : `Não foi possível enviar a mensagem de teste (HTTP ${res.status}).`;
         setFeedback({
           type: 'error',
-          text: data.error || data.detail || 'Não foi possível enviar a mensagem de teste.',
+          text: data?.error || data?.detail || fallbackHttpMsg,
         });
         return;
       }
       setFeedback({
         type: 'success',
-        text: selectedGroupId || currentGroupJid
-          ? 'Mensagem de teste enviada direto no seu Grupo do WhatsApp! Confira no celular.'
-          : 'Mensagem de teste enviada para o seu WhatsApp conectado! Selecione um grupo acima para disparar no grupo.',
+        text:
+          targetMode === 'group' && effectiveGroupJid
+            ? 'Mensagem de teste enviada direto no seu Grupo do WhatsApp! Confira no celular.'
+            : 'Mensagem de teste enviada no seu próprio WhatsApp! Confira no celular.',
       });
-    } catch {
-      setFeedback({type: 'error', text: 'Erro ao enviar mensagem de teste.'});
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? `Falha de rede ao enviar mensagem de teste: ${err.message}`
+            : 'Falha de rede ao enviar mensagem de teste. Verifique se o servidor está online.',
+      });
     } finally {
-      setSendingTest(false);
+      setSendingTestMode(null);
     }
   };
 
@@ -386,13 +421,20 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
                   ? 'o grupo selecionado.'
                   : 'o seu próprio número.'}
               </p>
+              {groups.find((g) => g.id === (selectedGroupId || currentGroupJid))?.announce && (
+                <p className="text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+                  Este grupo permite envio apenas por administradores — confirme se{' '}
+                  <span className="font-mono-num">{status?.connectedPhone || 'seu número'}</span> é
+                  admin dele.
+                </p>
+              )}
               <button
                 type="button"
-                disabled={sendingTest}
-                onClick={() => void handleSendTestMessage()}
+                disabled={sendingTestMode !== null}
+                onClick={() => void handleSendTestMessage('group')}
                 className="w-full min-h-[42px] px-4 rounded-xl bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 text-xs font-semibold inline-flex items-center justify-center gap-2 hover:opacity-90 disabled:opacity-50 transition-opacity"
               >
-                {sendingTest ? (
+                {sendingTestMode === 'group' ? (
                   <>
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     <span>Enviando teste...</span>
@@ -400,10 +442,34 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
                 ) : (
                   <>
                     <Send className="w-3.5 h-3.5" />
-                    <span>Enviar Mensagem de Teste Agora</span>
+                    <span>
+                      {selectedGroupId || currentGroupJid
+                        ? 'Enviar Mensagem de Teste no Grupo'
+                        : 'Enviar Mensagem de Teste Agora'}
+                    </span>
                   </>
                 )}
               </button>
+              {Boolean(selectedGroupId || currentGroupJid) && (
+                <button
+                  type="button"
+                  disabled={sendingTestMode !== null}
+                  onClick={() => void handleSendTestMessage('self')}
+                  className="w-full min-h-[38px] px-3 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-[#13141A] text-zinc-700 dark:text-zinc-300 text-xs font-medium inline-flex items-center justify-center gap-2 hover:border-zinc-400 dark:hover:border-zinc-500 disabled:opacity-50 transition-colors"
+                >
+                  {sendingTestMode === 'self' ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Enviando no privado...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Phone className="w-3.5 h-3.5" />
+                      <span>Testar no Meu Próprio WhatsApp</span>
+                    </>
+                  )}
+                </button>
+              )}
             </div>
           </div>
         ) : (

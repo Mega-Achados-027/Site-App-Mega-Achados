@@ -6,8 +6,13 @@ import {
   Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  isJidBroadcast,
+  makeCacheableSignalKeyStore,
   makeWASocket,
   useMultiFileAuthState,
+  type CacheStore,
+  type GroupMetadata,
+  type proto,
   type WASocket,
 } from '@whiskeysockets/baileys';
 
@@ -22,6 +27,8 @@ export interface WhatsappDirectGroup {
   id: string;
   subject: string;
   size: number;
+  announce?: boolean;
+  isCommunityAnnounce?: boolean;
 }
 
 export interface WhatsappDirectPublicStatus {
@@ -39,6 +46,39 @@ export interface WhatsappDirectPublicStatus {
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const AUTH_DIR = path.join(DATA_DIR, 'whatsapp-auth');
 const SILENT_LOGGER = pino({level: 'silent'});
+const GROUP_METADATA_TTL_MS = 5 * 60 * 1000;
+const MAX_STORED_SENT_MESSAGES = 150;
+
+class SimpleMemoryCacheStore implements CacheStore {
+  private readonly store = new Map<string, unknown>();
+
+  get<T>(key: string): T | undefined {
+    return this.store.get(key) as T | undefined;
+  }
+
+  set<T>(key: string, value: T): void {
+    if (this.store.size > 2000) {
+      const oldestKey = this.store.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.store.delete(oldestKey);
+      }
+    }
+    this.store.set(key, value);
+  }
+
+  del(key: string): void {
+    this.store.delete(key);
+  }
+
+  flushAll(): void {
+    this.store.clear();
+  }
+}
+
+const msgRetryCounterCache = new SimpleMemoryCacheStore();
+const userDevicesCache = new SimpleMemoryCacheStore();
+const groupMetadataCache = new Map<string, {data: GroupMetadata; updatedAt: number}>();
+const sentMessageStore = new Map<string, proto.IMessage>();
 
 let activeSock: WASocket | null = null;
 let currentStatus: WhatsappDirectStatus = 'disconnected';
@@ -54,6 +94,69 @@ let isStartingSocket = false;
 let manualDisconnectFlag = false;
 let qrGenerationCount = 0;
 let onStatusChangeCallback: ((status: WhatsappDirectPublicStatus) => void) | null = null;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(timeoutMessage));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+function storeSentMessage(remoteJid: string | null | undefined, id: string | null | undefined, msg: proto.IMessage | null | undefined) {
+  if (!remoteJid || !id || !msg) return;
+  const cacheKey = `${remoteJid}:${id}`;
+  if (sentMessageStore.size >= MAX_STORED_SENT_MESSAGES) {
+    const oldestKey = sentMessageStore.keys().next().value;
+    if (oldestKey !== undefined) {
+      sentMessageStore.delete(oldestKey);
+    }
+  }
+  sentMessageStore.set(cacheKey, msg);
+}
+
+function getStoredSentMessage(key: proto.IMessageKey): proto.IMessage | undefined {
+  if (!key.remoteJid || !key.id) return undefined;
+  return sentMessageStore.get(`${key.remoteJid}:${key.id}`);
+}
+
+function setGroupMetadataCache(jid: string, metadata: GroupMetadata) {
+  groupMetadataCache.set(jid, {data: metadata, updatedAt: Date.now()});
+}
+
+async function getCachedGroupMetadata(jid: string): Promise<GroupMetadata | undefined> {
+  const entry = groupMetadataCache.get(jid);
+  if (entry && Date.now() - entry.updatedAt < GROUP_METADATA_TTL_MS) {
+    return entry.data;
+  }
+  if (!activeSock || currentStatus !== 'connected') {
+    return entry?.data;
+  }
+  try {
+    const fresh = await withTimeout(
+      activeSock.groupMetadata(jid),
+      9_000,
+      'Tempo esgotado ao carregar metadados do grupo.',
+    );
+    if (fresh) {
+      setGroupMetadataCache(jid, fresh);
+      return fresh;
+    }
+  } catch {
+    // Return stale metadata if available
+  }
+  return entry?.data;
+}
 
 function notifyStatusChange() {
   if (onStatusChangeCallback) {
@@ -132,6 +235,8 @@ function closeSocketSilently() {
     try {
       activeSock.ev.removeAllListeners('connection.update');
       activeSock.ev.removeAllListeners('creds.update');
+      activeSock.ev.removeAllListeners('groups.update');
+      activeSock.ev.removeAllListeners('group-participants.update');
       activeSock.end(undefined);
     } catch {
       // Ignore close error
@@ -165,6 +270,9 @@ export async function startWhatsappDirectConnection(options?: {
   if (options?.forceFresh) {
     closeSocketSilently();
     clearAuthDir();
+    groupMetadataCache.clear();
+    msgRetryCounterCache.flushAll();
+    userDevicesCache.flushAll();
   } else {
     closeSocketSilently();
   }
@@ -179,7 +287,11 @@ export async function startWhatsappDirectConnection(options?: {
 
     let version: [number, number, number] | undefined;
     try {
-      const latest = await fetchLatestBaileysVersion();
+      const latest = await withTimeout(
+        fetchLatestBaileysVersion(),
+        6_000,
+        'Timeout fetching WA version',
+      );
       version = latest.version;
     } catch {
       // Fallback to Baileys default bundled version
@@ -187,7 +299,10 @@ export async function startWhatsappDirectConnection(options?: {
 
     const sock = makeWASocket({
       ...(version ? {version} : {}),
-      auth: authState,
+      auth: {
+        creds: authState.creds,
+        keys: makeCacheableSignalKeyStore(authState.keys, SILENT_LOGGER),
+      },
       logger: SILENT_LOGGER,
       browser: Browsers.ubuntu('Mega Achados 027'),
       syncFullHistory: false,
@@ -195,12 +310,34 @@ export async function startWhatsappDirectConnection(options?: {
       generateHighQualityLinkPreview: false,
       connectTimeoutMs: 25_000,
       defaultQueryTimeoutMs: 20_000,
+      keepAliveIntervalMs: 25_000,
+      msgRetryCounterCache,
+      userDevicesCache,
+      shouldIgnoreJid: (jid) => isJidBroadcast(jid),
+      cachedGroupMetadata: async (jid) => getCachedGroupMetadata(jid),
+      getMessage: async (key) => getStoredSentMessage(key),
     });
 
     activeSock = sock;
 
     sock.ev.on('creds.update', () => {
       void saveCreds();
+    });
+
+    sock.ev.on('groups.update', (updates) => {
+      for (const update of updates) {
+        if (!update.id) continue;
+        const existing = groupMetadataCache.get(update.id);
+        if (existing) {
+          setGroupMetadataCache(update.id, {...existing.data, ...update} as GroupMetadata);
+        }
+      }
+    });
+
+    sock.ev.on('group-participants.update', ({id}) => {
+      if (id) {
+        groupMetadataCache.delete(id);
+      }
     });
 
     let resolveInitialWait: (() => void) | null = null;
@@ -258,7 +395,7 @@ export async function startWhatsappDirectConnection(options?: {
         connectedAt = new Date().toISOString();
         notifyStatusChange();
         signalReady();
-        // Preload groups right after connecting
+        // Preload groups & group metadata cache right after connecting
         void listWhatsappDirectGroups().catch(() => {});
       }
 
@@ -278,6 +415,7 @@ export async function startWhatsappDirectConnection(options?: {
           connectedName = null;
           connectedAt = null;
           cachedGroups = [];
+          groupMetadataCache.clear();
           notifyStatusChange();
           signalReady();
           return;
@@ -298,6 +436,7 @@ export async function startWhatsappDirectConnection(options?: {
           connectedName = null;
           connectedAt = null;
           cachedGroups = [];
+          groupMetadataCache.clear();
           lastError =
             'Sessão do WhatsApp desconectada no celular. Gere um novo QR Code para vincular novamente.';
           notifyStatusChange();
@@ -384,7 +523,7 @@ export async function disconnectWhatsappDirect(): Promise<WhatsappDirectPublicSt
   activeSock = null;
   if (sock) {
     try {
-      await sock.logout();
+      await withTimeout(sock.logout(), 5_000, 'Logout timeout');
     } catch {
       try {
         sock.end(undefined);
@@ -394,6 +533,10 @@ export async function disconnectWhatsappDirect(): Promise<WhatsappDirectPublicSt
     }
   }
   clearAuthDir();
+  groupMetadataCache.clear();
+  msgRetryCounterCache.flushAll();
+  userDevicesCache.flushAll();
+  sentMessageStore.clear();
   currentStatus = 'disconnected';
   currentQrDataUrl = null;
   currentPairingCode = null;
@@ -420,12 +563,24 @@ export async function listWhatsappDirectGroups(): Promise<WhatsappDirectGroup[]>
     return [];
   }
   try {
-    const participating = await activeSock.groupFetchAllParticipating();
-    const list: WhatsappDirectGroup[] = Object.values(participating)
+    const participating = await withTimeout(
+      activeSock.groupFetchAllParticipating(),
+      15_000,
+      'Tempo esgotado ao listar grupos do WhatsApp.',
+    );
+    const values = Object.values(participating);
+    for (const meta of values) {
+      if (meta?.id) {
+        setGroupMetadataCache(meta.id, meta);
+      }
+    }
+    const list: WhatsappDirectGroup[] = values
       .map((g) => ({
         id: g.id,
         subject: g.subject || g.id,
         size: Array.isArray(g.participants) ? g.participants.length : 0,
+        announce: Boolean(g.announce),
+        isCommunityAnnounce: Boolean(g.isCommunityAnnounce),
       }))
       .sort((a, b) => a.subject.localeCompare(b.subject, 'pt-BR'));
     cachedGroups = list;
@@ -434,6 +589,30 @@ export async function listWhatsappDirectGroups(): Promise<WhatsappDirectGroup[]>
   } catch {
     return cachedGroups;
   }
+}
+
+function formatWhatsappSendError(err: unknown, meta?: GroupMetadata): string {
+  const rawMessage = err instanceof Error ? err.message : String(err || 'Erro desconhecido');
+  const lower = rawMessage.toLowerCase();
+
+  if (lower.includes('not-authorized') || lower.includes('forbidden') || lower.includes('403')) {
+    return 'Sem permissão para enviar neste grupo (HTTP 403). Confirme se o número vinculado é administrador do grupo.';
+  }
+  if (lower.includes('item-not-found') || lower.includes('not-acceptable') || lower.includes('404')) {
+    return 'Grupo não encontrado ou este número foi removido do grupo. Clique em "Atualizar grupos" e selecione novamente.';
+  }
+  if (lower.includes('tempo esgotado') || lower.includes('timed out') || lower.includes('timeout')) {
+    return meta?.announce
+      ? `Tempo esgotado ao enviar para o grupo (${rawMessage}). Como este grupo é restrito a admins, confirme se o número conectado é administrador e tente novamente.`
+      : `Tempo esgotado ao aguardar resposta do WhatsApp (${rawMessage}). Tente clicar novamente em alguns segundos.`;
+  }
+  if (lower.includes('connection closed') || lower.includes('not open') || lower.includes('closed')) {
+    return 'A conexão com o WhatsApp oscilou no momento do envio. Aguarde 5 segundos para reconectar e tente novamente.';
+  }
+  if (meta?.announce) {
+    return `Falha ao enviar para o grupo (${rawMessage}). Confirme se o número vinculado tem permissão de administrador neste grupo.`;
+  }
+  return `Falha no envio direto: ${rawMessage}`;
 }
 
 export async function sendWhatsappDirectToGroup(
@@ -454,17 +633,58 @@ export async function sendWhatsappDirectToGroup(
   if (!targetJid.endsWith('@g.us')) {
     return {ok: false, detail: 'ID de grupo inválido (deve terminar em @g.us).'};
   }
+
+  const sock = activeSock;
+  let meta = await getCachedGroupMetadata(targetJid);
+
   try {
-    await activeSock.sendMessage(targetJid, {text: message});
+    const sent = await withTimeout(
+      sock.sendMessage(targetJid, {text: message}),
+      14_000,
+      'Tempo esgotado (14s) ao enviar mensagem para o grupo.',
+    );
+    storeSentMessage(sent?.key?.remoteJid || targetJid, sent?.key?.id, sent?.message);
     return {ok: true, detail: 'Enviado direto pelo WhatsApp conectado (QR Code)'};
-  } catch (err) {
-    return {
-      ok: false,
-      detail:
-        err instanceof Error
-          ? `Falha no envio direto: ${err.message}`
-          : 'Falha ao enviar mensagem pelo WhatsApp conectado.',
-    };
+  } catch (firstErr) {
+    const firstMsg = firstErr instanceof Error ? firstErr.message.toLowerCase() : '';
+    const isPermissionError =
+      firstMsg.includes('not-authorized') ||
+      firstMsg.includes('forbidden') ||
+      firstMsg.includes('403') ||
+      firstMsg.includes('item-not-found');
+
+    if (isPermissionError || !isWhatsappDirectConnected() || activeSock !== sock) {
+      return {ok: false, detail: formatWhatsappSendError(firstErr, meta)};
+    }
+
+    // Retry once after forcing a fresh groupMetadata sync (resolves stale LID / SenderKey sessions)
+    try {
+      groupMetadataCache.delete(targetJid);
+      try {
+        const refreshed = await withTimeout(
+          sock.groupMetadata(targetJid),
+          7_000,
+          'Tempo esgotado ao atualizar participantes do grupo.',
+        );
+        if (refreshed) {
+          setGroupMetadataCache(targetJid, refreshed);
+          meta = refreshed;
+        }
+      } catch {
+        // Proceed with retry even if metadata refresh failed
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      const sentRetry = await withTimeout(
+        sock.sendMessage(targetJid, {text: message}),
+        11_000,
+        'Tempo esgotado na segunda tentativa de envio para o grupo.',
+      );
+      storeSentMessage(sentRetry?.key?.remoteJid || targetJid, sentRetry?.key?.id, sentRetry?.message);
+      return {ok: true, detail: 'Enviado direto pelo WhatsApp conectado (QR Code)'};
+    } catch (retryErr) {
+      return {ok: false, detail: formatWhatsappSendError(retryErr, meta)};
+    }
   }
 }
 
@@ -480,26 +700,38 @@ export async function sendWhatsappDirectToPhone(
     return {ok: false, detail: 'Número de telefone inválido.'};
   }
   const normalizedDigits = rawDigits.length <= 11 ? `55${rawDigits}` : rawDigits;
+  const sock = activeSock;
 
   try {
     let targetJid = `${normalizedDigits}@s.whatsapp.net`;
-    try {
-      const lookup = await activeSock.onWhatsApp(normalizedDigits);
-      if (Array.isArray(lookup) && lookup[0]?.exists && lookup[0]?.jid) {
-        targetJid = lookup[0].jid;
+    const ownDigits = connectedPhone ? connectedPhone.replace(/\D/g, '') : '';
+    if (ownDigits && ownDigits === normalizedDigits && sock.user?.id) {
+      targetJid = `${ownDigits}@s.whatsapp.net`;
+    } else {
+      try {
+        const lookup = await withTimeout(
+          sock.onWhatsApp(normalizedDigits),
+          6_000,
+          'Timeout onWhatsApp',
+        );
+        if (Array.isArray(lookup) && lookup[0]?.exists && lookup[0]?.jid) {
+          targetJid = lookup[0].jid;
+        }
+      } catch {
+        // Proceed with standard JID
       }
-    } catch {
-      // Proceed with standard JID
     }
-    await activeSock.sendMessage(targetJid, {text: message});
+    const sent = await withTimeout(
+      sock.sendMessage(targetJid, {text: message}),
+      16_000,
+      'Tempo esgotado (16s) ao enviar mensagem no privado.',
+    );
+    storeSentMessage(sent?.key?.remoteJid || targetJid, sent?.key?.id, sent?.message);
     return {ok: true, detail: 'Enviado direto pelo WhatsApp (QR Code)'};
   } catch (err) {
     return {
       ok: false,
-      detail:
-        err instanceof Error
-          ? `Falha no envio direto: ${err.message}`
-          : 'Falha ao enviar mensagem no privado.',
+      detail: formatWhatsappSendError(err),
     };
   }
 }
