@@ -38,6 +38,7 @@ import type {
 } from './types.ts';
 import {useAuth} from './contexts/AuthContext.tsx';
 import {useBotSocket} from './hooks/useBotSocket.ts';
+import {useCloudSessionSync} from './hooks/useCloudSessionSync.ts';
 import {usePushNotifications} from './hooks/usePushNotifications.ts';
 import {buildWhatsAppDeepLink} from './utils/affiliate.ts';
 import {formatBRL, formatRelativeTime} from './utils/format.ts';
@@ -75,6 +76,7 @@ const TAB_META: Record<ActiveTab, {title: string; shortLabel: string}> = {
 
 export default function App() {
   const {user, profile, isAdmin, savedDeals, whatsappSubscription, adminSubscribers} = useAuth();
+  useCloudSessionSync();
   const [viewAsMember, setViewAsMember] = useState<boolean>(false);
   const [authModalMode, setAuthModalMode] = useState<'login' | 'signup' | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('deals');

@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 
 export interface MlSessionRecord {
   cookie: string;
@@ -177,6 +178,17 @@ function ensureSessionLoaded() {
       }
     } catch {
       // Ignore decrypt error
+    }
+  }
+
+  if (!inMemorySession) {
+    const envBackup = (process.env.ML_SESSION_BACKUP || '').trim();
+    if (envBackup) {
+      try {
+        importMlSessionBundle(envBackup);
+      } catch {
+        // Ignore invalid env backup
+      }
     }
   }
 }
@@ -678,4 +690,176 @@ export async function generateMlAffiliateLinkWithSession(
     ok: false,
     error: lastErr,
   };
+}
+
+function getOptionalMlCloudCipherKey(): Buffer | null {
+  const secret = (process.env.ML_SESSION_SECRET || '').trim();
+  if (!secret) return null;
+  return crypto.scryptSync(secret, 'megaachados027-ml-vault-v1', 32);
+}
+
+export function exportMlSessionBundle(): {
+  ok: boolean;
+  bundle: string | null;
+  tag: string;
+  verified: boolean;
+  error?: string;
+} {
+  ensureSessionLoaded();
+  if (!inMemorySession || !inMemorySession.cookie.trim()) {
+    return {
+      ok: false,
+      bundle: null,
+      tag: DEFAULT_ML_TAG,
+      verified: false,
+      error: 'Nenhuma sessão do Mercado Livre conectada para salvar backup.',
+    };
+  }
+
+  try {
+    const shortlinks = Array.from(shortlinkCache.entries()).slice(-400);
+    const compressed = zlib.gzipSync(
+      Buffer.from(
+        JSON.stringify({
+          v: 1,
+          session: inMemorySession,
+          shortlinks,
+        }),
+        'utf8',
+      ),
+      {level: 9},
+    );
+    const cipherKey = getOptionalMlCloudCipherKey();
+    let bundle: string;
+    if (cipherKey) {
+      const iv = crypto.randomBytes(12);
+      const cipher = crypto.createCipheriv('aes-256-gcm', cipherKey, iv);
+      const encrypted = Buffer.concat([cipher.update(compressed), cipher.final()]);
+      const authTag = cipher.getAuthTag();
+      bundle = `MLE1:${Buffer.concat([iv, authTag, encrypted]).toString('base64')}`;
+    } else {
+      bundle = `MLZ1:${compressed.toString('base64')}`;
+    }
+
+    return {
+      ok: true,
+      bundle,
+      tag: inMemorySession.tag || DEFAULT_ML_TAG,
+      verified: Boolean(inMemorySession.verified),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      bundle: null,
+      tag: inMemorySession.tag || DEFAULT_ML_TAG,
+      verified: false,
+      error:
+        err instanceof Error
+          ? `Falha ao exportar sessão do Mercado Livre: ${err.message}`
+          : 'Falha ao exportar sessão do Mercado Livre.',
+    };
+  }
+}
+
+export function importMlSessionBundle(bundle: string): {
+  ok: boolean;
+  status: MlSessionPublicStatus;
+  error?: string;
+} {
+  const trimmed = String(bundle || '').trim();
+  if (!trimmed || trimmed.length < 20 || trimmed.length > 700_000) {
+    return {
+      ok: false,
+      status: getMlSessionStatus(),
+      error: 'Backup da sessão do Mercado Livre inválido.',
+    };
+  }
+
+  try {
+    let gzBuffer: Buffer;
+    if (trimmed.startsWith('MLE1:')) {
+      const cipherKey = getOptionalMlCloudCipherKey();
+      if (!cipherKey) {
+        return {
+          ok: false,
+          status: getMlSessionStatus(),
+          error: 'Backup criptografado requer ML_SESSION_SECRET configurado no servidor.',
+        };
+      }
+      const raw = Buffer.from(trimmed.slice(5), 'base64');
+      if (raw.length < 29) {
+        throw new Error('Pacote criptografado incompleto.');
+      }
+      const iv = raw.subarray(0, 12);
+      const authTag = raw.subarray(12, 28);
+      const ciphertext = raw.subarray(28);
+      const decipher = crypto.createDecipheriv('aes-256-gcm', cipherKey, iv);
+      decipher.setAuthTag(authTag);
+      gzBuffer = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    } else if (trimmed.startsWith('MLZ1:')) {
+      gzBuffer = Buffer.from(trimmed.slice(5), 'base64');
+    } else {
+      return {
+        ok: false,
+        status: getMlSessionStatus(),
+        error: 'Formato de backup da sessão do Mercado Livre não reconhecido.',
+      };
+    }
+
+    const decompressed = zlib.gunzipSync(gzBuffer, {maxOutputLength: 4 * 1024 * 1024});
+    const parsed = JSON.parse(decompressed.toString('utf8')) as {
+      v?: number;
+      session?: MlSessionRecord;
+      shortlinks?: Array<[string, string]>;
+    };
+    const rec = parsed?.session;
+    if (!rec || typeof rec.cookie !== 'string' || !rec.cookie.trim()) {
+      throw new Error('Cookie do Mercado Livre ausente no backup.');
+    }
+
+    inMemorySession = {
+      cookie: rec.cookie,
+      csrfToken: typeof rec.csrfToken === 'string' ? rec.csrfToken : '',
+      userAgent: typeof rec.userAgent === 'string' && rec.userAgent ? rec.userAgent : DEFAULT_UA,
+      tag: typeof rec.tag === 'string' && rec.tag ? rec.tag : DEFAULT_ML_TAG,
+      customEndpoint: validateSafeMlApiEndpoint(rec.customEndpoint),
+      sampleUrl: typeof rec.sampleUrl === 'string' ? rec.sampleUrl : undefined,
+      verified: Boolean(rec.verified),
+      updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : new Date().toISOString(),
+      lastVerifiedAt: typeof rec.lastVerifiedAt === 'string' ? rec.lastVerifiedAt : null,
+      lastGeneratedShortUrl:
+        typeof rec.lastGeneratedShortUrl === 'string' ? rec.lastGeneratedShortUrl : null,
+      lastError: null,
+    };
+
+    if (Array.isArray(parsed.shortlinks)) {
+      for (const pair of parsed.shortlinks) {
+        if (
+          Array.isArray(pair) &&
+          typeof pair[0] === 'string' &&
+          typeof pair[1] === 'string' &&
+          isOfficialMlShortUrl(pair[1])
+        ) {
+          shortlinkCache.set(pair[0], pair[1]);
+        }
+      }
+      persistShortlinkCache();
+    }
+
+    sessionLoaded = true;
+    persistSessionIfKeyAvailable();
+    return {
+      ok: true,
+      status: getMlSessionStatus(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: getMlSessionStatus(),
+      error:
+        err instanceof Error
+          ? `Não foi possível restaurar sessão do Mercado Livre: ${err.message}`
+          : 'Não foi possível restaurar sessão do Mercado Livre.',
+    };
+  }
 }

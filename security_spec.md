@@ -29,3 +29,6 @@
 10. **Value Poisoning on Update**: Member updates `/users/{uid}` setting `displayName` to a 500-character string or a boolean.
 11. **Timestamp Forgery**: Member creates `/users/{uid}` with a client-supplied past timestamp instead of `request.time`.
 12. **Array Overflow**: Member updates `/users/{uid}` with `preferredCategories` containing 25 items (> max 8).
+13. **Admin Session Vault Exfiltration**: Authenticated non-admin member tries to `get` or `list` `/whatsappSessionVault/primary` (denied by `isVerified() && isAdmin()` and `allow list: if false`).
+14. **Admin Session Vault Poisoning / Ghost Field**: Admin or attacker attempts to write `/whatsappSessionVault/other` or inject an extra field or malformed bundle not matching `^WA[ZE]1:[A-Za-z0-9+/=]+$` (denied by `docId == 'primary'` and `isValidWhatsappSessionVault`).
+15. **Mercado Livre Session Vault Isolation**: Non-admin tries to `get`, `list`, or write `/mlSessionVault/primary` (denied by `isVerified() && docId == 'primary' && isAdmin()` and `isValidMlSessionVault`).

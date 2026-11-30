@@ -1,5 +1,8 @@
+import crypto from 'crypto';
 import fs from 'fs';
+import net from 'net';
 import path from 'path';
+import zlib from 'zlib';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import {
@@ -41,13 +44,26 @@ export interface WhatsappDirectPublicStatus {
   connectedAt: string | null;
   lastError: string | null;
   groupsCount: number;
+  hasLocalSession: boolean;
+  sessionRevision: number;
+}
+
+export interface WhatsappSendMediaOptions {
+  imageUrl?: string | null;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
-const AUTH_DIR = path.join(DATA_DIR, 'whatsapp-auth');
+const PUBLIC_DIR = path.resolve(process.cwd(), 'public');
+const AUTH_DIR = process.env.WHATSAPP_AUTH_DIR
+  ? path.resolve(process.env.WHATSAPP_AUTH_DIR)
+  : path.join(DATA_DIR, 'whatsapp-auth');
 const SILENT_LOGGER = pino({level: 'silent'});
 const GROUP_METADATA_TTL_MS = 5 * 60 * 1000;
 const MAX_STORED_SENT_MESSAGES = 150;
+const MAX_BACKUP_BUNDLE_CHARS = 860_000;
+const MAX_BACKUP_RAW_BYTES = 1_800_000;
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const SAFE_AUTH_FILENAME_RE = /^[a-zA-Z0-9._-]+\.json$/;
 
 class SimpleMemoryCacheStore implements CacheStore {
   private readonly store = new Map<string, unknown>();
@@ -90,9 +106,11 @@ let connectedAt: string | null = null;
 let lastError: string | null = null;
 let cachedGroups: WhatsappDirectGroup[] = [];
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let revisionBumpTimer: ReturnType<typeof setTimeout> | null = null;
 let isStartingSocket = false;
 let manualDisconnectFlag = false;
 let qrGenerationCount = 0;
+let sessionRevision = 0;
 let onStatusChangeCallback: ((status: WhatsappDirectPublicStatus) => void) | null = null;
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> {
@@ -113,7 +131,35 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: 
   });
 }
 
-function storeSentMessage(remoteJid: string | null | undefined, id: string | null | undefined, msg: proto.IMessage | null | undefined) {
+function getOptionalSessionCipherKey(): Buffer | null {
+  const secret = (process.env.WHATSAPP_SESSION_SECRET || '').trim();
+  if (!secret) return null;
+  return crypto.scryptSync(secret, 'megaachados027-wa-vault-v1', 32);
+}
+
+function bumpSessionRevisionDebounced(immediate = false) {
+  if (immediate) {
+    if (revisionBumpTimer) {
+      clearTimeout(revisionBumpTimer);
+      revisionBumpTimer = null;
+    }
+    sessionRevision += 1;
+    notifyStatusChange();
+    return;
+  }
+  if (revisionBumpTimer) return;
+  revisionBumpTimer = setTimeout(() => {
+    revisionBumpTimer = null;
+    sessionRevision += 1;
+    notifyStatusChange();
+  }, 1500);
+}
+
+function storeSentMessage(
+  remoteJid: string | null | undefined,
+  id: string | null | undefined,
+  msg: proto.IMessage | null | undefined,
+) {
   if (!remoteJid || !id || !msg) return;
   const cacheKey = `${remoteJid}:${id}`;
   if (sentMessageStore.size >= MAX_STORED_SENT_MESSAGES) {
@@ -193,7 +239,7 @@ function clearAuthDir() {
   }
 }
 
-function hasSavedAuthCreds(): boolean {
+export function hasSavedWhatsappAuthCreds(): boolean {
   try {
     return fs.existsSync(path.join(AUTH_DIR, 'creds.json'));
   } catch {
@@ -219,6 +265,8 @@ export function getWhatsappDirectStatus(): WhatsappDirectPublicStatus {
     connectedAt,
     lastError,
     groupsCount: cachedGroups.length,
+    hasLocalSession: hasSavedWhatsappAuthCreds(),
+    sessionRevision,
   };
 }
 
@@ -242,6 +290,223 @@ function closeSocketSilently() {
       // Ignore close error
     }
     activeSock = null;
+  }
+}
+
+function getAuthFilePriority(filename: string): number {
+  if (filename === 'creds.json') return 0;
+  if (filename.startsWith('app-state-sync-key-')) return 1;
+  if (filename.startsWith('app-state-sync-version-')) return 2;
+  if (filename.startsWith('sender-key-')) return 3;
+  if (filename.startsWith('session-')) return 4;
+  if (filename.startsWith('lid-mapping-')) return 5;
+  if (filename.startsWith('pre-key-')) return 6;
+  return 7;
+}
+
+export function exportWhatsappDirectSessionBundle(): {
+  ok: boolean;
+  bundle: string | null;
+  filesCount: number;
+  revision: number;
+  error?: string;
+} {
+  if (!hasSavedWhatsappAuthCreds()) {
+    return {
+      ok: false,
+      bundle: null,
+      filesCount: 0,
+      revision: sessionRevision,
+      error: 'Nenhuma sessão local do WhatsApp disponível para backup.',
+    };
+  }
+
+  try {
+    const entries = fs
+      .readdirSync(AUTH_DIR, {withFileTypes: true})
+      .filter((entry) => entry.isFile() && SAFE_AUTH_FILENAME_RE.test(entry.name))
+      .map((entry) => {
+        const resolved = path.resolve(AUTH_DIR, entry.name);
+        const stat = fs.statSync(resolved);
+        return {
+          name: entry.name,
+          resolved,
+          priority: getAuthFilePriority(entry.name),
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+        };
+      })
+      .filter((item) => item.resolved.startsWith(AUTH_DIR + path.sep))
+      .sort((a, b) => a.priority - b.priority || b.mtimeMs - a.mtimeMs);
+
+    const files: Record<string, string> = {};
+    let totalBytes = 0;
+
+    for (const item of entries) {
+      if (item.name !== 'creds.json' && totalBytes + item.size > MAX_BACKUP_RAW_BYTES) {
+        continue;
+      }
+      const content = fs.readFileSync(item.resolved, 'utf8');
+      files[item.name] = content;
+      totalBytes += Buffer.byteLength(content, 'utf8');
+    }
+
+    if (!files['creds.json']) {
+      return {
+        ok: false,
+        bundle: null,
+        filesCount: 0,
+        revision: sessionRevision,
+        error: 'Arquivo creds.json ausente na sessão do WhatsApp.',
+      };
+    }
+
+    const compressed = zlib.gzipSync(Buffer.from(JSON.stringify({v: 1, files}), 'utf8'), {
+      level: 9,
+    });
+    const cipherKey = getOptionalSessionCipherKey();
+    let bundle: string;
+    if (cipherKey) {
+      const iv = crypto.randomBytes(12);
+      const cipher = crypto.createCipheriv('aes-256-gcm', cipherKey, iv);
+      const encrypted = Buffer.concat([cipher.update(compressed), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      bundle = `WAE1:${Buffer.concat([iv, tag, encrypted]).toString('base64')}`;
+    } else {
+      bundle = `WAZ1:${compressed.toString('base64')}`;
+    }
+
+    if (bundle.length > MAX_BACKUP_BUNDLE_CHARS) {
+      // Fallback: pack only creds.json + app-state-sync-key + sender-key files to stay strictly under Firestore 1MB cap
+      const essentialFiles: Record<string, string> = {'creds.json': files['creds.json']};
+      for (const [name, content] of Object.entries(files)) {
+        if (
+          name !== 'creds.json' &&
+          (name.startsWith('app-state-sync-key-') ||
+            name.startsWith('sender-key-') ||
+            name.startsWith('lid-mapping-'))
+        ) {
+          essentialFiles[name] = content;
+        }
+      }
+      const compactCompressed = zlib.gzipSync(
+        Buffer.from(JSON.stringify({v: 1, files: essentialFiles}), 'utf8'),
+        {level: 9},
+      );
+      if (cipherKey) {
+        const iv = crypto.randomBytes(12);
+        const cipher = crypto.createCipheriv('aes-256-gcm', cipherKey, iv);
+        const encrypted = Buffer.concat([cipher.update(compactCompressed), cipher.final()]);
+        const tag = cipher.getAuthTag();
+        bundle = `WAE1:${Buffer.concat([iv, tag, encrypted]).toString('base64')}`;
+      } else {
+        bundle = `WAZ1:${compactCompressed.toString('base64')}`;
+      }
+    }
+
+    return {
+      ok: true,
+      bundle,
+      filesCount: Object.keys(files).length,
+      revision: Math.max(1, sessionRevision),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      bundle: null,
+      filesCount: 0,
+      revision: sessionRevision,
+      error:
+        err instanceof Error
+          ? `Falha ao gerar backup da sessão: ${err.message}`
+          : 'Falha ao gerar backup da sessão.',
+    };
+  }
+}
+
+export async function importWhatsappDirectSessionBundle(
+  bundle: string,
+): Promise<{ok: boolean; status: WhatsappDirectPublicStatus; error?: string}> {
+  const trimmed = String(bundle || '').trim();
+  if (!trimmed || trimmed.length < 20 || trimmed.length > 900_000) {
+    return {
+      ok: false,
+      status: getWhatsappDirectStatus(),
+      error: 'Backup de sessão do WhatsApp inválido ou fora do tamanho permitido.',
+    };
+  }
+
+  let gzBuffer: Buffer;
+  try {
+    if (trimmed.startsWith('WAE1:')) {
+      const cipherKey = getOptionalSessionCipherKey();
+      if (!cipherKey) {
+        return {
+          ok: false,
+          status: getWhatsappDirectStatus(),
+          error:
+            'Sessão criptografada requer a variável WHATSAPP_SESSION_SECRET configurada no servidor.',
+        };
+      }
+      const raw = Buffer.from(trimmed.slice(5), 'base64');
+      if (raw.length < 29) {
+        throw new Error('Pacote criptografado incompleto.');
+      }
+      const iv = raw.subarray(0, 12);
+      const tag = raw.subarray(12, 28);
+      const ciphertext = raw.subarray(28);
+      const decipher = crypto.createDecipheriv('aes-256-gcm', cipherKey, iv);
+      decipher.setAuthTag(tag);
+      gzBuffer = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    } else if (trimmed.startsWith('WAZ1:')) {
+      gzBuffer = Buffer.from(trimmed.slice(5), 'base64');
+    } else {
+      return {
+        ok: false,
+        status: getWhatsappDirectStatus(),
+        error: 'Formato de backup da sessão do WhatsApp não reconhecido.',
+      };
+    }
+
+    const decompressed = zlib.gunzipSync(gzBuffer, {maxOutputLength: 4 * 1024 * 1024});
+    const parsed = JSON.parse(decompressed.toString('utf8')) as {
+      v?: number;
+      files?: Record<string, unknown>;
+    };
+    if (!parsed || typeof parsed !== 'object' || !parsed.files || typeof parsed.files !== 'object') {
+      throw new Error('Estrutura do backup inválida.');
+    }
+    if (typeof parsed.files['creds.json'] !== 'string' || !parsed.files['creds.json'].trim()) {
+      throw new Error('Credenciais creds.json ausentes no backup.');
+    }
+
+    // Validate JSON syntax of creds.json before touching disk
+    JSON.parse(parsed.files['creds.json']);
+
+    closeSocketSilently();
+    clearAuthDir();
+    ensureAuthDir();
+
+    for (const [name, content] of Object.entries(parsed.files)) {
+      if (!SAFE_AUTH_FILENAME_RE.test(name) || typeof content !== 'string') continue;
+      const targetPath = path.resolve(AUTH_DIR, name);
+      if (!targetPath.startsWith(AUTH_DIR + path.sep)) continue;
+      fs.writeFileSync(targetPath, content, {encoding: 'utf8', mode: 0o600});
+    }
+
+    manualDisconnectFlag = false;
+    groupMetadataCache.clear();
+    const status = await startWhatsappDirectConnection({forceFresh: false});
+    return {ok: true, status};
+  } catch (err) {
+    return {
+      ok: false,
+      status: getWhatsappDirectStatus(),
+      error:
+        err instanceof Error
+          ? `Não foi possível restaurar a sessão salva: ${err.message}`
+          : 'Não foi possível restaurar a sessão salva do WhatsApp.',
+    };
   }
 }
 
@@ -320,8 +585,15 @@ export async function startWhatsappDirectConnection(options?: {
 
     activeSock = sock;
 
-    sock.ev.on('creds.update', () => {
-      void saveCreds();
+    sock.ev.on('creds.update', async () => {
+      try {
+        await saveCreds();
+        if (currentStatus === 'connected') {
+          bumpSessionRevisionDebounced(false);
+        }
+      } catch {
+        // Ignore transient save error
+      }
     });
 
     sock.ev.on('groups.update', (updates) => {
@@ -393,7 +665,7 @@ export async function startWhatsappDirectConnection(options?: {
         connectedPhone = extractPhoneFromJid(sock.user?.id);
         connectedName = sock.user?.name || 'WhatsApp Conectado';
         connectedAt = new Date().toISOString();
-        notifyStatusChange();
+        bumpSessionRevisionDebounced(true);
         signalReady();
         // Preload groups & group metadata cache right after connecting
         void listWhatsappDirectGroups().catch(() => {});
@@ -447,7 +719,7 @@ export async function startWhatsappDirectConnection(options?: {
         const shouldAutoReconnect =
           statusCode === DisconnectReason.restartRequired ||
           wasConnected ||
-          hasSavedAuthCreds();
+          hasSavedWhatsappAuthCreds();
 
         if (shouldAutoReconnect) {
           currentStatus = 'connecting';
@@ -519,6 +791,10 @@ export async function disconnectWhatsappDirect(): Promise<WhatsappDirectPublicSt
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+  if (revisionBumpTimer) {
+    clearTimeout(revisionBumpTimer);
+    revisionBumpTimer = null;
+  }
   const sock = activeSock;
   activeSock = null;
   if (sock) {
@@ -550,11 +826,22 @@ export async function disconnectWhatsappDirect(): Promise<WhatsappDirectPublicSt
 }
 
 export async function autoRestoreWhatsappDirectSession(): Promise<void> {
-  if (!hasSavedAuthCreds()) return;
-  try {
-    await startWhatsappDirectConnection();
-  } catch {
-    // Non-fatal startup restore
+  if (hasSavedWhatsappAuthCreds()) {
+    try {
+      await startWhatsappDirectConnection();
+    } catch {
+      // Non-fatal startup restore
+    }
+    return;
+  }
+
+  const envBackup = (process.env.WHATSAPP_SESSION_BACKUP || '').trim();
+  if (envBackup) {
+    try {
+      await importWhatsappDirectSessionBundle(envBackup);
+    } catch {
+      // Non-fatal env backup restore
+    }
   }
 }
 
@@ -591,6 +878,154 @@ export async function listWhatsappDirectGroups(): Promise<WhatsappDirectGroup[]>
   }
 }
 
+function isPrivateOrBlockedHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    lower === 'localhost' ||
+    lower === '0.0.0.0' ||
+    lower === '::1' ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal') ||
+    lower.endsWith('.localhost')
+  ) {
+    return true;
+  }
+  const ipVersion = net.isIP(lower);
+  if (ipVersion === 4) {
+    const parts = lower.split('.').map(Number);
+    if (parts[0] === 10 || parts[0] === 127 || parts[0] === 0) return true;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+  }
+  if (ipVersion === 6) {
+    if (
+      lower === '::1' ||
+      lower.startsWith('fc') ||
+      lower.startsWith('fd') ||
+      lower.startsWith('fe80') ||
+      lower.startsWith('::ffff:127.') ||
+      lower.startsWith('::ffff:10.') ||
+      lower.startsWith('::ffff:192.168.') ||
+      lower.startsWith('::ffff:169.254.')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function detectImageMimeFromBuffer(buf: Buffer, headerType: string): string | null {
+  if (buf.length < 300) return null;
+  // JPEG magic: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  // PNG magic: 89 50 4E 47
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  // WebP magic: RIFF....WEBP
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  const cleanHeader = headerType.split(';')[0].trim().toLowerCase();
+  if (cleanHeader === 'image/jpeg' || cleanHeader === 'image/png' || cleanHeader === 'image/webp') {
+    return cleanHeader;
+  }
+  return null;
+}
+
+async function fetchSafeWhatsappImage(
+  rawImageUrl?: string | null,
+): Promise<{buffer: Buffer; mimetype: string} | null> {
+  const input = String(rawImageUrl || '').trim();
+  if (!input || input.length > 1500) return null;
+
+  // Support local app assets inside /public/assets/... safely
+  if (input.startsWith('/assets/')) {
+    try {
+      const cleanRel = input.replace(/^\/+/, '');
+      const resolved = path.resolve(PUBLIC_DIR, cleanRel);
+      if (!resolved.startsWith(PUBLIC_DIR + path.sep)) return null;
+      if (!fs.existsSync(resolved)) return null;
+      const stat = fs.statSync(resolved);
+      if (!stat.isFile() || stat.size > MAX_IMAGE_BYTES || stat.size < 300) return null;
+      const buf = fs.readFileSync(resolved);
+      const mime = detectImageMimeFromBuffer(buf, '');
+      if (!mime) return null;
+      return {buffer: buf, mimetype: mime};
+    } catch {
+      return null;
+    }
+  }
+
+  // Build candidate URLs (for Mercado Livre .webp images, try .jpg first so WhatsApp renders crisp JPEG!)
+  const candidateUrls: string[] = [];
+  if (/mlstatic\.com\/.+\.webp(\?|$)/i.test(input)) {
+    candidateUrls.push(input.replace(/\.webp(\?|$)/i, '.jpg$1'));
+  }
+  candidateUrls.push(input);
+
+  for (const candidate of candidateUrls) {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') continue;
+      if (parsed.username || parsed.password) continue;
+      if (isPrivateOrBlockedHost(parsed.hostname)) continue;
+
+      const resp = await fetch(parsed.toString(), {
+        method: 'GET',
+        redirect: 'follow',
+        signal: AbortSignal.timeout(7_000),
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          Accept: 'image/jpeg,image/png,image/webp;q=0.8,*/*;q=0.5',
+        },
+      });
+      if (!resp.ok) continue;
+
+      // Re-check final redirected host against SSRF blocklist
+      if (resp.url) {
+        try {
+          const finalParsed = new URL(resp.url);
+          if (
+            (finalParsed.protocol !== 'https:' && finalParsed.protocol !== 'http:') ||
+            isPrivateOrBlockedHost(finalParsed.hostname)
+          ) {
+            continue;
+          }
+        } catch {
+          continue;
+        }
+      }
+
+      const contentLength = Number(resp.headers.get('content-length') || 0);
+      if (contentLength > MAX_IMAGE_BYTES) continue;
+
+      const contentType = resp.headers.get('content-type') || '';
+      if (contentType.toLowerCase().includes('svg') || contentType.toLowerCase().includes('html')) {
+        continue;
+      }
+
+      const arrayBuffer = await resp.arrayBuffer();
+      if (arrayBuffer.byteLength < 300 || arrayBuffer.byteLength > MAX_IMAGE_BYTES) continue;
+
+      const buffer = Buffer.from(arrayBuffer);
+      const mimetype = detectImageMimeFromBuffer(buffer, contentType);
+      if (!mimetype) continue;
+
+      return {buffer, mimetype};
+    } catch {
+      // Try next candidate URL
+    }
+  }
+
+  return null;
+}
+
 function formatWhatsappSendError(err: unknown, meta?: GroupMetadata): string {
   const rawMessage = err instanceof Error ? err.message : String(err || 'Erro desconhecido');
   const lower = rawMessage.toLowerCase();
@@ -618,7 +1053,8 @@ function formatWhatsappSendError(err: unknown, meta?: GroupMetadata): string {
 export async function sendWhatsappDirectToGroup(
   groupJid: string,
   message: string,
-): Promise<{ok: boolean; detail: string}> {
+  options?: WhatsappSendMediaOptions,
+): Promise<{ok: boolean; detail: string; withImage?: boolean}> {
   if (!isWhatsappDirectConnected() || !activeSock) {
     return {ok: false, detail: 'WhatsApp direto (QR Code) não está conectado.'};
   }
@@ -636,15 +1072,30 @@ export async function sendWhatsappDirectToGroup(
 
   const sock = activeSock;
   let meta = await getCachedGroupMetadata(targetJid);
+  const media = options?.imageUrl ? await fetchSafeWhatsappImage(options.imageUrl) : null;
 
-  try {
+  const sendPayload = async (useMedia: boolean, timeoutMs: number) => {
+    const content =
+      useMedia && media
+        ? {image: media.buffer, caption: message, mimetype: media.mimetype}
+        : {text: message};
     const sent = await withTimeout(
-      sock.sendMessage(targetJid, {text: message}),
-      14_000,
-      'Tempo esgotado (14s) ao enviar mensagem para o grupo.',
+      sock.sendMessage(targetJid, content),
+      timeoutMs,
+      `Tempo esgotado (${Math.round(timeoutMs / 1000)}s) ao enviar mensagem para o grupo.`,
     );
     storeSentMessage(sent?.key?.remoteJid || targetJid, sent?.key?.id, sent?.message);
-    return {ok: true, detail: 'Enviado direto pelo WhatsApp conectado (QR Code)'};
+  };
+
+  try {
+    await sendPayload(Boolean(media), media ? 18_000 : 14_000);
+    return {
+      ok: true,
+      withImage: Boolean(media),
+      detail: media
+        ? 'Enviado com imagem direto pelo WhatsApp conectado (QR Code)'
+        : 'Enviado direto pelo WhatsApp conectado (QR Code)',
+    };
   } catch (firstErr) {
     const firstMsg = firstErr instanceof Error ? firstErr.message.toLowerCase() : '';
     const isPermissionError =
@@ -657,7 +1108,7 @@ export async function sendWhatsappDirectToGroup(
       return {ok: false, detail: formatWhatsappSendError(firstErr, meta)};
     }
 
-    // Retry once after forcing a fresh groupMetadata sync (resolves stale LID / SenderKey sessions)
+    // Retry once after forcing a fresh groupMetadata sync (if media upload failed, fall back cleanly to text)
     try {
       groupMetadataCache.delete(targetJid);
       try {
@@ -671,18 +1122,36 @@ export async function sendWhatsappDirectToGroup(
           meta = refreshed;
         }
       } catch {
-        // Proceed with retry even if metadata refresh failed
+        // Proceed with retry
       }
 
       await new Promise((resolve) => setTimeout(resolve, 600));
-      const sentRetry = await withTimeout(
-        sock.sendMessage(targetJid, {text: message}),
-        11_000,
-        'Tempo esgotado na segunda tentativa de envio para o grupo.',
-      );
-      storeSentMessage(sentRetry?.key?.remoteJid || targetJid, sentRetry?.key?.id, sentRetry?.message);
-      return {ok: true, detail: 'Enviado direto pelo WhatsApp conectado (QR Code)'};
+      const fallbackToTextOnly =
+        Boolean(media) &&
+        (firstMsg.includes('upload') || firstMsg.includes('media') || firstMsg.includes('mime'));
+      await sendPayload(!fallbackToTextOnly && Boolean(media), 13_000);
+      return {
+        ok: true,
+        withImage: !fallbackToTextOnly && Boolean(media),
+        detail:
+          !fallbackToTextOnly && media
+            ? 'Enviado com imagem direto pelo WhatsApp conectado (QR Code)'
+            : 'Enviado direto pelo WhatsApp conectado (QR Code)',
+      };
     } catch (retryErr) {
+      // Last-chance fallback: if image upload failed on retry, try text-only once
+      if (media && isWhatsappDirectConnected() && activeSock === sock) {
+        try {
+          await sendPayload(false, 10_000);
+          return {
+            ok: true,
+            withImage: false,
+            detail: 'Enviado direto pelo WhatsApp conectado (QR Code)',
+          };
+        } catch {
+          // Fall through to formatted error
+        }
+      }
       return {ok: false, detail: formatWhatsappSendError(retryErr, meta)};
     }
   }
@@ -691,7 +1160,8 @@ export async function sendWhatsappDirectToGroup(
 export async function sendWhatsappDirectToPhone(
   phoneInput: string,
   message: string,
-): Promise<{ok: boolean; detail: string}> {
+  options?: WhatsappSendMediaOptions,
+): Promise<{ok: boolean; detail: string; withImage?: boolean}> {
   if (!isWhatsappDirectConnected() || !activeSock) {
     return {ok: false, detail: 'WhatsApp direto (QR Code) não está conectado.'};
   }
@@ -721,13 +1191,41 @@ export async function sendWhatsappDirectToPhone(
         // Proceed with standard JID
       }
     }
-    const sent = await withTimeout(
-      sock.sendMessage(targetJid, {text: message}),
-      16_000,
-      'Tempo esgotado (16s) ao enviar mensagem no privado.',
-    );
-    storeSentMessage(sent?.key?.remoteJid || targetJid, sent?.key?.id, sent?.message);
-    return {ok: true, detail: 'Enviado direto pelo WhatsApp (QR Code)'};
+
+    const media = options?.imageUrl ? await fetchSafeWhatsappImage(options.imageUrl) : null;
+    try {
+      const content = media
+        ? {image: media.buffer, caption: message, mimetype: media.mimetype}
+        : {text: message};
+      const sent = await withTimeout(
+        sock.sendMessage(targetJid, content),
+        media ? 18_000 : 16_000,
+        'Tempo esgotado ao enviar mensagem no privado.',
+      );
+      storeSentMessage(sent?.key?.remoteJid || targetJid, sent?.key?.id, sent?.message);
+      return {
+        ok: true,
+        withImage: Boolean(media),
+        detail: media
+          ? 'Enviado com imagem direto pelo WhatsApp (QR Code)'
+          : 'Enviado direto pelo WhatsApp (QR Code)',
+      };
+    } catch (mediaErr) {
+      if (media) {
+        const sentFallback = await withTimeout(
+          sock.sendMessage(targetJid, {text: message}),
+          12_000,
+          'Tempo esgotado ao enviar mensagem no privado.',
+        );
+        storeSentMessage(
+          sentFallback?.key?.remoteJid || targetJid,
+          sentFallback?.key?.id,
+          sentFallback?.message,
+        );
+        return {ok: true, withImage: false, detail: 'Enviado direto pelo WhatsApp (QR Code)'};
+      }
+      throw mediaErr;
+    }
   } catch (err) {
     return {
       ok: false,

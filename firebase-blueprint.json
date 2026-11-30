@@ -267,6 +267,93 @@
         }
       },
       "required": ["uid", "displayName", "phoneNumber", "optIn", "receiveProducts", "receiveFlights", "createdAt", "updatedAt"]
+    },
+    "WhatsappSessionVault": {
+      "title": "WhatsappSessionVault",
+      "description": "Admin-only compressed cloud backup of the linked direct WhatsApp session and official group selection for automatic reconnection across server restarts.",
+      "type": "object",
+      "properties": {
+        "sessionBundle": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 900000,
+          "pattern": "^WA[ZE]1:[A-Za-z0-9+/=]+$",
+          "description": "Gzip-compressed (and optionally encrypted) Baileys multi-file auth snapshot."
+        },
+        "connectedPhone": {
+          "type": "string",
+          "maxLength": 24,
+          "description": "Linked admin WhatsApp phone number."
+        },
+        "connectedName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Linked admin WhatsApp profile name."
+        },
+        "groupJid": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Selected official WhatsApp group JID for automatic restoration."
+        },
+        "groupName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Selected official WhatsApp group display name."
+        },
+        "revision": {
+          "type": "number",
+          "description": "Monotonic session backup revision counter."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Verified administrator UID who saved the snapshot."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest cloud session backup."
+        }
+      },
+      "required": ["sessionBundle", "connectedPhone", "connectedName", "groupJid", "groupName", "revision", "updatedByUid", "updatedAt"]
+    },
+    "MlSessionVault": {
+      "title": "MlSessionVault",
+      "description": "Strictly admin-only compressed cloud backup of the Mercado Livre Link Builder session and shortlink cache so the admin does not have to log in repeatedly.",
+      "type": "object",
+      "properties": {
+        "sessionBundle": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 700000,
+          "pattern": "^ML[ZE]1:[A-Za-z0-9+/=]+$",
+          "description": "Gzip-compressed (and optionally encrypted) Mercado Livre session and shortlink cache snapshot."
+        },
+        "tag": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Mercado Livre affiliate tag identifier."
+        },
+        "verified": {
+          "type": "boolean",
+          "description": "Whether the saved Mercado Livre session passed live shortlink generation verification."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Verified administrator UID who saved the Mercado Livre session."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest cloud backup."
+        }
+      },
+      "required": ["sessionBundle", "tag", "verified", "updatedByUid", "updatedAt"]
     }
   },
   "firestore": {
@@ -305,6 +392,18 @@
         "$ref": "#/entities/WhatsappSubscriber"
       },
       "description": "PII-isolated customer WhatsApp phone links (owner self-service + admin forwarding access)."
+    },
+    "/whatsappSessionVault/{docId}": {
+      "schema": {
+        "$ref": "#/entities/WhatsappSessionVault"
+      },
+      "description": "Strictly admin-only cloud backup of the direct WhatsApp session (document id 'primary')."
+    },
+    "/mlSessionVault/{docId}": {
+      "schema": {
+        "$ref": "#/entities/MlSessionVault"
+      },
+      "description": "Strictly admin-only cloud backup of the Mercado Livre Link Builder session (document id 'primary')."
     }
   }
 }

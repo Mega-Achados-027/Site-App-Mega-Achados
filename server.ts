@@ -46,9 +46,11 @@ import {
 import {normalizePhoneE164} from './src/utils/phone.ts';
 import {
   clearMlSession,
+  exportMlSessionBundle,
   generateMlAffiliateLinkWithSession,
   getCachedMlShortUrl,
   getMlSessionStatus,
+  importMlSessionBundle,
   isMlSessionConnected,
   isOfficialMlShortUrl,
   parseMlSessionInput,
@@ -57,11 +59,14 @@ import {
 import {
   autoRestoreWhatsappDirectSession,
   disconnectWhatsappDirect,
+  exportWhatsappDirectSessionBundle,
   getWhatsappDirectStatus,
+  importWhatsappDirectSessionBundle,
   isWhatsappDirectConnected,
   listWhatsappDirectGroups,
   sendWhatsappDirectToGroup,
   sendWhatsappDirectToPhone,
+  setWhatsappDirectStatusListener,
   startWhatsappDirectConnection,
 } from './server-utils/whatsappDirect.ts';
 
@@ -925,6 +930,10 @@ function createInitialState(): AppStateSnapshot {
     whatsappGroupInviteUrl: '',
     whatsappGroupJid: '',
     autoForwardAllDealsToGroup: true,
+    autoForwardCouponsToGroup: true,
+    couponGroupIntervalHours: 2,
+    lastCouponGroupSentAt: '',
+    nextCouponGroupSendAt: '',
     whatsappWebhookUrl: '',
     whatsappTemplate: DEFAULT_WHATSAPP_TEMPLATE,
     pushEnabled: true,
@@ -1505,11 +1514,42 @@ async function forwardDealsToWhatsappGroup(
   const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
 
   const createdEntries: GroupForwardEntry[] = [];
+  let updatedAnyDealAffiliateLink = false;
 
   for (const deal of deals) {
     if (!options?.force && existingDealIds.has(deal.id)) continue;
 
-    const message = buildGroupDealMessage(deal, groupName);
+    // Guarantee Mercado Livre deals use official Link Builder shortlinks (meli.la / mercadolivre.com/sec) BEFORE sending to WhatsApp!
+    let effectiveDeal = deal;
+    if (
+      deal.storeId === 'mercadolivre' &&
+      !isOfficialMlShortUrl(deal.affiliateUrl) &&
+      isMlSessionConnected()
+    ) {
+      const sourceUrl = deal.rawUrl || deal.affiliateUrl;
+      const cachedShort = getCachedMlShortUrl(sourceUrl);
+      if (cachedShort) {
+        effectiveDeal = {...deal, affiliateUrl: cachedShort};
+      } else {
+        try {
+          const gen = await generateMlAffiliateLinkWithSession(sourceUrl);
+          if (gen.ok && gen.shortUrl) {
+            effectiveDeal = {...deal, affiliateUrl: gen.shortUrl};
+          }
+        } catch {
+          // Keep existing affiliateUrl if ML API failed transiently
+        }
+      }
+      if (effectiveDeal.affiliateUrl !== deal.affiliateUrl) {
+        const idx = state.announcedDeals.findIndex((item) => item.id === deal.id);
+        if (idx !== -1) {
+          state.announcedDeals[idx] = {...state.announcedDeals[idx], affiliateUrl: effectiveDeal.affiliateUrl};
+          updatedAnyDealAffiliateLink = true;
+        }
+      }
+    }
+
+    const message = buildGroupDealMessage(effectiveDeal, groupName);
     let status: GroupForwardEntry['status'] = 'ready_for_group';
     const hasDirectQrReady = isWhatsappDirectConnected() && Boolean(groupJid);
     let lastAttemptDetail = hasDirectQrReady
@@ -1521,7 +1561,9 @@ async function forwardDealsToWhatsappGroup(
           : 'Pronto na fila do grupo (conecte o WhatsApp via QR Code ou Webhook para envio automático)';
 
     if (hasDirectQrReady) {
-      const directRes = await sendWhatsappDirectToGroup(groupJid, message);
+      const directRes = await sendWhatsappDirectToGroup(groupJid, message, {
+        imageUrl: effectiveDeal.imageUrl,
+      });
       if (directRes.ok) {
         status = 'webhook_sent';
         lastAttemptDetail = directRes.detail;
@@ -1529,7 +1571,7 @@ async function forwardDealsToWhatsappGroup(
         lastAttemptDetail = directRes.detail;
       }
       if (deals.length > 1) {
-        await new Promise((r) => setTimeout(r, 550));
+        await new Promise((r) => setTimeout(r, 650));
       }
     }
 
@@ -1584,14 +1626,18 @@ async function forwardDealsToWhatsappGroup(
       price: deal.announcedPrice,
       referencePrice: deal.referencePrice,
       discountPercent: deal.announcedDiscountPercent,
-      couponCode: deal.couponCode,
-      affiliateUrl: deal.affiliateUrl,
+      couponCode: effectiveDeal.couponCode,
+      affiliateUrl: effectiveDeal.affiliateUrl,
       groupName,
       message,
       status,
       createdAt: new Date().toISOString(),
       lastAttemptDetail,
     });
+  }
+
+  if (updatedAnyDealAffiliateLink) {
+    broadcast('announcedDeals:synced', state.announcedDeals);
   }
 
   if (createdEntries.length > 0) {
@@ -1603,6 +1649,187 @@ async function forwardDealsToWhatsappGroup(
   }
 
   return createdEntries;
+}
+
+let isSendingCouponGroupDigest = false;
+
+async function buildGroupCouponsDigestMessage(
+  coupons: StoreCoupon[],
+  groupName: string,
+): Promise<string> {
+  const activeCoupons = coupons.filter((c) => c.active && c.code && c.code.trim().length >= 3);
+  const byStore = new Map<string, StoreCoupon[]>();
+  for (const coupon of activeCoupons) {
+    const list = byStore.get(coupon.storeId) || [];
+    list.push(coupon);
+    byStore.set(coupon.storeId, list);
+  }
+
+  const selected: StoreCoupon[] = [];
+  let round = 0;
+  while (selected.length < 8 && round < 5) {
+    let addedInRound = false;
+    for (const list of byStore.values()) {
+      if (selected.length >= 8) break;
+      if (list[round]) {
+        selected.push(list[round]);
+        addedInRound = true;
+      }
+    }
+    if (!addedInRound) break;
+    round += 1;
+  }
+
+  const lines: string[] = [
+    `🎟️ *CUPONS ATIVOS AGORA · ${groupName}*`,
+    `Seleção atualizada a cada 2h para economizar ainda mais:`,
+    '',
+  ];
+
+  for (const coupon of selected) {
+    let targetUrl = coupon.affiliateUrl;
+    if (
+      coupon.storeId === 'mercadolivre' &&
+      !isOfficialMlShortUrl(targetUrl) &&
+      isMlSessionConnected()
+    ) {
+      const cached = getCachedMlShortUrl(targetUrl);
+      if (cached) {
+        targetUrl = cached;
+      } else {
+        try {
+          const gen = await generateMlAffiliateLinkWithSession(targetUrl);
+          if (gen.ok && gen.shortUrl) targetUrl = gen.shortUrl;
+        } catch {
+          // Keep existing coupon link
+        }
+      }
+    }
+
+    lines.push(`🏷️ *${coupon.storeName}* — ${coupon.discountLabel}`);
+    lines.push(`• Cupom: *${coupon.code}*`);
+    if (coupon.minPurchaseLabel) {
+      lines.push(`• Regra: ${coupon.minPurchaseLabel}`);
+    }
+    lines.push(`🔗 ${targetUrl}`);
+    lines.push('');
+  }
+
+  lines.push(`⚡ _Mega Achados 027 · Envio automático de cupons (a cada 2h)_`);
+  return lines.join('\n').trim();
+}
+
+async function forwardCouponsToWhatsappGroup(options?: {
+  force?: boolean;
+}): Promise<{ok: boolean; detail: string; couponsCount: number}> {
+  if (isSendingCouponGroupDigest) {
+    return {ok: false, detail: 'Envio de cupons já está em andamento.', couponsCount: 0};
+  }
+  if (!options?.force && state.botConfig.autoForwardCouponsToGroup === false) {
+    return {ok: false, detail: 'Envio automático de cupons está desativado.', couponsCount: 0};
+  }
+
+  const groupName = (state.botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027').trim();
+  const groupJid = String(state.botConfig.whatsappGroupJid || '').trim();
+  const groupInviteUrl = String(state.botConfig.whatsappGroupInviteUrl || '').trim();
+  const senderPhone = String(state.botConfig.whatsappPhone || '').trim();
+  const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
+  const hasDirectQrReady = isWhatsappDirectConnected() && Boolean(groupJid);
+
+  if (!hasDirectQrReady && !parsedWebhook) {
+    return {
+      ok: false,
+      detail: 'Conecte o WhatsApp via QR Code e selecione um Grupo (ou configure um Webhook) para enviar cupons.',
+      couponsCount: 0,
+    };
+  }
+
+  isSendingCouponGroupDigest = true;
+  try {
+    const activeCoupons = state.coupons.filter((c) => c.active);
+    if (activeCoupons.length === 0) {
+      await refreshStoreCoupons();
+    }
+    const finalCoupons = state.coupons.filter((c) => c.active);
+    if (finalCoupons.length === 0) {
+      return {ok: false, detail: 'Nenhum cupom ativo encontrado no momento.', couponsCount: 0};
+    }
+
+    const message = await buildGroupCouponsDigestMessage(finalCoupons, groupName);
+    let sentOk = false;
+    let detail = '';
+
+    if (hasDirectQrReady) {
+      const directRes = await sendWhatsappDirectToGroup(groupJid, message);
+      sentOk = directRes.ok;
+      detail = directRes.detail;
+    }
+
+    if (!sentOk && parsedWebhook) {
+      try {
+        const resp = await fetch(parsedWebhook.toString(), {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          signal: AbortSignal.timeout(8000),
+          body: JSON.stringify({
+            event: 'megaachados027.group_coupons_digest',
+            targetType: 'group',
+            senderPhone,
+            groupName,
+            groupJid,
+            groupInviteUrl,
+            couponsCount: finalCoupons.length,
+            message,
+            timestamp: new Date().toISOString(),
+          }),
+        });
+        sentOk = resp.ok;
+        detail = resp.ok
+          ? `Cupons enviados via Webhook (HTTP ${resp.status})`
+          : `Webhook retornou HTTP ${resp.status}`;
+      } catch (err) {
+        detail = err instanceof Error ? `Erro no Webhook: ${err.message}` : 'Erro no Webhook';
+      }
+    }
+
+    const nowMs = Date.now();
+    const intervalHours = Math.max(1, Number(state.botConfig.couponGroupIntervalHours) || 2);
+    if (sentOk) {
+      state.botConfig = {
+        ...state.botConfig,
+        lastCouponGroupSentAt: new Date(nowMs).toISOString(),
+        nextCouponGroupSendAt: new Date(nowMs + intervalHours * 60 * 60 * 1000).toISOString(),
+      };
+      const entry: GroupForwardEntry = {
+        id: `grp-coupons-${nowMs}`,
+        dealId: `coupons-${nowMs}`,
+        productName: `Resumo de Cupons Ativos (${Math.min(8, finalCoupons.length)} cupons)`,
+        storeName: 'Cupons das Lojas',
+        price: 0,
+        referencePrice: 0,
+        discountPercent: 0,
+        affiliateUrl: groupInviteUrl || 'https://megaachados027.app',
+        groupName,
+        message,
+        status: 'webhook_sent',
+        createdAt: new Date(nowMs).toISOString(),
+        lastAttemptDetail: detail,
+      };
+      const currentLog = Array.isArray(state.groupForwardLog) ? state.groupForwardLog : [];
+      state.groupForwardLog = [entry, ...currentLog].slice(0, 60);
+      saveState(state);
+      broadcast('botConfig:synced', state.botConfig);
+      broadcast('groupForwardLog:synced', state.groupForwardLog);
+    }
+
+    return {
+      ok: sentOk,
+      detail: detail || (sentOk ? 'Cupons enviados no grupo!' : 'Falha ao enviar cupons no grupo.'),
+      couponsCount: Math.min(8, finalCoupons.length),
+    };
+  } finally {
+    isSendingCouponGroupDigest = false;
+  }
 }
 
 let state = loadState();
@@ -5335,12 +5562,19 @@ pruneExpiredAndInvalidDeals(false);
 
 async function dispatchOptionalWebhook(webhookUrl: string, alert: AlertNotification): Promise<boolean> {
   if (isWhatsappDirectConnected()) {
+    const matchingProduct = state.products.find((p) => p.id === alert.productId);
+    const matchingDeal = state.announcedDeals.find((d) => d.productId === alert.productId);
+    const alertImageUrl = matchingDeal?.imageUrl || matchingProduct?.imageUrl || '';
     const groupJid = String(state.botConfig.whatsappGroupJid || '').trim();
     if (groupJid) {
-      const res = await sendWhatsappDirectToGroup(groupJid, alert.whatsappMessage);
+      const res = await sendWhatsappDirectToGroup(groupJid, alert.whatsappMessage, {
+        imageUrl: alertImageUrl,
+      });
       if (res.ok) return true;
     } else if (state.botConfig.whatsappPhone) {
-      const res = await sendWhatsappDirectToPhone(state.botConfig.whatsappPhone, alert.whatsappMessage);
+      const res = await sendWhatsappDirectToPhone(state.botConfig.whatsappPhone, alert.whatsappMessage, {
+        imageUrl: alertImageUrl,
+      });
       if (res.ok) return true;
     }
   }
@@ -7105,6 +7339,44 @@ async function startServer() {
     });
   });
 
+  app.get('/api/admin/mercadolivre-session/backup', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    const exported = exportMlSessionBundle();
+    if (!exported.ok || !exported.bundle) {
+      res.status(400).json({ok: false, error: exported.error || 'Sessão do Mercado Livre não conectada.'});
+      return;
+    }
+    res.json({
+      ok: true,
+      bundle: exported.bundle,
+      tag: exported.tag,
+      verified: exported.verified,
+    });
+  });
+
+  app.post('/api/admin/mercadolivre-session/restore', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    const bundle = typeof req.body?.bundle === 'string' ? req.body.bundle.trim() : '';
+    if (!bundle) {
+      res.status(400).json({ok: false, error: 'Backup da sessão do Mercado Livre não informado.'});
+      return;
+    }
+    const restored = importMlSessionBundle(bundle);
+    if (!restored.ok) {
+      res.status(400).json({ok: false, error: restored.error || 'Falha ao restaurar sessão do Mercado Livre.'});
+      return;
+    }
+    // Immediately upgrade active ML deals in the background to official shortlinks
+    void upgradeActiveMlDealsToOfficialShortLinks().catch(() => {});
+    res.json({ok: true, status: restored.status});
+  });
+
   app.delete('/api/stores/:id', (req, res) => {
     const store = state.stores.find((s) => s.id === req.params.id);
     if (!store) {
@@ -7266,6 +7538,14 @@ async function startServer() {
         typeof body.autoForwardAllDealsToGroup === 'boolean'
           ? body.autoForwardAllDealsToGroup
           : state.botConfig.autoForwardAllDealsToGroup !== false,
+      autoForwardCouponsToGroup:
+        typeof body.autoForwardCouponsToGroup === 'boolean'
+          ? body.autoForwardCouponsToGroup
+          : state.botConfig.autoForwardCouponsToGroup !== false,
+      couponGroupIntervalHours:
+        body.couponGroupIntervalHours !== undefined
+          ? Math.max(1, Math.min(24, Number(body.couponGroupIntervalHours) || 2))
+          : state.botConfig.couponGroupIntervalHours || 2,
       whatsappWebhookUrl:
         typeof body.whatsappWebhookUrl === 'string'
           ? body.whatsappWebhookUrl
@@ -7330,6 +7610,15 @@ async function startServer() {
 
     // Prefer direct WhatsApp QR Code session when connected (no Webhook required!)
     if (isWhatsappDirectConnected()) {
+      const dealIdFromBody = typeof req.body?.dealId === 'string' ? req.body.dealId.trim() : '';
+      const matchedDeal = dealIdFromBody
+        ? state.announcedDeals.find((d) => d.id === dealIdFromBody)
+        : undefined;
+      const imageUrlFromBody =
+        typeof req.body?.imageUrl === 'string' && req.body.imageUrl.trim()
+          ? req.body.imageUrl.trim()
+          : matchedDeal?.imageUrl || '';
+
       const directResults: Array<{
         uid: string;
         phoneNumber: string;
@@ -7339,14 +7628,16 @@ async function startServer() {
       }> = [];
       for (let i = 0; i < recipients.length; i++) {
         const recipient = recipients[i];
-        const sendRes = await sendWhatsappDirectToPhone(recipient.phoneNumber, message);
+        const sendRes = await sendWhatsappDirectToPhone(recipient.phoneNumber, message, {
+          imageUrl: imageUrlFromBody,
+        });
         directResults.push({
           ...recipient,
           ok: sendRes.ok,
           detail: sendRes.detail,
         });
         if (i < recipients.length - 1) {
-          await new Promise((r) => setTimeout(r, 550));
+          await new Promise((r) => setTimeout(r, 600));
         }
       }
       const sentCount = directResults.filter((r) => r.ok).length;
@@ -7775,16 +8066,23 @@ async function startServer() {
         customMsg ||
         `⚡ *Mega Achados 027 · Teste de Conexão Direta*\n\nSeu WhatsApp foi vinculado direto pelo QR Code do site! A partir de agora as promoções serão encaminhadas automaticamente sem precisar de Webhook.`;
 
+      const sampleImageUrl =
+        req.body?.includeSampleImage === false
+          ? ''
+          : typeof req.body?.imageUrl === 'string' && req.body.imageUrl.trim()
+            ? req.body.imageUrl.trim()
+            : state.announcedDeals[0]?.imageUrl || '';
+
       const result =
         targetMode === 'group' && groupJid
-          ? await sendWhatsappDirectToGroup(groupJid, message)
-          : await sendWhatsappDirectToPhone(fallbackPhone, message);
+          ? await sendWhatsappDirectToGroup(groupJid, message, {imageUrl: sampleImageUrl})
+          : await sendWhatsappDirectToPhone(fallbackPhone, message, {imageUrl: sampleImageUrl});
 
       if (!result.ok) {
         res.status(400).json({ok: false, error: result.detail});
         return;
       }
-      res.json({ok: true, detail: result.detail});
+      res.json({ok: true, detail: result.detail, withImage: Boolean(result.withImage)});
     } catch (err) {
       res.status(500).json({
         ok: false,
@@ -7792,6 +8090,95 @@ async function startServer() {
           err instanceof Error
             ? `Erro interno ao enviar mensagem de teste: ${err.message}`
             : 'Erro interno ao enviar mensagem de teste.',
+      });
+    }
+  });
+
+  app.get('/api/admin/whatsapp-direct/session-backup', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    const exported = exportWhatsappDirectSessionBundle();
+    if (!exported.ok || !exported.bundle) {
+      res.status(400).json({ok: false, error: exported.error || 'Nenhuma sessão disponível.'});
+      return;
+    }
+    const st = getWhatsappDirectStatus();
+    res.json({
+      ok: true,
+      bundle: exported.bundle,
+      filesCount: exported.filesCount,
+      revision: exported.revision,
+      connectedPhone: st.connectedPhone || '',
+      connectedName: st.connectedName || '',
+      groupJid: state.botConfig.whatsappGroupJid || '',
+      groupName: state.botConfig.whatsappGroupName || '',
+    });
+  });
+
+  app.post('/api/admin/whatsapp-direct/restore-session', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    const bundle = typeof req.body?.bundle === 'string' ? req.body.bundle.trim() : '';
+    if (!bundle) {
+      res.status(400).json({ok: false, error: 'Backup de sessão não informado.'});
+      return;
+    }
+    try {
+      const restoredGroupJid =
+        typeof req.body?.groupJid === 'string' ? req.body.groupJid.trim().slice(0, 120) : '';
+      const restoredGroupName =
+        typeof req.body?.groupName === 'string' ? req.body.groupName.trim().slice(0, 120) : '';
+      if (restoredGroupJid && !state.botConfig.whatsappGroupJid) {
+        state.botConfig = {
+          ...state.botConfig,
+          whatsappGroupJid: restoredGroupJid,
+          whatsappGroupName: restoredGroupName || state.botConfig.whatsappGroupName,
+        };
+        saveState(state);
+        broadcast('botConfig:synced', state.botConfig);
+      }
+
+      const imported = await importWhatsappDirectSessionBundle(bundle);
+      if (!imported.ok) {
+        res.status(400).json({ok: false, error: imported.error, status: imported.status});
+        return;
+      }
+      res.json({ok: true, status: imported.status});
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error:
+          err instanceof Error
+            ? `Erro ao restaurar sessão do WhatsApp: ${err.message}`
+            : 'Erro interno ao restaurar sessão do WhatsApp.',
+      });
+    }
+  });
+
+  app.post('/api/whatsapp-forwarder/dispatch-coupons', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    try {
+      const result = await forwardCouponsToWhatsappGroup({force: true});
+      if (!result.ok) {
+        res.status(400).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        detail:
+          err instanceof Error
+            ? `Erro ao enviar cupons no grupo: ${err.message}`
+            : 'Erro ao enviar cupons no grupo.',
+        couponsCount: 0,
       });
     }
   });
@@ -9476,6 +9863,23 @@ async function startServer() {
     void upgradeActiveMlDealsToOfficialShortLinks();
   }
 
+  // Broadcast direct WhatsApp status changes & automatically forward any recent unforwarded offers when connection opens
+  let lastWaConnectedState = false;
+  setWhatsappDirectStatusListener((waStatus) => {
+    const justConnected = waStatus.connected && !lastWaConnectedState;
+    lastWaConnectedState = waStatus.connected;
+    if (justConnected && state.botConfig.whatsappGroupJid && state.botConfig.autoForwardAllDealsToGroup !== false) {
+      const fifteenMinAgo = Date.now() - 15 * 60 * 1000;
+      const existingIds = new Set((state.groupForwardLog || []).map((e) => e.dealId));
+      const recentUnforwarded = state.announcedDeals
+        .filter((d) => !existingIds.has(d.id) && new Date(d.announcedAt).getTime() >= fifteenMinAgo)
+        .slice(0, 3);
+      if (recentUnforwarded.length > 0) {
+        void forwardDealsToWhatsappGroup(recentUnforwarded);
+      }
+    }
+  });
+
   // Restore saved direct WhatsApp QR session on startup if previously linked by admin
   void autoRestoreWhatsappDirectSession();
 
@@ -9483,7 +9887,7 @@ async function startServer() {
     // 1. Always enforce 3-hour deal TTL & active discount verification
     pruneExpiredAndInvalidDeals(true);
 
-    // 2. Automatically publish new real deals with specific coupons every 5 minutes
+    // 2. Automatically publish new real deals every 5 minutes (and forward every new offer to WhatsApp!)
     const nextDealPublishMs = state.dealFeedMeta?.nextPublishAt
       ? new Date(state.dealFeedMeta.nextPublishAt).getTime()
       : 0;
@@ -9499,7 +9903,28 @@ async function startServer() {
       void refreshStoreCoupons();
     }
 
-    // 4. Background price monitoring for Radar alerts
+    // 4. Automatically send active store coupons digest to the official WhatsApp group every 2 hours
+    if (
+      !isSendingCouponGroupDigest &&
+      state.botConfig.autoForwardCouponsToGroup !== false &&
+      ((isWhatsappDirectConnected() && Boolean(state.botConfig.whatsappGroupJid)) ||
+        Boolean(state.botConfig.whatsappWebhookUrl))
+    ) {
+      const intervalMs = Math.max(1, Number(state.botConfig.couponGroupIntervalHours) || 2) * 60 * 60 * 1000;
+      const lastSentMs = state.botConfig.lastCouponGroupSentAt
+        ? new Date(state.botConfig.lastCouponGroupSentAt).getTime()
+        : 0;
+      const nextDueMs = state.botConfig.nextCouponGroupSendAt
+        ? new Date(state.botConfig.nextCouponGroupSendAt).getTime()
+        : lastSentMs > 0
+          ? lastSentMs + intervalMs
+          : 0;
+      if (nextDueMs === 0 || Date.now() >= nextDueMs) {
+        void forwardCouponsToWhatsappGroup();
+      }
+    }
+
+    // 5. Background price monitoring for Radar alerts
     if (!state.botConfig.enabled) return;
     const intervalMs = Math.max(8, state.botConfig.scanIntervalSec) * 1000;
     if (Date.now() - lastAutoScanMs >= intervalMs) {

@@ -9,10 +9,15 @@ import {
   RefreshCw,
   Send,
   Smartphone,
+  Ticket,
   Unlink,
   Users,
 } from 'lucide-react';
 import {useAuth} from '../contexts/AuthContext.tsx';
+import {
+  clearWhatsappSessionFromCloud,
+  saveWhatsappSessionToCloud,
+} from '../utils/cloudSessionVault.ts';
 
 export interface WhatsappDirectStatusPayload {
   status: 'disconnected' | 'connecting' | 'qr_ready' | 'connected' | 'error';
@@ -24,6 +29,8 @@ export interface WhatsappDirectStatusPayload {
   connectedAt: string | null;
   lastError: string | null;
   groupsCount: number;
+  hasLocalSession?: boolean;
+  sessionRevision?: number;
 }
 
 interface WhatsappDirectGroup {
@@ -72,6 +79,8 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
   const [savingGroup, setSavingGroup] = useState(false);
 
   const [sendingTestMode, setSendingTestMode] = useState<'group' | 'self' | null>(null);
+  const [sendingCoupons, setSendingCoupons] = useState(false);
+  const [cloudSavedRev, setCloudSavedRev] = useState<number>(0);
   const [feedback, setFeedback] = useState<{type: 'success' | 'error'; text: string} | null>(null);
 
   useEffect(() => {
@@ -138,6 +147,28 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
     }
   }, [status?.connected, groups.length, loadGroups]);
 
+  // Immediately save session to Firestore cloud vault whenever connected or revision advances
+  useEffect(() => {
+    if (!isAdmin || !status?.connected) return;
+    const rev = status.sessionRevision || 1;
+    if (rev <= cloudSavedRev) return;
+    let active = true;
+    void (async () => {
+      try {
+        const headers = await getAdminAuthHeaders();
+        const saved = await saveWhatsappSessionToCloud(headers);
+        if (active && saved.ok) {
+          setCloudSavedRev(saved.revision || rev);
+        }
+      } catch {
+        // Non-fatal background save
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [isAdmin, status?.connected, status?.sessionRevision, cloudSavedRev, getAdminAuthHeaders]);
+
   if (!isAdmin) return null;
 
   const handleStartConnect = async (forceFresh = false) => {
@@ -197,10 +228,12 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
       if (res.ok && data) {
         setStatus(data);
         setGroups([]);
+        setCloudSavedRev(0);
         onConnectionChange?.(false, null);
+        await clearWhatsappSessionFromCloud().catch(() => {});
         setFeedback({
           type: 'success',
-          text: 'WhatsApp desconectado e sessão removida com segurança.',
+          text: 'WhatsApp desconectado e sessão removida do servidor e da nuvem.',
         });
       } else {
         setFeedback({
@@ -220,14 +253,53 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
     setFeedback(null);
     try {
       await onSelectGroup({id: picked.id, subject: picked.subject});
+      const headers = await getAdminAuthHeaders();
+      const cloudSaved = await saveWhatsappSessionToCloud(headers, {
+        groupJid: picked.id,
+        groupName: picked.subject,
+      }).catch(() => ({ok: false}));
       setFeedback({
         type: 'success',
-        text: `Grupo "${picked.subject}" vinculado! Todas as novas promoções serão enviadas automaticamente sem Webhook.`,
+        text: `Grupo "${picked.subject}" vinculado${cloudSaved.ok ? ' e salvo na nuvem' : ''}! Todas as novas promoções (com imagem) e cupons a cada 2h serão enviados automaticamente.`,
       });
     } catch {
       setFeedback({type: 'error', text: 'Erro ao salvar o grupo selecionado.'});
     } finally {
       setSavingGroup(false);
+    }
+  };
+
+  const handleSendCouponsNow = async () => {
+    setSendingCoupons(true);
+    setFeedback(null);
+    try {
+      const headers = await getAdminAuthHeaders();
+      const res = await fetch('/api/whatsapp-forwarder/dispatch-coupons', {
+        method: 'POST',
+        headers,
+      });
+      const {data} = await parseSafeJson<{ok?: boolean; detail?: string; error?: string; couponsCount?: number}>(res);
+      if (!res.ok || !data?.ok) {
+        setFeedback({
+          type: 'error',
+          text: data?.error || data?.detail || `Falha ao enviar cupons no grupo (HTTP ${res.status}).`,
+        });
+        return;
+      }
+      setFeedback({
+        type: 'success',
+        text: `Resumo com ${data.couponsCount || 'os'} cupons ativos enviado no grupo! Próximo envio automático em 2 horas.`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? `Erro de rede ao enviar cupons: ${err.message}`
+            : 'Erro de rede ao enviar cupons no grupo.',
+      });
+    } finally {
+      setSendingCoupons(false);
     }
   };
 
@@ -342,8 +414,8 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
                     <strong className="font-mono-num text-zinc-900 dark:text-zinc-100">
                       {status?.connectedPhone || 'Sessão ativa'}
                     </strong>
-                    {status?.connectedName ? ` · ${status.connectedName}` : ''}.
-                    Não é necessário configurar Webhook enquanto estiver conectado aqui.
+                    {status?.connectedName ? ` · ${status.connectedName}` : ''}.{' '}
+                    Sessão salva na nuvem (reconexão automática ao reabrir o site) · ofertas novas vão com imagem + cupons a cada 2h.
                   </p>
                 </div>
               </div>
@@ -451,24 +523,44 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
                 )}
               </button>
               {Boolean(selectedGroupId || currentGroupJid) && (
-                <button
-                  type="button"
-                  disabled={sendingTestMode !== null}
-                  onClick={() => void handleSendTestMessage('self')}
-                  className="w-full min-h-[38px] px-3 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-[#13141A] text-zinc-700 dark:text-zinc-300 text-xs font-medium inline-flex items-center justify-center gap-2 hover:border-zinc-400 dark:hover:border-zinc-500 disabled:opacity-50 transition-colors"
-                >
-                  {sendingTestMode === 'self' ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>Enviando no privado...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Phone className="w-3.5 h-3.5" />
-                      <span>Testar no Meu Próprio WhatsApp</span>
-                    </>
-                  )}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    disabled={sendingCoupons || sendingTestMode !== null}
+                    onClick={() => void handleSendCouponsNow()}
+                    className="w-full min-h-[38px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50 transition-colors"
+                  >
+                    {sendingCoupons ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Enviando cupons no grupo...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Ticket className="w-3.5 h-3.5" />
+                        <span>Enviar Cupons no Grupo Agora (Auto 2h)</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={sendingTestMode !== null || sendingCoupons}
+                    onClick={() => void handleSendTestMessage('self')}
+                    className="w-full min-h-[38px] px-3 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-[#13141A] text-zinc-700 dark:text-zinc-300 text-xs font-medium inline-flex items-center justify-center gap-2 hover:border-zinc-400 dark:hover:border-zinc-500 disabled:opacity-50 transition-colors"
+                  >
+                    {sendingTestMode === 'self' ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Enviando no privado...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Phone className="w-3.5 h-3.5" />
+                        <span>Testar no Meu Próprio WhatsApp</span>
+                      </>
+                    )}
+                  </button>
+                </>
               )}
             </div>
           </div>

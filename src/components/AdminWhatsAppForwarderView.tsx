@@ -365,6 +365,8 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
           senderPhone: forwarderSettings?.senderPhone || normalizePhoneE164(senderPhone) || '',
           senderDisplayName:
             forwarderSettings?.senderDisplayName || senderDisplayName || 'Mega Achados 027',
+          dealId: selectedDeal?.id || '',
+          imageUrl: selectedDeal?.imageUrl || '',
           message: composerMessage.trim(),
           recipients: matchedPrivateSubscribers.map((sub) => ({
             uid: sub.uid,

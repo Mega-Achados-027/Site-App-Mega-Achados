@@ -14,6 +14,10 @@ import {
   Unlink,
 } from 'lucide-react';
 import {useAuth} from '../contexts/AuthContext.tsx';
+import {
+  clearMlSessionFromCloud,
+  saveMlSessionToCloud,
+} from '../utils/cloudSessionVault.ts';
 
 interface MlSessionStatus {
   connected: boolean;
@@ -142,12 +146,16 @@ export const AdminMercadoLivreConnector: React.FC = () => {
       // Clear raw credentials from browser memory immediately after saving server-side
       setSessionInput('');
 
+      // Persist encrypted/compressed ML session backup to Firestore admin vault so it never disconnects on reload/restart
+      const cloudSaved = await saveMlSessionToCloud(headers).catch(() => ({ok: false}));
+
       if (data.verified && data.testShortUrl) {
         setFeedback({
           type: 'success',
-          text:
+          text: `${
             data.message ||
-            `Conta conectada e validada! Link oficial de teste gerado: ${data.testShortUrl}`,
+            `Conta conectada e validada! Link oficial de teste gerado: ${data.testShortUrl}`
+          }${cloudSaved.ok ? ' · Conexão salva na nuvem automaticamente!' : ''}`,
         });
       } else {
         setFeedback({
@@ -182,9 +190,10 @@ export const AdminMercadoLivreConnector: React.FC = () => {
         if (data.status) {
           setStatus(data.status);
         }
+        await clearMlSessionFromCloud().catch(() => {});
         setFeedback({
           type: 'success',
-          text: 'Sessão do Mercado Livre desconectada e removida do servidor.',
+          text: 'Sessão do Mercado Livre desconectada e removida do servidor e da nuvem.',
         });
       }
     } finally {

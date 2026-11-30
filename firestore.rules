@@ -182,6 +182,74 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidWhatsappSessionVault(data) {
+      return data.keys().hasAll([
+          'sessionBundle',
+          'connectedPhone',
+          'connectedName',
+          'groupJid',
+          'groupName',
+          'revision',
+          'updatedByUid',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'sessionBundle',
+          'connectedPhone',
+          'connectedName',
+          'groupJid',
+          'groupName',
+          'revision',
+          'updatedByUid',
+          'updatedAt'
+        ])
+        && data.sessionBundle is string
+        && data.sessionBundle.size() >= 20
+        && data.sessionBundle.size() <= 900000
+        && data.sessionBundle.matches('^WA[ZE]1:[A-Za-z0-9+/=]+$')
+        && data.connectedPhone is string
+        && data.connectedPhone.size() <= 24
+        && data.connectedName is string
+        && data.connectedName.size() <= 100
+        && data.groupJid is string
+        && data.groupJid.size() <= 120
+        && data.groupName is string
+        && data.groupName.size() <= 120
+        && data.revision is number
+        && data.revision >= 0
+        && data.revision <= 1000000000
+        && data.updatedByUid == request.auth.uid
+        && isValidId(data.updatedByUid)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMlSessionVault(data) {
+      return data.keys().hasAll([
+          'sessionBundle',
+          'tag',
+          'verified',
+          'updatedByUid',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'sessionBundle',
+          'tag',
+          'verified',
+          'updatedByUid',
+          'updatedAt'
+        ])
+        && data.sessionBundle is string
+        && data.sessionBundle.size() >= 20
+        && data.sessionBundle.size() <= 700000
+        && data.sessionBundle.matches('^ML[ZE]1:[A-Za-z0-9+/=]+$')
+        && data.tag is string
+        && data.tag.size() <= 80
+        && data.verified is bool
+        && data.updatedByUid == request.auth.uid
+        && isValidId(data.updatedByUid)
+        && data.updatedAt is timestamp;
+    }
+
     // --- Collection: /admins/{uid} ---
     match /admins/{uid} {
       allow get: if isSignedIn() && isValidId(uid) && (isOwner(uid) || isAdmin());
@@ -349,6 +417,57 @@ service cloud.firestore {
       allow delete: if isVerified()
         && isValidId(userId)
         && (isOwner(userId) || isAdmin());
+    }
+
+    // --- Collection: /whatsappSessionVault/{docId} (Strictly Admin-only persistent WhatsApp session cloud vault) ---
+    match /whatsappSessionVault/{docId} {
+      allow get: if isVerified() && docId == 'primary' && isAdmin();
+      allow list: if false;
+      allow create: if isVerified()
+        && docId == 'primary'
+        && isValidWhatsappSessionVault(incoming())
+        && incoming().updatedAt == request.time
+        && isAdmin();
+      allow update: if isVerified()
+        && docId == 'primary'
+        && isValidWhatsappSessionVault(incoming())
+        && incoming().updatedAt == request.time
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'sessionBundle',
+          'connectedPhone',
+          'connectedName',
+          'groupJid',
+          'groupName',
+          'revision',
+          'updatedByUid',
+          'updatedAt'
+        ]);
+      allow delete: if isVerified() && docId == 'primary' && isAdmin();
+    }
+
+    // --- Collection: /mlSessionVault/{docId} (Strictly Admin-only persistent Mercado Livre session cloud vault) ---
+    match /mlSessionVault/{docId} {
+      allow get: if isVerified() && docId == 'primary' && isAdmin();
+      allow list: if false;
+      allow create: if isVerified()
+        && docId == 'primary'
+        && isValidMlSessionVault(incoming())
+        && incoming().updatedAt == request.time
+        && isAdmin();
+      allow update: if isVerified()
+        && docId == 'primary'
+        && isValidMlSessionVault(incoming())
+        && incoming().updatedAt == request.time
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'sessionBundle',
+          'tag',
+          'verified',
+          'updatedByUid',
+          'updatedAt'
+        ]);
+      allow delete: if isVerified() && docId == 'primary' && isAdmin();
     }
   }
 }

@@ -105,6 +105,10 @@ export interface BotConfig {
   whatsappGroupInviteUrl?: string;
   whatsappGroupJid?: string;
   autoForwardAllDealsToGroup?: boolean;
+  autoForwardCouponsToGroup?: boolean;
+  couponGroupIntervalHours?: number;
+  lastCouponGroupSentAt?: string;
+  nextCouponGroupSendAt?: string;
   whatsappWebhookUrl: string;
   whatsappTemplate: string;
   pushEnabled: boolean;
