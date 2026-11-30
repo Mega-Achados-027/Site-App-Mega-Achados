@@ -8,6 +8,7 @@ import QRCode from 'qrcode';
 import {
   Browsers,
   DisconnectReason,
+  downloadMediaMessage,
   fetchLatestBaileysVersion,
   isJidBroadcast,
   makeCacheableSignalKeyStore,
@@ -50,6 +51,18 @@ export interface WhatsappDirectPublicStatus {
 
 export interface WhatsappSendMediaOptions {
   imageUrl?: string | null;
+  imageBuffer?: Buffer | null;
+  imageMimetype?: string | null;
+}
+
+export interface IncomingWhatsappGroupMessage {
+  messageId: string;
+  groupJid: string;
+  senderJid?: string;
+  text: string;
+  timestampMs: number;
+  hasImage: boolean;
+  downloadImage: () => Promise<{buffer: Buffer; mimetype: string} | null>;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -112,6 +125,9 @@ let manualDisconnectFlag = false;
 let qrGenerationCount = 0;
 let sessionRevision = 0;
 let onStatusChangeCallback: ((status: WhatsappDirectPublicStatus) => void) | null = null;
+let onIncomingGroupMessageCallback:
+  | ((msg: IncomingWhatsappGroupMessage) => void | Promise<void>)
+  | null = null;
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -220,6 +236,58 @@ export function setWhatsappDirectStatusListener(
   onStatusChangeCallback = cb;
 }
 
+export function setWhatsappDirectIncomingGroupMessageListener(
+  cb: (msg: IncomingWhatsappGroupMessage) => void | Promise<void>,
+) {
+  onIncomingGroupMessageCallback = cb;
+}
+
+function unwrapIncomingMessageContent(
+  raw: proto.IMessage | null | undefined,
+): proto.IMessage | null {
+  let current = raw || null;
+  for (let depth = 0; depth < 4 && current; depth++) {
+    if (current.ephemeralMessage?.message) {
+      current = current.ephemeralMessage.message;
+      continue;
+    }
+    if (current.viewOnceMessage?.message) {
+      current = current.viewOnceMessage.message;
+      continue;
+    }
+    if (current.viewOnceMessageV2?.message) {
+      current = current.viewOnceMessageV2.message;
+      continue;
+    }
+    if (current.viewOnceMessageV2Extension?.message) {
+      current = current.viewOnceMessageV2Extension.message;
+      continue;
+    }
+    break;
+  }
+  return current;
+}
+
+function extractTextFromIncomingMessage(content: proto.IMessage | null): string {
+  if (!content) return '';
+  if (typeof content.conversation === 'string' && content.conversation.trim()) {
+    return content.conversation.trim();
+  }
+  if (typeof content.extendedTextMessage?.text === 'string' && content.extendedTextMessage.text.trim()) {
+    return content.extendedTextMessage.text.trim();
+  }
+  if (typeof content.imageMessage?.caption === 'string' && content.imageMessage.caption.trim()) {
+    return content.imageMessage.caption.trim();
+  }
+  if (typeof content.videoMessage?.caption === 'string' && content.videoMessage.caption.trim()) {
+    return content.videoMessage.caption.trim();
+  }
+  if (typeof content.documentMessage?.caption === 'string' && content.documentMessage.caption.trim()) {
+    return content.documentMessage.caption.trim();
+  }
+  return '';
+}
+
 function ensureAuthDir() {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, {recursive: true});
@@ -285,6 +353,7 @@ function closeSocketSilently() {
       activeSock.ev.removeAllListeners('creds.update');
       activeSock.ev.removeAllListeners('groups.update');
       activeSock.ev.removeAllListeners('group-participants.update');
+      activeSock.ev.removeAllListeners('messages.upsert');
       activeSock.end(undefined);
     } catch {
       // Ignore close error
@@ -609,6 +678,71 @@ export async function startWhatsappDirectConnection(options?: {
     sock.ev.on('group-participants.update', ({id}) => {
       if (id) {
         groupMetadataCache.delete(id);
+      }
+    });
+
+    sock.ev.on('messages.upsert', ({messages, type}) => {
+      if (activeSock !== sock) return;
+      if (type !== 'notify') return;
+      const listener = onIncomingGroupMessageCallback;
+      if (!listener) return;
+
+      for (const webMsg of messages) {
+        try {
+          const remoteJid = String(webMsg.key?.remoteJid || '').trim();
+          const messageId = String(webMsg.key?.id || '').trim();
+          if (!remoteJid.endsWith('@g.us') || !messageId) continue;
+          if (webMsg.key?.fromMe) continue;
+
+          const rawTs = Number(webMsg.messageTimestamp || 0);
+          const timestampMs = rawTs > 0 ? (rawTs > 1e12 ? rawTs : rawTs * 1000) : Date.now();
+          // Ignore stale history messages older than 5 minutes
+          if (Date.now() - timestampMs > 5 * 60 * 1000) continue;
+
+          const unwrapped = unwrapIncomingMessageContent(webMsg.message);
+          const text = extractTextFromIncomingMessage(unwrapped);
+          if (!text) continue;
+
+          const hasImage = Boolean(unwrapped?.imageMessage);
+          const payload: IncomingWhatsappGroupMessage = {
+            messageId,
+            groupJid: remoteJid,
+            senderJid: webMsg.key?.participant || undefined,
+            text,
+            timestampMs,
+            hasImage,
+            downloadImage: async () => {
+              if (!hasImage) return null;
+              try {
+                const rawBuf = (await withTimeout(
+                  downloadMediaMessage(
+                    webMsg,
+                    'buffer',
+                    {},
+                    {
+                      logger: SILENT_LOGGER,
+                      reuploadRequest: sock.updateMediaMessage,
+                    },
+                  ),
+                  12_000,
+                  'Timeout ao baixar imagem da mensagem do grupo.',
+                )) as Buffer;
+                if (!Buffer.isBuffer(rawBuf) || rawBuf.length < 300 || rawBuf.length > MAX_IMAGE_BYTES) {
+                  return null;
+                }
+                const declaredMime = String(unwrapped?.imageMessage?.mimetype || '');
+                const detectedMime = detectImageMimeFromBuffer(rawBuf, declaredMime) || 'image/jpeg';
+                return {buffer: rawBuf, mimetype: detectedMime};
+              } catch {
+                return null;
+              }
+            },
+          };
+
+          void Promise.resolve(listener(payload)).catch(() => {});
+        } catch {
+          // Ignore malformed individual incoming message
+        }
       }
     });
 
@@ -1072,7 +1206,17 @@ export async function sendWhatsappDirectToGroup(
 
   const sock = activeSock;
   let meta = await getCachedGroupMetadata(targetJid);
-  const media = options?.imageUrl ? await fetchSafeWhatsappImage(options.imageUrl) : null;
+  const directBuf =
+    options?.imageBuffer && Buffer.isBuffer(options.imageBuffer) && options.imageBuffer.length >= 300
+      ? {
+          buffer: options.imageBuffer,
+          mimetype:
+            detectImageMimeFromBuffer(options.imageBuffer, options.imageMimetype || '') ||
+            options.imageMimetype ||
+            'image/jpeg',
+        }
+      : null;
+  const media = directBuf || (options?.imageUrl ? await fetchSafeWhatsappImage(options.imageUrl) : null);
 
   const sendPayload = async (useMedia: boolean, timeoutMs: number) => {
     const content =

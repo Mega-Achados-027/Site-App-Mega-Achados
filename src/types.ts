@@ -97,6 +97,43 @@ export interface MonthlySavingsEntry {
   topStore: string;
 }
 
+export interface WhatsappGroupMirrorSource {
+  jid: string;
+  subject: string;
+}
+
+export interface WhatsappGroupMirrorConfig {
+  enabled: boolean;
+  sourceGroups: WhatsappGroupMirrorSource[];
+  onlyWithConvertedAffiliateLink: boolean;
+  replaceCompetitorInvites: boolean;
+  appendFooter: boolean;
+  preserveImage: boolean;
+}
+
+export interface WhatsappMirrorConvertedLink {
+  storeId: string;
+  storeName: string;
+  originalUrl: string;
+  resolvedUrl: string;
+  convertedUrl: string;
+  usedMlLinkBuilder?: boolean;
+}
+
+export interface WhatsappMirrorLogEntry {
+  id: string;
+  sourceGroupJid: string;
+  sourceGroupName: string;
+  targetGroupName: string;
+  originalSnippet: string;
+  convertedMessage: string;
+  convertedLinks: WhatsappMirrorConvertedLink[];
+  hasImage: boolean;
+  status: 'queued' | 'sent' | 'skipped' | 'failed';
+  detail?: string;
+  createdAt: string;
+}
+
 export interface BotConfig {
   enabled: boolean;
   scanIntervalSec: number;
@@ -111,6 +148,7 @@ export interface BotConfig {
   nextCouponGroupSendAt?: string;
   whatsappWebhookUrl: string;
   whatsappTemplate: string;
+  whatsappGroupMirror?: WhatsappGroupMirrorConfig;
   pushEnabled: boolean;
   pushMinDiscount: number;
   quietHoursStart: string;
@@ -263,6 +301,7 @@ export interface AppStateSnapshot {
   dealFeedMeta?: DealFeedMeta;
   publishedProductHistory?: string[];
   groupForwardLog?: GroupForwardEntry[];
+  whatsappMirrorLog?: WhatsappMirrorLogEntry[];
   whatsappQueueStatus?: WhatsappQueueStatus;
   coupons: StoreCoupon[];
   couponMeta: CouponSyncMeta;

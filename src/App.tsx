@@ -625,6 +625,7 @@ export default function App() {
                   announcedDeals={announcedDeals}
                   dealFeedMeta={dealFeedMeta}
                   products={products}
+                  stores={stores}
                   whatsappGroupName={botConfig?.whatsappGroupName}
                   whatsappGroupInviteUrl={botConfig?.whatsappGroupInviteUrl}
                   onManualSearch={handleManualDealSearch}
@@ -1261,6 +1262,7 @@ export default function App() {
                   botConfig={botConfig}
                   announcedDeals={announcedDeals}
                   groupForwardLog={groupForwardLog}
+                  whatsappMirrorLog={state?.whatsappMirrorLog || []}
                   whatsappQueueStatus={state?.whatsappQueueStatus}
                   onUpdateBotConfig={handleUpdateBotConfig}
                 />

@@ -24,8 +24,10 @@ import type {
   DealFeedMeta,
   LiveProductStoreSearchResult,
   MonitoredProduct,
+  StoreConfig,
 } from '../types.ts';
 import {useAuth} from '../contexts/AuthContext.tsx';
+import {buildAffiliateUrl, isShortAffiliateUrl} from '../utils/affiliate.ts';
 import {formatBRL, formatRelativeTime} from '../utils/format.ts';
 import {ProductImage} from './ProductImage.tsx';
 
@@ -33,6 +35,7 @@ interface MemberDealsViewProps {
   announcedDeals: AnnouncedDeal[];
   dealFeedMeta?: DealFeedMeta;
   products: MonitoredProduct[];
+  stores: StoreConfig[];
   whatsappGroupName?: string;
   whatsappGroupInviteUrl?: string;
   onManualSearch: (opts?: {query?: string; category?: string}) => Promise<{
@@ -75,12 +78,14 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
   announcedDeals,
   dealFeedMeta,
   products,
+  stores,
   whatsappGroupName,
   whatsappGroupInviteUrl,
   onManualSearch,
   onLiveProductSearch,
   onRequireAuth,
 }) => {
+  const storeById = useMemo(() => new Map(stores.map((s) => [s.id, s])), [stores]);
   const {
     user,
     isDealSaved,
@@ -706,32 +711,43 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
                       </div>
 
                       {/* Store Affiliate Action Button */}
-                      <a
-                        href={offer.affiliateUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onClick={() => {
-                          if (topCoupon && !topCoupon.isPageActivation) {
-                            void handleCopyStoreCoupon(
-                              offer.storeId,
-                              topCoupon.code,
-                              topCoupon.isPageActivation,
-                            );
-                          }
-                        }}
-                        className={`w-full min-h-[40px] px-3.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors ${
-                          isBestPrice
-                            ? 'bg-red-600 hover:bg-red-700 text-white'
-                            : 'bg-zinc-900 dark:bg-zinc-800 hover:bg-zinc-800 dark:hover:bg-zinc-700 text-white'
-                        }`}
-                      >
-                        <span>
-                          {topCoupon
-                            ? `Ir para ${offer.storeName} com Cupom`
-                            : `Ver na ${offer.storeName}`}
-                        </span>
-                        <ExternalLink className="w-3.5 h-3.5" />
-                      </a>
+                      {(() => {
+                        const liveStore = storeById.get(offer.storeId);
+                        const effectiveHref =
+                          offer.affiliateUrl && isShortAffiliateUrl(offer.affiliateUrl)
+                            ? offer.affiliateUrl
+                            : liveStore && offer.rawUrl
+                              ? buildAffiliateUrl(offer.rawUrl, liveStore)
+                              : offer.affiliateUrl;
+                        return (
+                          <a
+                            href={effectiveHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={() => {
+                              if (topCoupon && !topCoupon.isPageActivation) {
+                                void handleCopyStoreCoupon(
+                                  offer.storeId,
+                                  topCoupon.code,
+                                  topCoupon.isPageActivation,
+                                );
+                              }
+                            }}
+                            className={`w-full min-h-[40px] px-3.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors ${
+                              isBestPrice
+                                ? 'bg-red-600 hover:bg-red-700 text-white'
+                                : 'bg-zinc-900 dark:bg-zinc-800 hover:bg-zinc-800 dark:hover:bg-zinc-700 text-white'
+                            }`}
+                          >
+                            <span>
+                              {topCoupon
+                                ? `Ir para ${offer.storeName} com Cupom`
+                                : `Ver na ${offer.storeName}`}
+                            </span>
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          </a>
+                        );
+                      })()}
                     </div>
                   );
                 })}
@@ -813,6 +829,13 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
             const saved = isDealSaved(deal.productId);
             const remainingLabel = formatRemainingTtl(deal.expiresAt, nowMs);
             const isCopied = copiedDealId === deal.id;
+            const matchedDealStore = storeById.get(deal.storeId);
+            const effectiveDealHref =
+              deal.affiliateUrl && isShortAffiliateUrl(deal.affiliateUrl)
+                ? deal.affiliateUrl
+                : matchedDealStore
+                  ? buildAffiliateUrl(deal.rawUrl || deal.affiliateUrl, matchedDealStore)
+                  : deal.affiliateUrl;
 
             return (
               <article
@@ -845,7 +868,7 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
                           title: deal.productName,
                           storeOrAirline: deal.storeName,
                           price: deal.announcedPrice,
-                          affiliateUrl: deal.affiliateUrl,
+                          affiliateUrl: effectiveDealHref,
                         });
                       }}
                       aria-label={
@@ -978,7 +1001,7 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
 
                   <div className="flex items-center gap-2">
                     <a
-                      href={deal.affiliateUrl}
+                      href={effectiveDealHref}
                       target="_blank"
                       rel="noopener noreferrer"
                       onClick={() => {

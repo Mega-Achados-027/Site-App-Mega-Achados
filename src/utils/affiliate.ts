@@ -88,8 +88,57 @@ export function buildAffiliateUrl(rawUrl: string, store?: StoreConfig | null): s
       return parsed.toString();
     }
 
+    const isAmazon =
+      store.id === 'amazon' ||
+      host.includes('amazon.');
+
+    if (isAmazon) {
+      // Strip any third-party Amazon affiliate/comparator parameters before injecting our own tag
+      for (const key of [
+        'tag',
+        'ascsubtag',
+        'linkCode',
+        'camp',
+        'creative',
+        'creativeASIN',
+        'ref',
+        'ref_',
+      ]) {
+        parsed.searchParams.delete(key);
+      }
+
+      let cleanAmazonTag = tag;
+      if (/^https?:\/\//i.test(cleanAmazonTag)) {
+        try {
+          const tagUrl = new URL(cleanAmazonTag);
+          cleanAmazonTag =
+            tagUrl.searchParams.get('tag') ||
+            tagUrl.searchParams.get('ascsubtag') ||
+            cleanAmazonTag;
+        } catch {
+          // Keep original value if URL parsing fails
+        }
+      } else if (cleanAmazonTag.includes('=')) {
+        const cleanedParams = new URLSearchParams(cleanAmazonTag.replace(/^\?/, ''));
+        cleanAmazonTag =
+          cleanedParams.get('tag') ||
+          cleanedParams.get(param) ||
+          cleanAmazonTag;
+      }
+
+      cleanAmazonTag = cleanAmazonTag.trim();
+      if (cleanAmazonTag && !/^https?:\/\//i.test(cleanAmazonTag)) {
+        parsed.searchParams.set(param || 'tag', cleanAmazonTag);
+      }
+      return parsed.toString();
+    }
+
     if (store.affiliateMode === 'template' && store.affiliateTemplate.trim()) {
-      return store.affiliateTemplate
+      const hasQuery = rawUrl.includes('?');
+      const safeTemplate = hasQuery
+        ? store.affiliateTemplate.replace(/\{raw_url\}\?/g, '{raw_url}&')
+        : store.affiliateTemplate;
+      return safeTemplate
         .replace(/\{url\}/g, encodeURIComponent(rawUrl))
         .replace(/\{raw_url\}/g, rawUrl)
         .replace(/\{id\}/g, encodeURIComponent(tag))
@@ -164,7 +213,7 @@ export function buildAffiliateUrl(rawUrl: string, store?: StoreConfig | null): s
 
     // Default: query parameter injection (supports multi-param strings like "matt_tool=123&matt_word=abc")
     if (tag.includes('=')) {
-      const extraParams = new URLSearchParams(tag);
+      const extraParams = new URLSearchParams(tag.replace(/^\?/, ''));
       extraParams.forEach((value, key) => {
         parsed.searchParams.set(key, value);
       });

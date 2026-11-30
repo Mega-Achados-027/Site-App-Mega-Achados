@@ -25,6 +25,7 @@ import type {
   BotConfig,
   GroupForwardEntry,
   WhatsappForwarderDispatchResult,
+  WhatsappMirrorLogEntry,
   WhatsappQueueStatus,
 } from '../types.ts';
 import {useAuth} from '../contexts/AuthContext.tsx';
@@ -38,12 +39,14 @@ import {
   normalizeWhatsappInviteUrl,
 } from '../utils/phone.ts';
 import {AdminWhatsAppDirectQrPanel} from './AdminWhatsAppDirectQrPanel.tsx';
+import {AdminWhatsAppGroupMirrorPanel} from './AdminWhatsAppGroupMirrorPanel.tsx';
 import {WhatsAppWebhookTutorialPanel} from './WhatsAppWebhookTutorialPanel.tsx';
 
 interface AdminWhatsAppForwarderViewProps {
   botConfig: BotConfig;
   announcedDeals: AnnouncedDeal[];
   groupForwardLog: GroupForwardEntry[];
+  whatsappMirrorLog?: WhatsappMirrorLogEntry[];
   whatsappQueueStatus?: WhatsappQueueStatus;
   onUpdateBotConfig: (patch: Partial<BotConfig>) => Promise<void>;
 }
@@ -81,6 +84,7 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
   botConfig,
   announcedDeals,
   groupForwardLog,
+  whatsappMirrorLog = [],
   whatsappQueueStatus,
   onUpdateBotConfig,
 }) => {
@@ -550,6 +554,15 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
           });
           setAutoForwardAllDealsToGroup(true);
         }}
+      />
+
+      {/* Promo Group Mirror / Cloner with Automatic Affiliate Link Conversion */}
+      <AdminWhatsAppGroupMirrorPanel
+        config={botConfig.whatsappGroupMirror}
+        targetGroupJid={groupJid}
+        targetGroupName={currentGroupName}
+        whatsappConnected={directQrConnected}
+        mirrorLog={whatsappMirrorLog}
       />
 
       {/* Interactive Step-by-Step WhatsApp & Webhook Setup Tutorial */}

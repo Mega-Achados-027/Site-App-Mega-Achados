@@ -53,6 +53,7 @@ const ALLOWED_ML_PRODUCT_HOSTS = new Set([
   'mercadolivre.com.br',
   'www.mercadolivre.com.br',
   'produto.mercadolivre.com.br',
+  'lista.mercadolivre.com.br',
   'mercadolibre.com.br',
   'www.mercadolibre.com.br',
   'meli.la',
@@ -861,5 +862,185 @@ export function importMlSessionBundle(bundle: string): {
           ? `Não foi possível restaurar sessão do Mercado Livre: ${err.message}`
           : 'Não foi possível restaurar sessão do Mercado Livre.',
     };
+  }
+}
+
+export interface MlLiveSearchHit {
+  title: string;
+  price: number;
+  originalPrice: number | null;
+  url: string;
+  imageUrl: string;
+  installments?: string;
+}
+
+function cleanMlDirectUrl(raw: string): string | null {
+  try {
+    const parsed = new URL(raw.trim());
+    const host = parsed.hostname.toLowerCase();
+    if (!host.includes('mercadolivre.') && !host.includes('mercadolibre.')) return null;
+    if (host.startsWith('lista.') || parsed.pathname.toLowerCase().startsWith('/social/')) {
+      return null;
+    }
+    if (/\/p\/MLB\d+/i.test(parsed.pathname) || /\/MLB-?\d{6,}/i.test(parsed.pathname)) {
+      return `https://${parsed.hostname}${parsed.pathname}`;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Searches Mercado Livre directly using the admin's authenticated session cookies so product search
+ * returns exact direct product URLs (/p/MLB... or /MLB-...) instead of falling back to search pages.
+ */
+export async function searchMlDirectProductsWithSession(
+  query: string,
+): Promise<MlLiveSearchHit[]> {
+  ensureSessionLoaded();
+  if (!inMemorySession || !inMemorySession.cookie.trim()) {
+    return [];
+  }
+
+  const cleanQuery = query.trim().slice(0, 120);
+  if (cleanQuery.length < 2) return [];
+
+  const slug = cleanQuery
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (!slug) return [];
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
+
+  try {
+    const resp = await fetch(`https://lista.mercadolivre.com.br/${encodeURIComponent(slug)}`, {
+      headers: {
+        'User-Agent': inMemorySession.userAgent || DEFAULT_UA,
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8',
+        Cookie: inMemorySession.cookie,
+        Referer: 'https://www.mercadolivre.com.br/',
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) return [];
+
+    const html = await resp.text();
+    if (!html || html.includes('suspicious-traffic-frontend')) {
+      return [];
+    }
+
+    const hits: MlLiveSearchHit[] = [];
+    const seenUrls = new Set<string>();
+
+    const pushHit = (hit: MlLiveSearchHit) => {
+      const cleanUrl = cleanMlDirectUrl(hit.url);
+      if (!cleanUrl || seenUrls.has(cleanUrl)) return;
+      if (!hit.title.trim() || !Number.isFinite(hit.price) || hit.price <= 5) return;
+      seenUrls.add(cleanUrl);
+      hits.push({
+        ...hit,
+        url: cleanUrl,
+        title: hit.title.trim().slice(0, 140),
+        price: Math.round(hit.price * 100) / 100,
+        originalPrice:
+          hit.originalPrice && hit.originalPrice > hit.price * 1.02
+            ? Math.round(hit.originalPrice * 100) / 100
+            : null,
+      });
+    };
+
+    // 1. Try JSON-LD structured product blocks first (cleanest title, price, URL, image)
+    const ldBlocks = html.match(/<script[^>]+type="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/gi) || [];
+    for (const block of ldBlocks) {
+      const inner = block.replace(/^<script[^>]*>/i, '').replace(/<\/script>$/i, '').trim();
+      try {
+        const parsed = JSON.parse(inner) as Record<string, unknown>;
+        const graph = Array.isArray(parsed['@graph']) ? parsed['@graph'] : [parsed];
+        for (const node of graph) {
+          if (!node || typeof node !== 'object') continue;
+          const rec = node as Record<string, unknown>;
+          if (rec['@type'] === 'Product') {
+            const offers = (rec.offers || {}) as Record<string, unknown>;
+            const price = Number(offers.price || offers.lowPrice || 0);
+            const url = String(offers.url || rec.url || '');
+            const title = String(rec.name || '');
+            const img = Array.isArray(rec.image)
+              ? String(rec.image[0] || '')
+              : String(rec.image || '');
+            pushHit({title, price, originalPrice: null, url, imageUrl: img});
+          } else if (rec['@type'] === 'ItemList' && Array.isArray(rec.itemListElement)) {
+            for (const entry of rec.itemListElement) {
+              const item = ((entry as Record<string, unknown>)?.item || entry) as Record<string, unknown>;
+              if (!item || typeof item !== 'object') continue;
+              const offers = (item.offers || {}) as Record<string, unknown>;
+              const price = Number(offers.price || offers.lowPrice || 0);
+              const url = String(offers.url || item.url || '');
+              const title = String(item.name || '');
+              const img = Array.isArray(item.image)
+                ? String(item.image[0] || '')
+                : String(item.image || '');
+              pushHit({title, price, originalPrice: null, url, imageUrl: img});
+            }
+          }
+        }
+      } catch {
+        // Skip malformed LD block
+      }
+    }
+
+    // 2. Fallback: parse Poly / UI search result cards directly from HTML
+    if (hits.length < 3) {
+      const cardSplits = html.split(/(?=<li[^>]+class="[^"]*ui-search-layout__item)/i).slice(1, 20);
+      for (const card of cardSplits) {
+        const linkMatch = card.match(
+          /href="(https:\/\/(?:www|produto)\.mercadolivre\.com\.br\/[^"]*(?:\/p\/MLB\d+|MLB-\d+)[^"]*)"/i,
+        );
+        if (!linkMatch?.[1]) continue;
+        const titleMatch =
+          card.match(/class="[^"]*poly-component__title[^"]*"[^>]*>([^<]{4,160})</i) ||
+          card.match(/class="[^"]*ui-search-item__title[^"]*"[^>]*>([^<]{4,160})</i) ||
+          card.match(/title="([^"]{4,160})"/i);
+        if (!titleMatch?.[1]) continue;
+
+        const priceFracMatches = [
+          ...card.matchAll(/class="[^"]*andes-money-amount__fraction[^"]*"[^>]*>([0-9.]+)</gi),
+        ];
+        if (priceFracMatches.length === 0) continue;
+
+        // First fraction can be original crossed-out price if preceded by andes-money-amount--previous
+        const hasPrev = /andes-money-amount--previous/i.test(card);
+        const parseNum = (s: string) => Number(s.replace(/\./g, ''));
+        let originalPrice: number | null = null;
+        let price = parseNum(priceFracMatches[0][1]);
+        if (hasPrev && priceFracMatches.length >= 2) {
+          originalPrice = parseNum(priceFracMatches[0][1]);
+          price = parseNum(priceFracMatches[1][1]);
+        }
+
+        const imgMatch =
+          card.match(/data-src="(https:\/\/http2\.mlstatic\.com\/[^"]+)"/i) ||
+          card.match(/src="(https:\/\/http2\.mlstatic\.com\/[^"]+)"/i);
+
+        pushHit({
+          title: titleMatch[1],
+          price,
+          originalPrice,
+          url: linkMatch[1],
+          imageUrl: imgMatch?.[1] || '',
+        });
+      }
+    }
+
+    return hits.slice(0, 12);
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
   }
 }

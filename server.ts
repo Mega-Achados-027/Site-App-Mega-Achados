@@ -32,6 +32,10 @@ import type {
   StoreOffer,
   StoreProductCoupon,
   TravelScope,
+  WhatsappGroupMirrorConfig,
+  WhatsappGroupMirrorSource,
+  WhatsappMirrorConvertedLink,
+  WhatsappMirrorLogEntry,
   WhatsappQueueStatus,
 } from './src/types.ts';
 import {
@@ -57,6 +61,7 @@ import {
   isOfficialMlShortUrl,
   parseMlSessionInput,
   saveMlSession,
+  searchMlDirectProductsWithSession,
 } from './server-utils/mlLinkBuilder.ts';
 import {
   autoRestoreWhatsappDirectSession,
@@ -68,8 +73,10 @@ import {
   listWhatsappDirectGroups,
   sendWhatsappDirectToGroup,
   sendWhatsappDirectToPhone,
+  setWhatsappDirectIncomingGroupMessageListener,
   setWhatsappDirectStatusListener,
   startWhatsappDirectConnection,
+  type IncomingWhatsappGroupMessage,
 } from './server-utils/whatsappDirect.ts';
 
 function buildAffiliateUrl(rawUrl: string, store?: StoreConfig | null): string {
@@ -935,6 +942,14 @@ function createInitialState(): AppStateSnapshot {
     nextCouponGroupSendAt: '',
     whatsappWebhookUrl: '',
     whatsappTemplate: DEFAULT_WHATSAPP_TEMPLATE,
+    whatsappGroupMirror: {
+      enabled: false,
+      sourceGroups: [],
+      onlyWithConvertedAffiliateLink: true,
+      replaceCompetitorInvites: true,
+      appendFooter: true,
+      preserveImage: true,
+    },
     pushEnabled: true,
     pushMinDiscount: 8,
     quietHoursStart: '23:00',
@@ -955,6 +970,7 @@ function createInitialState(): AppStateSnapshot {
     dealFeedMeta: buildDealFeedMeta(initNow),
     publishedProductHistory: [],
     groupForwardLog: [],
+    whatsappMirrorLog: [],
     coupons: buildVerifiedStoreCoupons(stores, initNow),
     couponMeta: buildCouponMeta(stores, initNow),
   };
@@ -1412,10 +1428,17 @@ function loadState(): AppStateSnapshot {
             typeof rawBotConfig.autoForwardAllDealsToGroup === 'boolean'
               ? rawBotConfig.autoForwardAllDealsToGroup
               : true,
+          whatsappGroupMirror: sanitizeWhatsappGroupMirrorConfig(
+            rawBotConfig.whatsappGroupMirror,
+            rawBotConfig.whatsappGroupJid || '',
+          ),
         };
 
         const groupForwardLog: GroupForwardEntry[] = Array.isArray(parsed.groupForwardLog)
           ? parsed.groupForwardLog.slice(0, 60)
+          : [];
+        const whatsappMirrorLog: WhatsappMirrorLogEntry[] = Array.isArray(parsed.whatsappMirrorLog)
+          ? parsed.whatsappMirrorLog.slice(0, 50)
           : [];
 
         return {
@@ -1428,6 +1451,7 @@ function loadState(): AppStateSnapshot {
           dealFeedMeta,
           publishedProductHistory,
           groupForwardLog,
+          whatsappMirrorLog,
           coupons,
           couponMeta,
         };
@@ -1506,12 +1530,73 @@ function buildGroupDealMessage(deal: AnnouncedDeal, groupName: string): string {
   });
 }
 
+// --- WhatsApp Promo Group Mirror Config Sanitizer ---
+
+const DEFAULT_WHATSAPP_GROUP_MIRROR_CONFIG: WhatsappGroupMirrorConfig = {
+  enabled: false,
+  sourceGroups: [],
+  onlyWithConvertedAffiliateLink: true,
+  replaceCompetitorInvites: true,
+  appendFooter: true,
+  preserveImage: true,
+};
+
+function sanitizeWhatsappGroupMirrorConfig(
+  raw: unknown,
+  targetGroupJid?: string,
+): WhatsappGroupMirrorConfig {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const targetClean = String(targetGroupJid || '').trim();
+  const seen = new Set<string>();
+  const sourceGroups: WhatsappGroupMirrorSource[] = [];
+
+  if (Array.isArray(obj.sourceGroups)) {
+    for (const item of obj.sourceGroups) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const jid = String(rec.jid || '').trim().slice(0, 120);
+      const subject = String(rec.subject || jid).trim().slice(0, 120);
+      if (!jid || !jid.endsWith('@g.us')) continue;
+      if (targetClean && jid === targetClean) continue;
+      if (seen.has(jid)) continue;
+      seen.add(jid);
+      sourceGroups.push({jid, subject: subject || jid});
+      if (sourceGroups.length >= 15) break;
+    }
+  }
+
+  return {
+    enabled: Boolean(obj.enabled),
+    sourceGroups,
+    onlyWithConvertedAffiliateLink:
+      typeof obj.onlyWithConvertedAffiliateLink === 'boolean'
+        ? obj.onlyWithConvertedAffiliateLink
+        : true,
+    replaceCompetitorInvites:
+      typeof obj.replaceCompetitorInvites === 'boolean' ? obj.replaceCompetitorInvites : true,
+    appendFooter: typeof obj.appendFooter === 'boolean' ? obj.appendFooter : true,
+    preserveImage: typeof obj.preserveImage === 'boolean' ? obj.preserveImage : true,
+  };
+}
+
 // --- Anti-Ban Randomized WhatsApp Group Dispatch Queue (60s–180s with Single-Worker Lock) ---
 
-interface WhatsappQueuedGroupItem {
-  deal: AnnouncedDeal;
-  entryId: string;
-}
+type WhatsappQueuedGroupItem =
+  | {
+      kind: 'deal';
+      queueKey: string;
+      deal: AnnouncedDeal;
+      entryId: string;
+    }
+  | {
+      kind: 'mirror';
+      queueKey: string;
+      mirrorEntryId: string;
+      title: string;
+      message: string;
+      imageBuffer?: Buffer | null;
+      imageMimetype?: string | null;
+    };
 
 const WHATSAPP_QUEUE_MIN_DELAY_SEC = 60;
 const WHATSAPP_QUEUE_MAX_DELAY_SEC = 180;
@@ -1745,12 +1830,14 @@ async function runWhatsappGroupQueueWorker(): Promise<void> {
 
       const item = whatsappGroupQueue.shift();
       if (!item) break;
-      whatsappGroupQueueIds.delete(item.deal.id);
+      whatsappGroupQueueIds.delete(item.queueKey);
+
+      const itemTitle = item.kind === 'deal' ? item.deal.productName : item.title;
 
       whatsappQueueStatus = {
         ...whatsappQueueStatus,
         isProcessing: true,
-        currentDealTitle: item.deal.productName,
+        currentDealTitle: itemTitle,
         nextDelaySec: null,
         nextSendAt: null,
         pendingCount: whatsappGroupQueue.length,
@@ -1758,17 +1845,25 @@ async function runWhatsappGroupQueueWorker(): Promise<void> {
       broadcastWhatsappQueueStatus();
 
       try {
-        const sent = await dispatchSingleDealToWhatsappGroup(item.deal, item.entryId);
+        const sent =
+          item.kind === 'deal'
+            ? await dispatchSingleDealToWhatsappGroup(item.deal, item.entryId)
+            : await dispatchMirroredPromoToWhatsappGroup({
+                mirrorEntryId: item.mirrorEntryId,
+                message: item.message,
+                imageBuffer: item.imageBuffer,
+                imageMimetype: item.imageMimetype,
+              });
         if (sent) {
           lastWhatsappQueueDispatchMs = Date.now();
           whatsappQueueStatus = {
             ...whatsappQueueStatus,
             lastSentAt: new Date(lastWhatsappQueueDispatchMs).toISOString(),
-            lastSentTitle: item.deal.productName,
+            lastSentTitle: itemTitle,
           };
         }
       } catch (err) {
-        console.warn('[WhatsApp Queue] Falha ao disparar oferta da fila:', err);
+        console.warn('[WhatsApp Queue] Falha ao disparar item da fila:', err);
       }
 
       // If more deals remain in the queue (including any added by a 5-min scan while we were busy), wait a random 60-180s delay
@@ -1852,7 +1947,7 @@ async function forwardDealsToWhatsappGroup(
 
     if (canAutoDispatch && !whatsappGroupQueueIds.has(deal.id)) {
       whatsappGroupQueueIds.add(deal.id);
-      whatsappGroupQueue.push({deal, entryId});
+      whatsappGroupQueue.push({kind: 'deal', queueKey: deal.id, deal, entryId});
       enqueuedCount++;
     }
   }
@@ -1876,6 +1971,680 @@ async function forwardDealsToWhatsappGroup(
   }
 
   return createdEntries;
+}
+
+// --- WhatsApp Promo Group Mirror (Cloner & Affiliate Link Converter) ---
+
+const MIRROR_SITE_FOOTER = [
+  '━━━━━━━━━━━━━━━',
+  '',
+  '🚨 Receba as melhores ofertas e cupons de desconto no Mega Achados 027 👇',
+  'https://megaachados027.onrender.com/',
+].join('\n');
+
+const mirroredPromoDedupeMap = new Map<string, number>();
+const MIRROR_DEDUPE_TTL_MS = 6 * 60 * 60 * 1000;
+
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !lower ||
+    lower === 'localhost' ||
+    lower === '0.0.0.0' ||
+    lower === '::1' ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal') ||
+    lower.endsWith('.localhost')
+  ) {
+    return true;
+  }
+  const ipv4Match = lower.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const parts = ipv4Match.slice(1).map(Number);
+    if (parts[0] === 10 || parts[0] === 127 || parts[0] === 0) return true;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+  }
+  if (
+    lower.includes(':') &&
+    (lower === '::1' ||
+      lower.startsWith('fc') ||
+      lower.startsWith('fd') ||
+      lower.startsWith('fe80') ||
+      lower.startsWith('::ffff:127.') ||
+      lower.startsWith('::ffff:10.') ||
+      lower.startsWith('::ffff:192.168.') ||
+      lower.startsWith('::ffff:169.254.'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function parseSafePublicHttpUrl(raw: string): URL | null {
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (isPrivateOrLocalHostname(parsed.hostname)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeMagazineVoceToMagalu(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (host === 'magazinevoce.com.br' || host.endsWith('.magazinevoce.com.br')) {
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      // magazinevoce.com.br/{affiliateStoreSlug}/produto/... -> magazineluiza.com.br/produto/...
+      const restPath = segments.length >= 2 ? `/${segments.slice(1).join('/')}` : '/';
+      return `https://www.magazineluiza.com.br${restPath}`;
+    }
+    return rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
+
+function extractEmbeddedRedirectTarget(parsed: URL): string | null {
+  const host = parsed.hostname.toLowerCase();
+  const redirectParams = ['ued', 'url', 'u', 'redirect', 'target', 'dest', 'destination', 'link', 'to'];
+  for (const key of redirectParams) {
+    const val = parsed.searchParams.get(key);
+    if (!val) continue;
+    try {
+      const decoded = decodeURIComponent(val).trim();
+      if (/^https?:\/\//i.test(decoded) && parseSafePublicHttpUrl(decoded)) {
+        return decoded;
+      }
+    } catch {
+      if (/^https?:\/\//i.test(val) && parseSafePublicHttpUrl(val)) {
+        return val;
+      }
+    }
+  }
+  // Mercado Livre social / sec intermediate links sometimes embed target inside `url` or hash
+  if (host.includes('awin1.com') || host.includes('lomadee.com')) {
+    const ued = parsed.searchParams.get('ued');
+    if (ued && /^https?:\/\//i.test(ued)) return ued;
+  }
+  return null;
+}
+
+function stripCompetitorAffiliateParams(rawUrl: string, store: StoreConfig): string {
+  const normalized = normalizeMagazineVoceToMagalu(rawUrl);
+  try {
+    const parsed = new URL(normalized);
+    const paramsToStrip = [
+      'tag',
+      'ascsubtag',
+      'linkCode',
+      'linkId',
+      'camp',
+      'creative',
+      'creativeASIN',
+      'ref',
+      'ref_',
+      'qid',
+      'sr',
+      'sprefix',
+      'crid',
+      'matt_word',
+      'matt_tool',
+      'matt_source',
+      'matt_campaign',
+      'matt_campaign_id',
+      'matt_ad_group_id',
+      'matt_match_type',
+      'matt_network',
+      'matt_device',
+      'matt_creative',
+      'matt_keyword',
+      'matt_ad_position',
+      'matt_ad_type',
+      'matt_merchant_id',
+      'matt_product_id',
+      'matt_product_partition_id',
+      'matt_target_id',
+      'forceInApp',
+      'af_siteid',
+      'af_sub_siteid',
+      'utm_source',
+      'utm_medium',
+      'utm_campaign',
+      'utm_content',
+      'utm_term',
+      'partner_id',
+      'seller_id',
+      'awc',
+      'awinmid',
+      'awinaffid',
+      'gclid',
+      'fbclid',
+      'smid',
+    ];
+    for (const p of paramsToStrip) {
+      parsed.searchParams.delete(p);
+    }
+    if (store.affiliateParam) {
+      parsed.searchParams.delete(store.affiliateParam);
+    }
+    // Canonicalize Amazon /dp/ASIN cleanly
+    const host = parsed.hostname.toLowerCase();
+    if (host.includes('amazon.')) {
+      const asinMatch = parsed.pathname.match(/\/(?:dp|gp\/product|gp\/aw\/d|product)\/([A-Z0-9]{10})(?:[\/?#]|$)/i);
+      if (asinMatch?.[1]) {
+        return `https://www.amazon.com.br/dp/${asinMatch[1].toUpperCase()}`;
+      }
+    }
+    // Canonicalize Mercado Livre /p/MLB... or /MLB-... cleanly
+    if (host.includes('mercadolivre.') || host.includes('mercadolibre.')) {
+      parsed.hash = '';
+      return parsed.toString();
+    }
+    return parsed.toString();
+  } catch {
+    return normalized;
+  }
+}
+
+async function unwrapPromoShortlinkUrl(rawUrl: string): Promise<string> {
+  const initialParsed = parseSafePublicHttpUrl(rawUrl);
+  if (!initialParsed) return rawUrl;
+
+  // Immediate check for embedded redirect params (Awin ued=, etc.)
+  const embedded = extractEmbeddedRedirectTarget(initialParsed);
+  let currentUrl = normalizeMagazineVoceToMagalu(embedded || initialParsed.toString());
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7_500);
+
+  try {
+    for (let hop = 0; hop < 8; hop++) {
+      const parsed = parseSafePublicHttpUrl(currentUrl);
+      if (!parsed) break;
+
+      const innerEmbedded = extractEmbeddedRedirectTarget(parsed);
+      if (innerEmbedded && innerEmbedded !== currentUrl) {
+        currentUrl = normalizeMagazineVoceToMagalu(innerEmbedded);
+        continue;
+      }
+
+      const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+      // Already landed on a direct canonical store product page? Stop hopping!
+      const isDirectAmazon =
+        host.includes('amazon.') &&
+        /\/(?:dp|gp\/product|gp\/aw\/d)\/[A-Z0-9]{10}/i.test(parsed.pathname);
+      const isDirectMl =
+        (host === 'mercadolivre.com.br' || host === 'produto.mercadolivre.com.br') &&
+        (/\/p\/MLB\d+/i.test(parsed.pathname) || /\/MLB-?\d+/i.test(parsed.pathname));
+      const isDirectKabum = host.includes('kabum.com.br') && /\/produto\/\d+/i.test(parsed.pathname);
+      const isDirectMagalu =
+        host.includes('magazineluiza.com.br') && /\/p\/[a-z0-9]+/i.test(parsed.pathname);
+      if (isDirectAmazon || isDirectMl || isDirectKabum || isDirectMagalu) {
+        return currentUrl;
+      }
+
+      const resp = await fetch(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'pt-BR,pt;q=0.9',
+        },
+      });
+
+      const location = resp.headers.get('location');
+      if (location && resp.status >= 300 && resp.status < 400) {
+        const nextUrl = location.startsWith('http')
+          ? location
+          : new URL(location, currentUrl).toString();
+        if (!parseSafePublicHttpUrl(nextUrl)) break;
+        currentUrl = normalizeMagazineVoceToMagalu(nextUrl);
+        continue;
+      }
+
+      // Inspect HTML for JS/meta-refresh/canonical redirects (common on meli.la, mercadolivre.com/sec, magalu.lu, divulgador.magalu, tidd.ly, bit.ly)
+      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+      if (resp.ok && contentType.includes('text/html')) {
+        const html = (await resp.text()).slice(0, 65_000);
+        const metaRefresh = html.match(
+          /<meta[^>]+http-equiv=["']?refresh["']?[^>]+content=["'][^"']*url=([^"'\s>]+)/i,
+        );
+        const jsRedirect = html.match(
+          /(?:window\.location(?:\.href|\.replace)?|location\.replace)\s*(?:=|\()\s*["'](https?:\/\/[^"']+)["']/i,
+        );
+        const canonicalTag = html.match(
+          /<link[^>]+rel=["']canonical["'][^>]+href=["'](https?:\/\/[^"']+)["']/i,
+        );
+        // Mercado Livre /sec/ intermediate landing page embeds real product URLs in JSON/HTML
+        const mlEmbeddedProduct =
+          host.includes('mercadolivre.') || host === 'meli.la'
+            ? html.match(
+                /https?:\/\/(?:www\.|produto\.)?mercadolivre\.com\.br\/[^"'\s<>\\]*(?:\/p\/MLB\d+|\/MLB-?\d+)[^"'\s<>\\]*/i,
+              )
+            : null;
+        const nextCandidate = (
+          metaRefresh?.[1] ||
+          jsRedirect?.[1] ||
+          mlEmbeddedProduct?.[0] ||
+          canonicalTag?.[1] ||
+          ''
+        )
+          .replace(/&amp;/g, '&')
+          .trim();
+
+        if (
+          nextCandidate &&
+          nextCandidate !== currentUrl &&
+          parseSafePublicHttpUrl(nextCandidate)
+        ) {
+          currentUrl = normalizeMagazineVoceToMagalu(nextCandidate);
+          // If canonical already gave us the exact store page, stop after one check
+          if (canonicalTag?.[1] && nextCandidate === canonicalTag[1].replace(/&amp;/g, '&').trim()) {
+            return currentUrl;
+          }
+          continue;
+        }
+      }
+
+      break;
+    }
+  } catch {
+    // Return best URL resolved so far
+  } finally {
+    clearTimeout(timer);
+  }
+
+  return normalizeMagazineVoceToMagalu(currentUrl);
+}
+
+async function convertSinglePromoUrlToUserAffiliate(
+  rawUrl: string,
+): Promise<WhatsappMirrorConvertedLink | null> {
+  const activeStores = state.stores.filter((s) => s.active);
+  const resolvedUrl = await unwrapPromoShortlinkUrl(rawUrl);
+  const normalizedResolved = normalizeMagazineVoceToMagalu(resolvedUrl);
+
+  const matchedStore = matchConfiguredStore(activeStores, normalizedResolved);
+  if (!matchedStore) return null;
+
+  const cleanProductUrl = stripCompetitorAffiliateParams(normalizedResolved, matchedStore);
+  const cleanDomain = matchedStore.domain.toLowerCase().replace(/^www\./, '');
+  const isMlStore =
+    matchedStore.id === 'mercadolivre' ||
+    cleanDomain.includes('mercadolivre.') ||
+    cleanDomain.includes('mercadolibre.');
+
+  let convertedUrl = buildAffiliateUrl(cleanProductUrl, matchedStore);
+  let usedMlLinkBuilder = false;
+
+  if (isMlStore && isMlSessionConnected()) {
+    const cachedShort = getCachedMlShortUrl(cleanProductUrl);
+    if (cachedShort) {
+      convertedUrl = cachedShort;
+      usedMlLinkBuilder = true;
+    } else {
+      try {
+        const gen = await generateMlAffiliateLinkWithSession(cleanProductUrl);
+        if (gen.ok && gen.shortUrl) {
+          convertedUrl = gen.shortUrl;
+          usedMlLinkBuilder = true;
+        }
+      } catch {
+        // Fallback to standard ML affiliate query params
+      }
+    }
+  }
+
+  return {
+    storeId: matchedStore.id,
+    storeName: matchedStore.name,
+    originalUrl: rawUrl,
+    resolvedUrl: cleanProductUrl,
+    convertedUrl,
+    usedMlLinkBuilder,
+  };
+}
+
+function isCompetitorInviteOrChannelUrl(urlStr: string): boolean {
+  try {
+    const parsed = new URL(urlStr);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (host === 'chat.whatsapp.com') return true;
+    if (host === 'whatsapp.com' && parsed.pathname.toLowerCase().startsWith('/channel/')) return true;
+    if (host === 't.me' || host === 'telegram.me') return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function convertGroupPromoMessageWithAffiliates(
+  rawText: string,
+  options?: {
+    replaceCompetitorInvites?: boolean;
+    appendFooter?: boolean;
+  },
+): Promise<{
+  convertedMessage: string;
+  convertedLinks: WhatsappMirrorConvertedLink[];
+  unmatchedUrls: string[];
+}> {
+  const replaceCompetitorInvites = options?.replaceCompetitorInvites !== false;
+  const appendFooter = options?.appendFooter !== false;
+
+  const urlRegex = /https?:\/\/[^\s<>"'\])]+/gi;
+  const rawMatches = rawText.match(urlRegex) || [];
+  const uniqueUrls: string[] = [];
+  const seen = new Set<string>();
+
+  for (const m of rawMatches) {
+    const cleaned = m.replace(/[.,;!?)]+$/, '');
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    uniqueUrls.push(cleaned);
+  }
+
+  const replacements = new Map<string, string>();
+  const convertedLinks: WhatsappMirrorConvertedLink[] = [];
+  const unmatchedUrls: string[] = [];
+  const ownInviteUrl = String(state.botConfig.whatsappGroupInviteUrl || '').trim();
+
+  await Promise.all(
+    uniqueUrls.slice(0, 8).map(async (urlStr) => {
+      if (isCompetitorInviteOrChannelUrl(urlStr)) {
+        if (replaceCompetitorInvites) {
+          replacements.set(urlStr, ownInviteUrl || '');
+        }
+        return;
+      }
+
+      const converted = await convertSinglePromoUrlToUserAffiliate(urlStr);
+      if (converted) {
+        replacements.set(urlStr, converted.convertedUrl);
+        convertedLinks.push(converted);
+      } else {
+        unmatchedUrls.push(urlStr);
+      }
+    }),
+  );
+
+  let rewritten = rawText;
+  // Sort longest URL first to avoid partial substring replacement
+  const sortedKeys = Array.from(replacements.keys()).sort((a, b) => b.length - a.length);
+  for (const orig of sortedKeys) {
+    const nextVal = replacements.get(orig) ?? '';
+    rewritten = rewritten.split(orig).join(nextVal);
+  }
+
+  // Clean up orphan lines left behind if a competitor invite link was stripped
+  rewritten = rewritten
+    .split('\n')
+    .filter((line) => {
+      const trimmed = line.trim();
+      if (!replaceCompetitorInvites) return true;
+      // Drop lines that only say "Entre no grupo:" with no URL remaining
+      if (
+        !trimmed.includes('http') &&
+        /^(?:👉|👇|📲|🔥|🚨)?\s*(?:entre|acesse|participe|link)\s+(?:no|do|nosso)\s+(?:grupo|canal)\b/i.test(
+          trimmed,
+        )
+      ) {
+        return false;
+      }
+      return true;
+    })
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  if (
+    appendFooter &&
+    rewritten &&
+    !rewritten.toLowerCase().includes('megaachados027.onrender.com')
+  ) {
+    rewritten = `${rewritten}\n\n${MIRROR_SITE_FOOTER}`;
+  }
+
+  return {
+    convertedMessage: rewritten,
+    convertedLinks,
+    unmatchedUrls,
+  };
+}
+
+function updateWhatsappMirrorLogEntry(
+  entryId: string,
+  patch: Partial<WhatsappMirrorLogEntry>,
+) {
+  const current = Array.isArray(state.whatsappMirrorLog) ? state.whatsappMirrorLog : [];
+  const idx = current.findIndex((e) => e.id === entryId);
+  if (idx === -1) return;
+  current[idx] = {...current[idx], ...patch};
+  state.whatsappMirrorLog = [...current];
+  saveState(state);
+  broadcast('whatsappMirrorLog:synced', state.whatsappMirrorLog);
+}
+
+function prependWhatsappMirrorLogEntry(entry: WhatsappMirrorLogEntry) {
+  const current = Array.isArray(state.whatsappMirrorLog) ? state.whatsappMirrorLog : [];
+  state.whatsappMirrorLog = [entry, ...current].slice(0, 50);
+  saveState(state);
+  broadcast('whatsappMirrorLog:synced', state.whatsappMirrorLog);
+}
+
+async function dispatchMirroredPromoToWhatsappGroup(opts: {
+  mirrorEntryId: string;
+  message: string;
+  imageBuffer?: Buffer | null;
+  imageMimetype?: string | null;
+}): Promise<boolean> {
+  const groupJid = String(state.botConfig.whatsappGroupJid || '').trim();
+  const groupName = (state.botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027').trim();
+  const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
+
+  if (isWhatsappDirectConnected() && groupJid) {
+    const directRes = await sendWhatsappDirectToGroup(groupJid, opts.message, {
+      imageBuffer: opts.imageBuffer,
+      imageMimetype: opts.imageMimetype,
+    });
+    if (directRes.ok) {
+      updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
+        status: 'sent',
+        detail: directRes.withImage
+          ? `Enviado com imagem para "${groupName}"`
+          : `Enviado para "${groupName}"`,
+      });
+      return true;
+    }
+    updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
+      status: 'failed',
+      detail: directRes.detail,
+    });
+    return false;
+  }
+
+  if (parsedWebhook) {
+    try {
+      const resp = await fetch(parsedWebhook.toString(), {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        signal: AbortSignal.timeout(8000),
+        body: JSON.stringify({
+          event: 'megaachados027.group_mirror_forward',
+          targetType: 'group',
+          groupName,
+          groupJid,
+          message: opts.message,
+          timestamp: new Date().toISOString(),
+        }),
+      });
+      if (resp.ok) {
+        updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
+          status: 'sent',
+          detail: `Enviado via Webhook (HTTP ${resp.status})`,
+        });
+        return true;
+      }
+      updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
+        status: 'failed',
+        detail: `Webhook retornou HTTP ${resp.status}`,
+      });
+      return false;
+    } catch (err) {
+      updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
+        status: 'failed',
+        detail: err instanceof Error ? err.message : 'Erro ao enviar via Webhook',
+      });
+      return false;
+    }
+  }
+
+  updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
+    status: 'failed',
+    detail: 'Grupo oficial de destino não vinculado ou WhatsApp desconectado.',
+  });
+  return false;
+}
+
+function enqueueMirroredPromoMessage(opts: {
+  sourceGroupJid: string;
+  sourceGroupName: string;
+  originalSnippet: string;
+  convertedMessage: string;
+  convertedLinks: WhatsappMirrorConvertedLink[];
+  imageBuffer?: Buffer | null;
+  imageMimetype?: string | null;
+}): WhatsappMirrorLogEntry {
+  const targetGroupName = (
+    state.botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027'
+  ).trim();
+  const entryId = `mir-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const storesLabel =
+    Array.from(new Set(opts.convertedLinks.map((l) => l.storeName))).join(', ') || 'Promoção';
+  const title = `[Espelho · ${storesLabel}] ${opts.originalSnippet.slice(0, 65)}`;
+
+  const entry: WhatsappMirrorLogEntry = {
+    id: entryId,
+    sourceGroupJid: opts.sourceGroupJid,
+    sourceGroupName: opts.sourceGroupName,
+    targetGroupName,
+    originalSnippet: opts.originalSnippet.slice(0, 140),
+    convertedMessage: opts.convertedMessage,
+    convertedLinks: opts.convertedLinks,
+    hasImage: Boolean(opts.imageBuffer),
+    status: 'queued',
+    detail: `Na fila anti-banimento (${WHATSAPP_QUEUE_MIN_DELAY_SEC}s–${WHATSAPP_QUEUE_MAX_DELAY_SEC}s)`,
+    createdAt: new Date().toISOString(),
+  };
+
+  prependWhatsappMirrorLogEntry(entry);
+
+  if (!whatsappGroupQueueIds.has(entryId)) {
+    whatsappGroupQueueIds.add(entryId);
+    whatsappGroupQueue.push({
+      kind: 'mirror',
+      queueKey: entryId,
+      mirrorEntryId: entryId,
+      title,
+      message: opts.convertedMessage,
+      imageBuffer: opts.imageBuffer,
+      imageMimetype: opts.imageMimetype,
+    });
+    whatsappQueueStatus = {
+      ...whatsappQueueStatus,
+      pendingCount: whatsappGroupQueue.length,
+    };
+    broadcastWhatsappQueueStatus();
+    void runWhatsappGroupQueueWorker();
+  }
+
+  return entry;
+}
+
+async function handleIncomingGroupMessageForMirror(
+  msg: IncomingWhatsappGroupMessage,
+): Promise<void> {
+  const cfg = state.botConfig.whatsappGroupMirror || DEFAULT_WHATSAPP_GROUP_MIRROR_CONFIG;
+  if (!cfg.enabled || !Array.isArray(cfg.sourceGroups) || cfg.sourceGroups.length === 0) {
+    return;
+  }
+
+  const targetGroupJid = String(state.botConfig.whatsappGroupJid || '').trim();
+  // Never mirror from our own target destination group (prevents infinite echo loops)
+  if (targetGroupJid && msg.groupJid === targetGroupJid) return;
+
+  const sourceMatch = cfg.sourceGroups.find((g) => g.jid === msg.groupJid);
+  if (!sourceMatch) return;
+
+  // Prune old dedupe entries
+  const now = Date.now();
+  for (const [key, ts] of mirroredPromoDedupeMap.entries()) {
+    if (now - ts > MIRROR_DEDUPE_TTL_MS) {
+      mirroredPromoDedupeMap.delete(key);
+    }
+  }
+
+  const msgDedupeKey = `msgid:${msg.groupJid}:${msg.messageId}`;
+  if (mirroredPromoDedupeMap.has(msgDedupeKey)) return;
+  mirroredPromoDedupeMap.set(msgDedupeKey, now);
+
+  // Quick check: if requiring converted affiliate link and message has no URL at all, ignore silently
+  if (cfg.onlyWithConvertedAffiliateLink && !/https?:\/\//i.test(msg.text)) {
+    return;
+  }
+
+  const conversion = await convertGroupPromoMessageWithAffiliates(msg.text, {
+    replaceCompetitorInvites: cfg.replaceCompetitorInvites,
+    appendFooter: cfg.appendFooter,
+  });
+
+  if (cfg.onlyWithConvertedAffiliateLink && conversion.convertedLinks.length === 0) {
+    return;
+  }
+
+  // Deduplicate identical promo across multiple monitored groups within 6h
+  const promoFingerprint =
+    conversion.convertedLinks.length > 0
+      ? `urls:${conversion.convertedLinks
+          .map((l) => l.resolvedUrl.toLowerCase())
+          .sort()
+          .join('|')}`
+      : `txt:${conversion.convertedMessage.slice(0, 120).toLowerCase()}`;
+  if (mirroredPromoDedupeMap.has(promoFingerprint)) {
+    return;
+  }
+  mirroredPromoDedupeMap.set(promoFingerprint, now);
+
+  let downloadedMedia: {buffer: Buffer; mimetype: string} | null = null;
+  if (cfg.preserveImage !== false && msg.hasImage) {
+    downloadedMedia = await msg.downloadImage();
+  }
+
+  const firstLine =
+    msg.text
+      .split('\n')
+      .map((l) => l.trim())
+      .find((l) => l.length > 3) || msg.text.trim();
+
+  enqueueMirroredPromoMessage({
+    sourceGroupJid: sourceMatch.jid,
+    sourceGroupName: sourceMatch.subject || sourceMatch.jid,
+    originalSnippet: firstLine,
+    convertedMessage: conversion.convertedMessage,
+    convertedLinks: conversion.convertedLinks,
+    imageBuffer: downloadedMedia?.buffer || null,
+    imageMimetype: downloadedMedia?.mimetype || null,
+  });
 }
 
 let isSendingCouponGroupDigest = false;
@@ -3854,16 +4623,37 @@ function isExactProductSpecMatch(expectedTitle: string, candidateText: string): 
   const candUltra = cand.match(/\bultra\s*([579])\b/)?.[1];
   if (expUltra && candUltra && expUltra !== candUltra) return false;
 
-  // 3. Smartphone / Console generation check
+  // 3. Smartphone / Console generation & variant check
   const expIphone = exp.match(/\biphone\s*(\d{2})\b/)?.[1];
   const candIphone = cand.match(/\biphone\s*(\d{2})\b/)?.[1];
   if (expIphone && candIphone && expIphone !== candIphone) return false;
   if (expIphone && !candIphone) return false;
+  if (expIphone) {
+    const variants = ['plus', 'pro', 'max', 'mini', 'air'];
+    for (const v of variants) {
+      const expHas = new RegExp(`\\b${v}\\b`).test(exp);
+      const candHas = new RegExp(`\\b${v}\\b`).test(cand);
+      if (expHas !== candHas) return false;
+    }
+  }
 
   const expGalaxy = exp.match(/\bgalaxy\s+(?:tab\s+)?([aszm]\d{2})\b/)?.[1];
   const candGalaxy = cand.match(/\bgalaxy\s+(?:tab\s+)?([aszm]\d{2})\b/)?.[1];
   if (expGalaxy && candGalaxy && expGalaxy !== candGalaxy) return false;
   if (expGalaxy && !new RegExp(`\\b${expGalaxy}\\b`).test(cand)) return false;
+  if (expGalaxy) {
+    const gVariants = ['ultra', 'plus', 'fe'];
+    for (const v of gVariants) {
+      const expHas = new RegExp(`\\b${v}\\b`).test(exp);
+      const candHas = new RegExp(`\\b${v}\\b`).test(cand);
+      if (expHas !== candHas) return false;
+    }
+  }
+
+  const expPs = exp.match(/\b(?:playstation|ps)\s*([345])\b/)?.[1];
+  const candPs = cand.match(/\b(?:playstation|ps)\s*([345])\b/)?.[1];
+  if (expPs && candPs && expPs !== candPs) return false;
+  if (expPs && !candPs) return false;
 
   // 4. Strong alphanumeric model codes with >= 3 digits (e.g. 5800x3d, 7800x3d, 2600g, 4060ti, 14700k, wd11m)
   const expTokens = exp.split(' ');
@@ -4374,6 +5164,14 @@ async function resolveDirectProductUrlForDeal(opts: {
       if (kb?.rawUrl && isExactProductSpecMatch(productTitle, kb.productTitle)) {
         resolved = canonicalizeDirectStoreProductUrl(kb.rawUrl, store, productTitle);
       }
+    } else if (
+      (storeDom.includes('mercadolivre.') || storeDom.includes('mercadolibre.')) &&
+      isMlSessionConnected()
+    ) {
+      const ml = await fetchLiveMercadoLivreSearchOffer(cleanQuery, store);
+      if (ml?.rawUrl && isExactProductSpecMatch(productTitle, ml.productTitle)) {
+        resolved = canonicalizeDirectStoreProductUrl(ml.rawUrl, store, productTitle);
+      }
     }
 
     // Cross-store comparator lead unwrap (strictly verified against product specs & URL slug)
@@ -4540,10 +5338,10 @@ async function resolveDirectStoreUrlFromComparatorOffer(
   if (!/^\d{4,16}$/.test(cleanOid)) return null;
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3500);
+  const timer = setTimeout(() => controller.abort(), 5500);
   try {
     let currentUrl = `https://${baseHost}/lead?oid=${cleanOid}&channel=1&index=0&redirect=auto&logAndRedirect=1`;
-    for (let hop = 0; hop < 4; hop++) {
+    for (let hop = 0; hop < 6; hop++) {
       const parsedCur = new URL(currentUrl);
       if (!['https:', 'http:'].includes(parsedCur.protocol) || !isSafePublicRetailHost(parsedCur.hostname)) {
         return null;
@@ -4558,7 +5356,16 @@ async function resolveDirectStoreUrlFromComparatorOffer(
         },
         signal: controller.signal,
       });
-      const loc = resp.headers.get('location');
+      let loc = resp.headers.get('location');
+      if (!loc && resp.ok) {
+        const ct = resp.headers.get('content-type') || '';
+        if (ct.includes('text/html')) {
+          const body = (await resp.text()).slice(0, 12000);
+          const metaMatch = body.match(/url=(https?:\/\/[^"'\s<>]+)/i);
+          const jsMatch = body.match(/(?:window\.location|location\.href|location\.replace)\s*(?:=|\()\s*["'](https?:\/\/[^"']+)["']/i);
+          loc = metaMatch?.[1] || jsMatch?.[1] || null;
+        }
+      }
       if (!loc) return null;
 
       const nextUrl = loc.startsWith('http') ? loc : new URL(loc, currentUrl).toString();
@@ -4575,12 +5382,23 @@ async function resolveDirectStoreUrlFromComparatorOffer(
   }
 }
 
+interface ComparatorOfferOption {
+  offerId?: string;
+  baseHost: 'www.buscape.com.br' | 'www.zoom.com.br';
+  candidate: StoreLivePriceCandidate;
+  isUsed: boolean;
+}
+
 interface ComparatorPendingOffer {
   store: StoreConfig;
   offerId?: string;
   baseHost: 'www.buscape.com.br' | 'www.zoom.com.br';
   candidate: StoreLivePriceCandidate;
+  isUsed?: boolean;
+  altOffers?: ComparatorOfferOption[];
 }
+
+const USED_OFFER_REGEX = /\b(usado|seminovo|recondicionado|vitrine|outlet|trocafy|renewed)\b/i;
 
 async function fetchComparatorCrossStoreOffers(
   baseHost: 'www.buscape.com.br' | 'www.zoom.com.br',
@@ -4657,6 +5475,59 @@ async function fetchComparatorCrossStoreOffers(
       bestImageUrl = topForSeed[0].image;
     }
 
+    const queryWantsUsed = USED_OFFER_REGEX.test(query);
+
+    const recordPendingOffer = (store: StoreConfig, opt: ComparatorOfferOption) => {
+      const existing = pendingByStore.get(store.id);
+      if (!existing) {
+        pendingByStore.set(store.id, {
+          store,
+          offerId: opt.offerId,
+          baseHost: opt.baseHost,
+          candidate: opt.candidate,
+          isUsed: opt.isUsed,
+          altOffers: [],
+        });
+        return;
+      }
+
+      const existingIsUsed = Boolean(existing.isUsed);
+      const shouldReplace =
+        (!queryWantsUsed && existingIsUsed && !opt.isUsed) ||
+        ((queryWantsUsed || existingIsUsed === opt.isUsed) &&
+          (opt.candidate.price < existing.candidate.price ||
+            (opt.candidate.price === existing.candidate.price && !existing.offerId && Boolean(opt.offerId))));
+
+      const altList = existing.altOffers || [];
+      if (shouldReplace) {
+        if (existing.offerId && existing.offerId !== opt.offerId) {
+          altList.push({
+            offerId: existing.offerId,
+            baseHost: existing.baseHost,
+            candidate: existing.candidate,
+            isUsed: existingIsUsed,
+          });
+        }
+        pendingByStore.set(store.id, {
+          store,
+          offerId: opt.offerId,
+          baseHost: opt.baseHost,
+          candidate: opt.candidate,
+          isUsed: opt.isUsed,
+          altOffers: altList.slice(0, 4),
+        });
+      } else if (opt.offerId && opt.offerId !== existing.offerId) {
+        if (!altList.some((a) => a.offerId === opt.offerId)) {
+          altList.push(opt);
+          altList.sort((a, b) => {
+            if (!queryWantsUsed && a.isUsed !== b.isUsed) return a.isUsed ? 1 : -1;
+            return a.candidate.price - b.candidate.price;
+          });
+          existing.altOffers = altList.slice(0, 4);
+        }
+      }
+    };
+
     // Seed bestOffer across top matching hits so stores appearing on closely matching variants are never missed
     for (const h of topForSeed) {
       const merchant = h.bestOffer?.merchantName;
@@ -4664,25 +5535,23 @@ async function fetchComparatorCrossStoreOffers(
       const store = matchConfiguredStore(activeStores, undefined, merchant);
       if (!store) continue;
       const cleanPrice = Math.round(Number(h.price) * 100) / 100;
-      const existing = pendingByStore.get(store.id);
-      if (!existing || cleanPrice < existing.candidate.price) {
-        const title = String(h.name || query).trim();
-        pendingByStore.set(store.id, {
-          store,
-          offerId: h.bestOffer?.id ? String(h.bestOffer.id) : undefined,
-          baseHost,
-          candidate: {
-            storeId: store.id,
-            productTitle: title.slice(0, 120),
-            imageUrl: h.image || bestImageUrl,
-            price: cleanPrice,
-            installments: `${store.installmentsInfo} de R$ ${(cleanPrice / 10).toFixed(2).replace('.', ',')}`,
-            shipping: store.defaultShipping,
-            rawUrl: buildValidStoreSearchUrl(store, cleanProductTitleForStoreSearch(title)),
-            sourceLabel: 'Preço ao vivo',
-          },
-        });
-      }
+      const title = String(h.name || query).trim();
+      const isUsedSeed = USED_OFFER_REGEX.test(`${title} ${merchant}`);
+      recordPendingOffer(store, {
+        offerId: h.bestOffer?.id ? String(h.bestOffer.id) : undefined,
+        baseHost,
+        isUsed: isUsedSeed,
+        candidate: {
+          storeId: store.id,
+          productTitle: title.slice(0, 120),
+          imageUrl: h.image || bestImageUrl,
+          price: cleanPrice,
+          installments: `${store.installmentsInfo} de R$ ${(cleanPrice / 10).toFixed(2).replace('.', ',')}`,
+          shipping: store.defaultShipping,
+          rawUrl: buildValidStoreSearchUrl(store, cleanProductTitleForStoreSearch(title)),
+          sourceLabel: 'Preço ao vivo',
+        },
+      });
     }
 
     // Fetch up to 4 matched product comparison pages in parallel for all per-store offers
@@ -4745,14 +5614,20 @@ async function fetchComparatorCrossStoreOffers(
             if (price <= 5 || !offer.sellerName) continue;
             const store = matchConfiguredStore(activeStores, undefined, offer.sellerName);
             if (!store) continue;
-            const cleanPrice = Math.round(price * 100) / 100;
-            const existing = pendingByStore.get(store.id);
-            const offerIdStr = offer.id ? String(offer.id) : undefined;
-            if (existing && existing.candidate.price <= cleanPrice && (existing.offerId || !offerIdStr)) {
-              continue;
-            }
 
             const title = String(offer.name || hit.name || query).trim();
+            if (isUnwantedAccessoryTitle(query, title)) continue;
+            if (!isExactProductSpecMatch(query, title)) continue;
+
+            const offerAny = offer as Record<string, unknown>;
+            const isUsedOffer =
+              Boolean(offerAny.isUsed) ||
+              USED_OFFER_REGEX.test(
+                `${title} ${offer.sellerName || ''} ${String(offerAny.condition || '')}`,
+              );
+            const cleanPrice = Math.round(price * 100) / 100;
+            const offerIdStr = offer.id ? String(offer.id) : undefined;
+
             const img = offer.imageUrl || hit.image || bestImageUrl;
             if (!bestImageUrl && img) bestImageUrl = img;
 
@@ -4763,10 +5638,10 @@ async function fetchComparatorCrossStoreOffers(
                 ? `${parcels}x de R$ ${parcelVal.toFixed(2).replace('.', ',')}`
                 : `${store.installmentsInfo} de R$ ${(cleanPrice / 10).toFixed(2).replace('.', ',')}`;
 
-            pendingByStore.set(store.id, {
-              store,
+            recordPendingOffer(store, {
               offerId: offerIdStr,
               baseHost,
+              isUsed: isUsedOffer,
               candidate: {
                 storeId: store.id,
                 productTitle: title.slice(0, 120),
@@ -4823,18 +5698,54 @@ async function fetchBuscapeCrossStoreOffers(
   }
 
   // Unwrap REAL direct product URLs (e.g. amazon.com.br/dp/ASIN, magazineluiza.com.br/.../p/..., mercadolivre...) in parallel!
+  // If the primary unwrapped URL turns out to be a used/Trocafy listing when the user didn't ask for used, try backup offers for that store.
+  const queryWantsUsed = USED_OFFER_REGEX.test(query);
   const entries = Array.from(pendingByStore.values());
   await Promise.all(
     entries.map(async (entry) => {
-      if (!entry.offerId) return;
-      const directUrl = await resolveDirectStoreUrlFromComparatorOffer(
-        entry.baseHost,
-        entry.offerId,
-        entry.store,
-      );
-      if (directUrl) {
-        entry.candidate.rawUrl = directUrl;
-        entry.candidate.sourceLabel = `Direto ${entry.store.name}`;
+      const attemptQueue: ComparatorOfferOption[] = [
+        {
+          offerId: entry.offerId,
+          baseHost: entry.baseHost,
+          candidate: entry.candidate,
+          isUsed: Boolean(entry.isUsed),
+        },
+        ...(entry.altOffers || []),
+      ];
+
+      let fallbackDirect: {candidate: StoreLivePriceCandidate; directUrl: string} | null = null;
+
+      for (const opt of attemptQueue.slice(0, 3)) {
+        if (!opt.offerId) continue;
+        const directUrl = await resolveDirectStoreUrlFromComparatorOffer(
+          opt.baseHost,
+          opt.offerId,
+          entry.store,
+        );
+        if (!directUrl) continue;
+
+        const urlLooksUsed = /(?:^|[\/\-_])(usado|seminovo|recondicionado|trocafy|vitrine)(?:[\/\-_]|$)/i.test(
+          directUrl,
+        );
+        if (!queryWantsUsed && urlLooksUsed) {
+          if (!fallbackDirect) fallbackDirect = {candidate: opt.candidate, directUrl};
+          continue;
+        }
+
+        entry.candidate = {
+          ...opt.candidate,
+          rawUrl: directUrl,
+          sourceLabel: `Direto ${entry.store.name}`,
+        };
+        return;
+      }
+
+      if (fallbackDirect) {
+        entry.candidate = {
+          ...fallbackDirect.candidate,
+          rawUrl: fallbackDirect.directUrl,
+          sourceLabel: `Direto ${entry.store.name}`,
+        };
       }
     }),
   );
@@ -4966,8 +5877,15 @@ async function fetchLiveAmazonSearchOffer(
     const qTokens = normalizeSearchTokens(query);
     const parseBrl = (raw: string) => Number(raw.replace(/\./g, '').replace(',', '.'));
 
-    let best: {candidate: StoreLivePriceCandidate; relevance: number} | null = null;
+    const queryWantsUsed = /\b(usado|seminovo|recondicionado|renewed|vitrine)\b/i.test(query);
+
+    let best: {candidate: StoreLivePriceCandidate; relevance: number; isUsed: boolean} | null = null;
     for (const card of cards) {
+      // Skip Amazon sponsored ad cards
+      if (/\b(?:AdHolder|puis-sponsored-label-text)\b/i.test(card) || />\s*Patrocinado\s*</i.test(card)) {
+        continue;
+      }
+
       const dataAsinMatch = card.match(/data-asin="([A-Z0-9]{10})"/i);
       const h2LinkAsinMatch = card.match(
         /href="[^"]*\/dp\/([A-Z0-9]{10})[^"]*"[^>]*>\s*(?:<span[^>]*>)?\s*<h2/i,
@@ -4975,7 +5893,9 @@ async function fetchLiveAmazonSearchOffer(
       const asin = (h2LinkAsinMatch?.[1] || dataAsinMatch?.[1] || '').toUpperCase();
       if (!asin) continue;
 
-      const titleMatch = card.match(/<h2[^>]*aria-label="([^"]+)"/);
+      const titleMatch =
+        card.match(/<h2[^>]*aria-label="([^"]+)"/i) ||
+        card.match(/<h2[^>]*>[\s\S]*?<span[^>]*>([^<]{4,180})<\/span>/i);
       if (!titleMatch) continue;
       const rawTitle = decodeHtmlEntities(titleMatch[1]).trim();
       if (!rawTitle || /^an[uú]ncio patrocinado/i.test(rawTitle)) continue;
@@ -5002,6 +5922,7 @@ async function fetchLiveAmazonSearchOffer(
       if (qTokens.length >= 2 && relevance < 0.45) continue;
       if (!isExactProductSpecMatch(query, rawTitle)) continue;
 
+      const isUsed = /\b(usado|seminovo|recondicionado|renewed|vitrine)\b/i.test(rawTitle);
       const imageUrl = card.match(/https:\/\/m\.media-amazon\.com\/images\/I\/[^"]+/)?.[0] || '';
       const discountPercent =
         referencePrice && referencePrice > currentPrice
@@ -5021,12 +5942,17 @@ async function fetchLiveAmazonSearchOffer(
         sourceLabel: 'Direto Amazon BR',
       };
 
+      const betterCondition = !queryWantsUsed && best?.isUsed && !isUsed;
+      const worseCondition = !queryWantsUsed && best && !best.isUsed && isUsed;
+      if (worseCondition) continue;
+
       if (
         !best ||
+        betterCondition ||
         relevance > best.relevance + 0.15 ||
         (Math.abs(relevance - best.relevance) <= 0.15 && candidate.price < best.candidate.price)
       ) {
-        best = {candidate, relevance};
+        best = {candidate, relevance, isUsed};
       }
     }
 
@@ -5035,6 +5961,67 @@ async function fetchLiveAmazonSearchOffer(
     return null;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+async function fetchLiveMercadoLivreSearchOffer(
+  query: string,
+  store: StoreConfig,
+): Promise<StoreLivePriceCandidate | null> {
+  if (!isMlSessionConnected()) return null;
+  try {
+    const hits = await searchMlDirectProductsWithSession(query);
+    if (hits.length === 0) return null;
+
+    const qTokens = normalizeSearchTokens(query);
+    const queryWantsUsed = /\b(usado|seminovo|recondicionado|vitrine)\b/i.test(query);
+
+    let best: {candidate: StoreLivePriceCandidate; relevance: number; isUsed: boolean} | null = null;
+    for (const hit of hits) {
+      if (isUnwantedAccessoryTitle(query, hit.title)) continue;
+      if (!isExactProductSpecMatch(query, hit.title)) continue;
+
+      const relevance = scoreTitleMatch(qTokens, hit.title);
+      if (qTokens.length >= 2 && relevance < 0.45) continue;
+
+      const isUsed = /\b(usado|seminovo|recondicionado|vitrine)\b/i.test(hit.title);
+      const discountPercent =
+        hit.originalPrice && hit.originalPrice > hit.price
+          ? Number((((hit.originalPrice - hit.price) / hit.originalPrice) * 100).toFixed(1))
+          : null;
+
+      const candidate: StoreLivePriceCandidate = {
+        storeId: store.id,
+        productTitle: hit.title.slice(0, 120),
+        imageUrl: hit.imageUrl || '',
+        price: hit.price,
+        referencePrice: hit.originalPrice,
+        discountPercent,
+        installments:
+          hit.installments ||
+          `${store.installmentsInfo} de R$ ${(hit.price / 10).toFixed(2).replace('.', ',')}`,
+        shipping: store.defaultShipping,
+        rawUrl: hit.url,
+        sourceLabel: 'Direto Mercado Livre',
+      };
+
+      const betterCondition = !queryWantsUsed && best?.isUsed && !isUsed;
+      const worseCondition = !queryWantsUsed && best && !best.isUsed && isUsed;
+      if (worseCondition) continue;
+
+      if (
+        !best ||
+        betterCondition ||
+        relevance > best.relevance + 0.15 ||
+        (Math.abs(relevance - best.relevance) <= 0.15 && candidate.price < best.candidate.price)
+      ) {
+        best = {candidate, relevance, isUsed};
+      }
+    }
+
+    return best?.candidate || null;
+  } catch {
+    return null;
   }
 }
 
@@ -5185,14 +6172,43 @@ function collectCouponsForStoreProduct(opts: {
 async function searchProductAcrossConfiguredStores(
   rawQuery: string,
 ): Promise<LiveProductStoreSearchResult> {
-  const query = rawQuery.trim().slice(0, 120);
+  const trimmedInput = rawQuery.trim();
   const nowIso = new Date().toISOString();
   const expiresIso = new Date(Date.now() + DEAL_TTL_MS).toISOString();
   const activeStores = state.stores.filter((s) => s.active);
+
+  // If the user pasted a direct store product URL into the search bar, preserve it directly and extract a clean title query!
+  let pastedStoreMatch: {store: StoreConfig; directUrl: string} | null = null;
+  let query = trimmedInput.slice(0, 120);
+  if (/^https?:\/\//i.test(trimmedInput)) {
+    try {
+      const parsedInputUrl = new URL(trimmedInput);
+      const matched = matchConfiguredStore(activeStores, parsedInputUrl.hostname, parsedInputUrl.hostname);
+      if (matched) {
+        const canonical = canonicalizeDirectStoreProductUrl(trimmedInput, matched);
+        if (canonical) {
+          pastedStoreMatch = {store: matched, directUrl: canonical};
+          const slugCandidate = parsedInputUrl.pathname
+            .split('/')
+            .filter((seg) => seg.length >= 4 && !/^(dp|p|produto|gp|product|MLB\d+)$/i.test(seg))
+            .sort((a, b) => b.length - a.length)[0];
+          if (slugCandidate) {
+            query = decodeURIComponent(slugCandidate).replace(/[-_]+/g, ' ').trim().slice(0, 100);
+          }
+        }
+      }
+    } catch {
+      // Treat as regular search query
+    }
+  }
+
   const qTokens = normalizeSearchTokens(query);
 
   const amazonStore = activeStores.find((s) => s.domain.toLowerCase().includes('amazon.'));
   const kabumStore = activeStores.find((s) => s.domain.toLowerCase().includes('kabum.'));
+  const mlStore = activeStores.find(
+    (s) => s.id === 'mercadolivre' || s.domain.toLowerCase().includes('mercadolivre.'),
+  );
 
   // Select up to 2 relevant Promobit routes (including dynamic slug for first keyword)
   const dynamicSlug = qTokens[0] || '';
@@ -5205,11 +6221,12 @@ async function searchProductAcrossConfiguredStores(
   }
   promobitRoutePaths.add('/');
 
-  // 1. Run parallel live lookups across Buscapé (multi-store), KaBuM! API, Amazon BR, and Promobit
-  const [buscapeRes, kabumOffer, amazonOffer, promobitBatches] = await Promise.all([
+  // 1. Run parallel live lookups across Buscapé/Zoom (multi-store), KaBuM! API, Amazon BR, Mercado Livre (authenticated), and Promobit
+  const [buscapeRes, kabumOffer, amazonOffer, mlOffer, promobitBatches] = await Promise.all([
     fetchBuscapeCrossStoreOffers(query, activeStores),
     kabumStore ? fetchLiveKabumSearchOffer(query, kabumStore) : Promise.resolve(null),
     amazonStore ? fetchLiveAmazonSearchOffer(query, amazonStore) : Promise.resolve(null),
+    mlStore ? fetchLiveMercadoLivreSearchOffer(query, mlStore) : Promise.resolve(null),
     Promise.all(
       Array.from(promobitRoutePaths)
         .slice(0, 3)
@@ -5243,18 +6260,33 @@ async function searchProductAcrossConfiguredStores(
   if (amazonOffer && (buscapeMedianPrice === 0 || amazonOffer.price >= buscapeMedianPrice * 0.35)) {
     const existingAmazon = candidatesByStore.get(amazonOffer.storeId);
     // Prefer direct Amazon /dp/{ASIN} URL & direct price (never overwrite with accessory outlier)
-    if (!existingAmazon || amazonOffer.price <= existingAmazon.price * 1.15) {
+    if (!existingAmazon || amazonOffer.price <= existingAmazon.price * 1.15 || isStoreSearchUrl(existingAmazon.rawUrl)) {
       candidatesByStore.set(amazonOffer.storeId, amazonOffer);
     } else if (existingAmazon) {
       existingAmazon.rawUrl = amazonOffer.rawUrl;
+      existingAmazon.sourceLabel = 'Direto Amazon BR';
       if (amazonOffer.imageUrl) existingAmazon.imageUrl = amazonOffer.imageUrl;
     }
     if (!sharedImageUrl && amazonOffer.imageUrl) sharedImageUrl = amazonOffer.imageUrl;
   }
 
-  // Merge Promobit live product+coupon matches (great for Mercado Livre, Shopee, Magalu, Casas Bahia!)
+  if (mlOffer && (buscapeMedianPrice === 0 || mlOffer.price >= buscapeMedianPrice * 0.35)) {
+    const existingMl = candidatesByStore.get(mlOffer.storeId);
+    if (!existingMl || mlOffer.price <= existingMl.price * 1.15 || isStoreSearchUrl(existingMl.rawUrl)) {
+      candidatesByStore.set(mlOffer.storeId, mlOffer);
+    } else if (existingMl) {
+      existingMl.rawUrl = mlOffer.rawUrl;
+      existingMl.sourceLabel = 'Direto Mercado Livre';
+      if (mlOffer.imageUrl) existingMl.imageUrl = mlOffer.imageUrl;
+    }
+    if (!sharedImageUrl && mlOffer.imageUrl) sharedImageUrl = mlOffer.imageUrl;
+  }
+
+  // Merge Promobit live product+coupon matches (strictly verified against product specs!)
   const promobitToResolve: Array<{deal: AnnouncedDeal; store: StoreConfig}> = [];
   for (const deal of promobitBatches.flat()) {
+    if (isUnwantedAccessoryTitle(query, deal.productName)) continue;
+    if (!isExactProductSpecMatch(query, deal.productName)) continue;
     const matchScore = scoreTitleMatch(qTokens, deal.productName);
     if (matchScore < (qTokens.length >= 2 ? 0.6 : 1)) continue;
 
@@ -5284,7 +6316,7 @@ async function searchProductAcrossConfiguredStores(
         installments: deal.installments,
         shipping: deal.shipping,
         rawUrl: existingDirect || deal.rawUrl,
-        sourceLabel: 'Oferta + cupom ao vivo',
+        sourceLabel: existingDirect ? `Direto ${deal.storeName}` : 'Oferta + cupom ao vivo',
         specificCoupon,
       });
       if (!existingDirect) {
@@ -5298,38 +6330,40 @@ async function searchProductAcrossConfiguredStores(
   }
 
   // Upgrade any Promobit live-search matches from search URLs to their exact direct product page
-  for (const {deal, store} of promobitToResolve.slice(0, 4)) {
-    const current = candidatesByStore.get(store.id);
-    if (!current || !isStoreSearchUrl(current.rawUrl)) continue;
-    const directUrl = await resolveDirectProductUrlForDeal({
-      store,
-      productTitle: deal.productName,
-      productId: deal.productId,
-      candidateUrl: deal.rawUrl,
-    });
-    if (directUrl && !isStoreSearchUrl(directUrl)) {
-      current.rawUrl = directUrl;
-      current.sourceLabel = `Direto ${store.name}`;
-    }
-  }
+  await Promise.all(
+    promobitToResolve.slice(0, 6).map(async ({deal, store}) => {
+      const current = candidatesByStore.get(store.id);
+      if (!current || !isStoreSearchUrl(current.rawUrl)) return;
+      const directUrl = await resolveDirectProductUrlForDeal({
+        store,
+        productTitle: deal.productName,
+        productId: deal.productId,
+        candidateUrl: deal.rawUrl,
+      });
+      if (directUrl && !isStoreSearchUrl(directUrl)) {
+        current.rawUrl = directUrl;
+        current.sourceLabel = `Direto ${store.name}`;
+      }
+    }),
+  );
 
-  // 2. For any remaining active configured stores without a live price (e.g. Mercado Livre, Shopee, Casas Bahia, custom stores),
-  // use Gemini Google Search grounding if GEMINI_API_KEY is available to look up real current prices & active coupons!
+  // 2. For any remaining active configured stores without a live price,
+  // use Gemini Google Search grounding if GEMINI_API_KEY is available to look up real current prices & direct URLs!
   const missingStores = activeStores.filter((s) => !candidatesByStore.has(s.id));
   const ai = getGeminiClient();
   if (ai && missingStores.length > 0) {
     try {
       const storeList = missingStores.map((s) => `${s.name} (${s.domain})`).join(', ');
       const prompt = [
-        `Pesquise o preço atual REAL em BRL (Reais) para o produto "${query}" somente nestas lojas brasileiras: ${storeList}.`,
+        `Pesquise o preço atual REAL em BRL (Reais) e a URL DIRETA DA PÁGINA DO PRODUTO para "${query}" somente nestas lojas brasileiras: ${storeList}.`,
         `Se houver algum cupom ativo específico para esse produto ou loja hoje, informe também o código exato.`,
-        `Não invente preços; inclua apenas lojas onde você encontrou anúncio/preço real na busca.`,
+        `Não invente preços nem URLs; inclua apenas lojas onde você encontrou anúncio/preço real do produto exato.`,
         `Responda SOMENTE com JSON válido no formato:`,
         `{"offers":[{"storeDomain":"mercadolivre.com.br","productTitle":"Nome exato encontrado","price":1299.90,"couponCode":"CUPOM10","couponDiscount":"10% OFF","productUrl":"https://..."}]}`,
       ].join('\n');
 
       const response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
+        model: 'gemini-4-hydrogen',
         contents: prompt,
         config: {
           tools: [{googleSearch: {}}],
@@ -5355,6 +6389,9 @@ async function searchProductAcrossConfiguredStores(
           if (!store || candidatesByStore.has(store.id)) continue;
 
           const cleanTitle = stripHtmlTags(String(item.productTitle || query)).slice(0, 120);
+          if (isUnwantedAccessoryTitle(query, cleanTitle)) continue;
+          if (!isExactProductSpecMatch(query, cleanTitle)) continue;
+
           const cleanCode = String(item.couponCode || '')
             .trim()
             .toUpperCase()
@@ -5375,7 +6412,7 @@ async function searchProductAcrossConfiguredStores(
             installments: `${store.installmentsInfo} de R$ ${(price / 10).toFixed(2).replace('.', ',')}`,
             shipping: store.defaultShipping,
             rawUrl: cleanUrl,
-            sourceLabel: 'Busca ao vivo',
+            sourceLabel: canonicalGeminiUrl ? `Direto ${store.name}` : 'Busca ao vivo',
             specificCoupon:
               cleanCode.length >= 3 && cleanCode.length <= 24
                 ? {
@@ -5389,18 +6426,66 @@ async function searchProductAcrossConfiguredStores(
           });
         }
       }
+
+      // Also inspect real Google Search grounding chunks for direct product URLs on missing or search-page stores
+      const groundingChunks = (
+        response as {
+          candidates?: Array<{
+            groundingMetadata?: {
+              groundingChunks?: Array<{web?: {uri?: string; title?: string}}>;
+            };
+          }>;
+        }
+      ).candidates?.[0]?.groundingMetadata?.groundingChunks;
+
+      if (Array.isArray(groundingChunks)) {
+        for (const chunk of groundingChunks) {
+          const uri = String(chunk?.web?.uri || '').trim();
+          const chunkTitle = stripHtmlTags(String(chunk?.web?.title || '')).trim();
+          if (!uri || !/^https?:\/\//i.test(uri)) continue;
+          const store = matchConfiguredStore(activeStores, uri, chunkTitle);
+          if (!store) continue;
+          const existing = candidatesByStore.get(store.id);
+          if (existing && !isStoreSearchUrl(existing.rawUrl)) continue;
+          if (chunkTitle && (isUnwantedAccessoryTitle(query, chunkTitle) || !isExactProductSpecMatch(query, chunkTitle))) {
+            continue;
+          }
+          const canonical = canonicalizeDirectStoreProductUrl(uri, store, chunkTitle || query);
+          if (!canonical) continue;
+          if (existing) {
+            existing.rawUrl = canonical;
+            existing.sourceLabel = `Direto ${store.name}`;
+          } else {
+            candidatesByStore.set(store.id, {
+              storeId: store.id,
+              productTitle: chunkTitle || query,
+              imageUrl: sharedImageUrl,
+              price: 0,
+              installments: store.installmentsInfo,
+              shipping: store.defaultShipping,
+              rawUrl: canonical,
+              sourceLabel: `Direto ${store.name}`,
+            });
+          }
+        }
+      }
     } catch {
       // Optional live grounding fallback — silently continue with direct results
     }
   }
 
-  // Also check any currently active announced deals matching the query for extra coupons/prices
+  // Also check any currently active announced deals matching the exact product for extra direct URLs & coupons
   const announcedMatches = state.announcedDeals.filter((d) => {
+    if (isUnwantedAccessoryTitle(query, d.productName)) return false;
+    if (!isExactProductSpecMatch(query, d.productName)) return false;
     const score = scoreTitleMatch(qTokens, `${d.productName} ${d.brand} ${d.category}`);
     return score >= (qTokens.length >= 2 ? 0.65 : 1);
   });
   for (const deal of announcedMatches) {
-    if (!candidatesByStore.has(deal.storeId) && activeStores.some((s) => s.id === deal.storeId)) {
+    if (!activeStores.some((s) => s.id === deal.storeId)) continue;
+    const existing = candidatesByStore.get(deal.storeId);
+    const dealHasDirectUrl = Boolean(deal.rawUrl && !isStoreSearchUrl(deal.rawUrl));
+    if (!existing) {
       candidatesByStore.set(deal.storeId, {
         storeId: deal.storeId,
         productTitle: deal.productName,
@@ -5411,47 +6496,119 @@ async function searchProductAcrossConfiguredStores(
         installments: deal.installments,
         shipping: deal.shipping,
         rawUrl: deal.rawUrl,
-        sourceLabel: 'Oferta ativa no app',
+        sourceLabel: dealHasDirectUrl ? `Direto ${deal.storeName}` : 'Oferta ativa no app',
       });
       if (!sharedImageUrl && deal.imageUrl) sharedImageUrl = deal.imageUrl;
+    } else if (isStoreSearchUrl(existing.rawUrl) && dealHasDirectUrl) {
+      existing.rawUrl = deal.rawUrl;
+      existing.sourceLabel = `Direto ${deal.storeName}`;
     }
   }
 
-  // 3. Build complete per-store result covering EVERY active configured store in the app + its coupons!
-  const results: CrossStoreProductOffer[] = activeStores.map((store) => {
-    const cleanDomain = store.domain.toLowerCase().replace(/^www\./, '');
-    const candidate = candidatesByStore.get(store.id);
-    const productTitle = candidate?.productTitle || query;
-    const rawUrl = candidate?.rawUrl || buildValidStoreSearchUrl(store, query);
-    const affiliateUrl = buildAffiliateUrl(rawUrl, store);
-    const coupons = collectCouponsForStoreProduct({
-      store,
-      productTitle: `${productTitle} ${query}`,
-      price: candidate ? candidate.price : null,
-      specificCoupon: candidate?.specificCoupon,
-      announcedMatches,
-      liveCoupons: state.coupons,
-    });
+  // If the user pasted a direct product URL in the search bar, ensure that store points directly to it
+  if (pastedStoreMatch) {
+    const {store: pastedStore, directUrl} = pastedStoreMatch;
+    const existing = candidatesByStore.get(pastedStore.id);
+    if (existing) {
+      existing.rawUrl = directUrl;
+      existing.sourceLabel = `Direto ${pastedStore.name}`;
+    } else {
+      candidatesByStore.set(pastedStore.id, {
+        storeId: pastedStore.id,
+        productTitle: query,
+        imageUrl: sharedImageUrl,
+        price: 0,
+        installments: pastedStore.installmentsInfo,
+        shipping: pastedStore.defaultShipping,
+        rawUrl: directUrl,
+        sourceLabel: `Direto ${pastedStore.name}`,
+      });
+    }
+  }
 
-    return {
-      storeId: store.id,
-      storeName: store.name,
-      storeDomain: cleanDomain,
-      storeAccentHex: store.accentHex || '#EAB308',
-      foundLivePrice: Boolean(candidate),
-      productTitle,
-      imageUrl: candidate?.imageUrl || sharedImageUrl,
-      price: candidate ? candidate.price : null,
-      referencePrice: candidate?.referencePrice ?? null,
-      discountPercent: candidate?.discountPercent ?? null,
-      installments: candidate?.installments || store.installmentsInfo,
-      shipping: candidate?.shipping || store.defaultShipping,
-      rawUrl,
-      affiliateUrl,
-      sourceLabel: candidate ? candidate.sourceLabel : 'Consultar direto na loja',
-      coupons,
-    };
-  });
+  // Final pass: upgrade ANY live candidate whose rawUrl is still a search page into a direct product page!
+  await Promise.all(
+    activeStores.map(async (store) => {
+      const cand = candidatesByStore.get(store.id);
+      if (!cand || !isStoreSearchUrl(cand.rawUrl)) return;
+      const directUrl = await resolveDirectProductUrlForDeal({
+        store,
+        productTitle: cand.productTitle || query,
+        candidateUrl: cand.rawUrl,
+      });
+      if (directUrl && !isStoreSearchUrl(directUrl)) {
+        cand.rawUrl = directUrl;
+        cand.sourceLabel = `Direto ${store.name}`;
+      }
+    }),
+  );
+
+  // 3. Build complete per-store result covering EVERY active configured store in the app,
+  // applying exact store affiliate tags (including Amazon tag) AND official Mercado Livre Link Builder conversion (meli.la / sec)!
+  const results: CrossStoreProductOffer[] = await Promise.all(
+    activeStores.map(async (store) => {
+      const cleanDomain = store.domain.toLowerCase().replace(/^www\./, '');
+      const candidate = candidatesByStore.get(store.id);
+      const productTitle = candidate?.productTitle || query;
+      const rawUrl = candidate?.rawUrl || buildValidStoreSearchUrl(store, query);
+      let affiliateUrl = buildAffiliateUrl(rawUrl, store);
+
+      const isMlStore =
+        store.id === 'mercadolivre' ||
+        cleanDomain.includes('mercadolivre.') ||
+        cleanDomain.includes('mercadolibre.');
+
+      // Apply official Mercado Livre Link Builder conversion (meli.la / mercadolivre.com/sec) on search results!
+      if (isMlStore && !isOfficialMlShortUrl(affiliateUrl) && isMlSessionConnected()) {
+        const cachedShort = getCachedMlShortUrl(rawUrl);
+        if (cachedShort) {
+          affiliateUrl = cachedShort;
+        } else {
+          try {
+            const gen = await generateMlAffiliateLinkWithSession(rawUrl);
+            if (gen.ok && gen.shortUrl) {
+              affiliateUrl = gen.shortUrl;
+            }
+          } catch {
+            // Fall back to standard ML affiliate query link if API fails transiently
+          }
+        }
+      }
+
+      const hasValidLivePrice = Boolean(candidate && candidate.price > 0);
+      const coupons = collectCouponsForStoreProduct({
+        store,
+        productTitle: `${productTitle} ${query}`,
+        price: hasValidLivePrice && candidate ? candidate.price : null,
+        specificCoupon: candidate?.specificCoupon,
+        announcedMatches,
+        liveCoupons: state.coupons,
+      });
+
+      return {
+        storeId: store.id,
+        storeName: store.name,
+        storeDomain: cleanDomain,
+        storeAccentHex: store.accentHex || '#EAB308',
+        foundLivePrice: hasValidLivePrice,
+        productTitle,
+        imageUrl: candidate?.imageUrl || sharedImageUrl,
+        price: hasValidLivePrice && candidate ? candidate.price : null,
+        referencePrice: candidate?.referencePrice ?? null,
+        discountPercent: candidate?.discountPercent ?? null,
+        installments: candidate?.installments || store.installmentsInfo,
+        shipping: candidate?.shipping || store.defaultShipping,
+        rawUrl,
+        affiliateUrl,
+        sourceLabel: candidate
+          ? isStoreSearchUrl(rawUrl)
+            ? 'Busca na loja'
+            : candidate.sourceLabel
+          : 'Consultar direto na loja',
+        coupons,
+      };
+    }),
+  );
 
   // Sort: live prices ascending first, then stores without live price (ones with coupons first)
   results.sort((a, b) => {
@@ -5689,7 +6846,7 @@ async function refreshStoreCoupons(): Promise<{
         ].join('\n');
 
         const response = await ai.models.generateContent({
-          model: 'gemini-2.5-flash',
+          model: 'gemini-4-hydrogen',
           contents: prompt,
           config: {
             tools: [{googleSearch: {}}],
@@ -7164,6 +8321,26 @@ async function startServer() {
     const current = state.stores[idx];
     const body = req.body || {};
 
+    let normalizedTag =
+      typeof body.affiliateTag === 'string' ? body.affiliateTag.trim() : current.affiliateTag;
+    if (current.id === 'amazon' || current.domain.toLowerCase().includes('amazon.')) {
+      if (/^https?:\/\//i.test(normalizedTag)) {
+        try {
+          const parsedTagUrl = new URL(normalizedTag);
+          normalizedTag =
+            parsedTagUrl.searchParams.get('tag') ||
+            parsedTagUrl.searchParams.get('ascsubtag') ||
+            normalizedTag;
+        } catch {
+          // Keep original
+        }
+      } else if (normalizedTag.includes('=')) {
+        const sp = new URLSearchParams(normalizedTag.replace(/^\?/, ''));
+        normalizedTag = sp.get('tag') || normalizedTag;
+      }
+      normalizedTag = normalizedTag.trim();
+    }
+
     const updated: StoreConfig = {
       ...current,
       name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : current.name,
@@ -7180,8 +8357,7 @@ async function startServer() {
           : current.affiliateMode,
       affiliateParam:
         typeof body.affiliateParam === 'string' ? body.affiliateParam.trim() : current.affiliateParam,
-      affiliateTag:
-        typeof body.affiliateTag === 'string' ? body.affiliateTag.trim() : current.affiliateTag,
+      affiliateTag: normalizedTag,
       affiliateTemplate:
         typeof body.affiliateTemplate === 'string'
           ? body.affiliateTemplate.trim()
@@ -7787,6 +8963,20 @@ async function startServer() {
         typeof body.whatsappTemplate === 'string' && body.whatsappTemplate.trim()
           ? body.whatsappTemplate
           : state.botConfig.whatsappTemplate,
+      whatsappGroupMirror:
+        body.whatsappGroupMirror !== undefined
+          ? sanitizeWhatsappGroupMirrorConfig(
+              body.whatsappGroupMirror,
+              typeof body.whatsappGroupJid === 'string'
+                ? body.whatsappGroupJid
+                : state.botConfig.whatsappGroupJid,
+            )
+          : sanitizeWhatsappGroupMirrorConfig(
+              state.botConfig.whatsappGroupMirror,
+              typeof body.whatsappGroupJid === 'string'
+                ? body.whatsappGroupJid
+                : state.botConfig.whatsappGroupJid,
+            ),
       pushEnabled:
         typeof body.pushEnabled === 'boolean' ? body.pushEnabled : state.botConfig.pushEnabled,
       pushMinDiscount:
@@ -8394,6 +9584,108 @@ async function startServer() {
             : 'Erro interno ao restaurar sessão do WhatsApp.',
       });
     }
+  });
+
+  // --- Admin WhatsApp Promo Group Mirror (Cloner & Affiliate Converter) ---
+
+  app.get('/api/admin/whatsapp-mirror/status', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    res.json({
+      config: sanitizeWhatsappGroupMirrorConfig(
+        state.botConfig.whatsappGroupMirror,
+        state.botConfig.whatsappGroupJid,
+      ),
+      log: Array.isArray(state.whatsappMirrorLog) ? state.whatsappMirrorLog : [],
+      targetGroupJid: state.botConfig.whatsappGroupJid || '',
+      targetGroupName: state.botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027',
+      mlSessionConnected: isMlSessionConnected(),
+      whatsappConnected: isWhatsappDirectConnected(),
+    });
+  });
+
+  app.put('/api/admin/whatsapp-mirror/config', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    const sanitized = sanitizeWhatsappGroupMirrorConfig(
+      req.body,
+      state.botConfig.whatsappGroupJid,
+    );
+    state.botConfig = {
+      ...state.botConfig,
+      whatsappGroupMirror: sanitized,
+    };
+    saveState(state);
+    broadcast('bot:updated', state.botConfig);
+    res.json({ok: true, config: sanitized});
+  });
+
+  app.post('/api/admin/whatsapp-mirror/test-convert', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    const text: string = typeof req.body?.text === 'string' ? req.body.text.trim().slice(0, 4000) : '';
+    const enqueueToGroup = Boolean(req.body?.enqueueToGroup);
+    if (!text) {
+      res.status(400).json({ok: false, error: 'Cole o texto de uma promoção com link para converter.'});
+      return;
+    }
+    const cfg = sanitizeWhatsappGroupMirrorConfig(
+      state.botConfig.whatsappGroupMirror,
+      state.botConfig.whatsappGroupJid,
+    );
+    try {
+      const result = await convertGroupPromoMessageWithAffiliates(text, {
+        replaceCompetitorInvites: cfg.replaceCompetitorInvites,
+        appendFooter: cfg.appendFooter,
+      });
+
+      let queuedEntry: WhatsappMirrorLogEntry | null = null;
+      if (enqueueToGroup) {
+        const firstLine =
+          text
+            .split('\n')
+            .map((l: string) => l.trim())
+            .find((l: string) => l.length > 3) || text.slice(0, 80);
+        queuedEntry = enqueueMirroredPromoMessage({
+          sourceGroupJid: 'manual-converter',
+          sourceGroupName: 'Conversor Manual (Teste)',
+          originalSnippet: firstLine,
+          convertedMessage: result.convertedMessage,
+          convertedLinks: result.convertedLinks,
+        });
+      }
+
+      res.json({
+        ok: true,
+        ...result,
+        queuedEntry,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error:
+          err instanceof Error
+            ? `Erro ao converter links da promoção: ${err.message}`
+            : 'Erro interno ao converter links.',
+      });
+    }
+  });
+
+  app.delete('/api/admin/whatsapp-mirror/log', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    state.whatsappMirrorLog = [];
+    saveState(state);
+    broadcast('whatsappMirrorLog:synced', state.whatsappMirrorLog);
+    res.json({ok: true});
   });
 
   app.post('/api/whatsapp-forwarder/dispatch-coupons', async (req, res) => {
@@ -10122,6 +11414,11 @@ async function startServer() {
         void forwardDealsToWhatsappGroup(recentUnforwarded);
       }
     }
+  });
+
+  // Listen to incoming real-time messages from monitored promo groups and mirror with user's own affiliate links
+  setWhatsappDirectIncomingGroupMessageListener((incomingMsg) => {
+    return handleIncomingGroupMessageForMirror(incomingMsg);
   });
 
   // Restore saved direct WhatsApp QR session on startup if previously linked by admin

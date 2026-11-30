@@ -11,6 +11,7 @@ import type {
   MonthlySavingsEntry,
   StoreConfig,
   StoreCoupon,
+  WhatsappMirrorLogEntry,
   WhatsappQueueStatus,
 } from '../types.ts';
 
@@ -182,7 +183,8 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
                 setState((prev) => (prev ? {...prev, monthlySavings} : prev));
                 break;
               }
-              case 'bot:updated': {
+              case 'bot:updated':
+              case 'botConfig:synced': {
                 const botConfig = msg.payload as BotConfig;
                 setState((prev) => (prev ? {...prev, botConfig} : prev));
                 break;
@@ -208,6 +210,11 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
               case 'groupForwardLog:synced': {
                 const groupForwardLog = msg.payload as GroupForwardEntry[];
                 setState((prev) => (prev ? {...prev, groupForwardLog} : prev));
+                break;
+              }
+              case 'whatsappMirrorLog:synced': {
+                const whatsappMirrorLog = msg.payload as WhatsappMirrorLogEntry[];
+                setState((prev) => (prev ? {...prev, whatsappMirrorLog} : prev));
                 break;
               }
               case 'whatsappQueue:synced': {
