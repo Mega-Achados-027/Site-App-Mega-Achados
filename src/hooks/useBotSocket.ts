@@ -50,8 +50,20 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
 
   useEffect(() => {
     let disposed = false;
+    let reconnectAttempt = 0;
 
     void fetchSnapshot();
+
+    const scheduleReconnect = () => {
+      if (disposed) return;
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+      }
+      const delayMs = Math.min(15000, 2000 * Math.pow(2, Math.min(reconnectAttempt, 3)));
+      reconnectAttempt += 1;
+      setConnectionState('reconnecting');
+      reconnectTimerRef.current = window.setTimeout(connect, delayMs);
+    };
 
     const connect = () => {
       if (disposed) return;
@@ -63,7 +75,11 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
         wsRef.current = ws;
 
         ws.onopen = () => {
-          if (disposed) return;
+          if (disposed) {
+            ws.close();
+            return;
+          }
+          reconnectAttempt = 0;
           setConnectionState('connected');
           setError(null);
         };
@@ -231,17 +247,16 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
         };
 
         ws.onclose = () => {
-          if (disposed) return;
-          setConnectionState('reconnecting');
-          reconnectTimerRef.current = window.setTimeout(connect, 2500);
+          scheduleReconnect();
         };
 
         ws.onerror = () => {
-          ws.close();
+          if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+            ws.close();
+          }
         };
       } catch {
-        setConnectionState('reconnecting');
-        reconnectTimerRef.current = window.setTimeout(connect, 3000);
+        scheduleReconnect();
       }
     };
 
@@ -252,7 +267,10 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
       }
-      wsRef.current?.close();
+      const ws = wsRef.current;
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        ws.close();
+      }
     };
   }, [fetchSnapshot]);
 

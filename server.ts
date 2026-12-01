@@ -1143,143 +1143,10 @@ function createInitialState(): AppStateSnapshot {
     publishedProductHistory: [],
     groupForwardLog: [],
     whatsappMirrorLog: [],
-    coupons: buildVerifiedStoreCoupons(stores, initNow),
+    coupons: [],
     couponMeta: buildCouponMeta(stores, initNow),
   };
 }
-
-interface StoreCouponSeed {
-  code: string;
-  title: string;
-  description: string;
-  discountLabel: string;
-  minPurchaseLabel: string;
-  category: string;
-  landingPath: string;
-}
-
-const KNOWN_STORE_COUPONS: Record<string, StoreCouponSeed[]> = {
-  'amazon.com.br': [
-    {
-      code: 'APPAMAZON20',
-      title: 'R$ 20 OFF em compras selecionadas no App',
-      description: 'Válido para itens vendidos e entregues pela Amazon Brasil em tecnologia, casa e livros.',
-      discountLabel: 'R$ 20 OFF',
-      minPurchaseLabel: 'Acima de R$ 150',
-      category: 'Geral & Tech',
-      landingPath: '/gp/goldbox',
-    },
-    {
-      code: 'TECH10OFF',
-      title: '10% OFF em Eletrônicos e Informática',
-      description: 'Desconto progressivo aplicado no fechamento do carrinho para periféricos e áudio.',
-      discountLabel: '10% OFF',
-      minPurchaseLabel: 'Acima de R$ 299',
-      category: 'Eletrônicos',
-      landingPath: '/b?node=16209062011',
-    },
-  ],
-  'mercadolivre.com.br': [
-    {
-      code: 'MELI10OFF',
-      title: '10% OFF em produtos selecionados Full',
-      description: 'Limitado a R$ 100 de desconto por CPF em ofertas participantes com entrega Full.',
-      discountLabel: '10% OFF',
-      minPurchaseLabel: 'Acima de R$ 199',
-      category: 'Entrega Full',
-      landingPath: '/ofertas',
-    },
-    {
-      code: 'MELI50',
-      title: 'R$ 50 OFF em Smartphones e Eletrônicos',
-      description: 'Cupom de campanha oficial válido para pagamento no Pix ou cartão Mercado Pago.',
-      discountLabel: 'R$ 50 OFF',
-      minPurchaseLabel: 'Acima de R$ 499',
-      category: 'Smartphones',
-      landingPath: '/cupons',
-    },
-  ],
-  'kabum.com.br': [
-    {
-      code: 'KABUM5',
-      title: '5% OFF em Hardware, Placas e Monitores',
-      description: 'Acumulável com desconto à vista no Pix em produtos vendidos e entregues pelo KaBuM!.',
-      discountLabel: '5% OFF',
-      minPurchaseLabel: 'Sem mínimo',
-      category: 'Hardware',
-      landingPath: '/promocao/CUPONS',
-    },
-    {
-      code: 'NINJA10',
-      title: '10% OFF em Periféricos Gamer e Áudio',
-      description: 'Válido em headsets, teclados mecânicos, mouses e cadeiras selecionadas.',
-      discountLabel: '10% OFF',
-      minPurchaseLabel: 'Acima de R$ 250',
-      category: 'Gamer & Áudio',
-      landingPath: '/perifericos',
-    },
-  ],
-  'magazineluiza.com.br': [
-    {
-      code: 'MAGALU50',
-      title: 'R$ 50 OFF em Eletroportáteis e TVs',
-      description: 'Válido para itens vendidos e entregues pelo Magalu com retirada grátis em loja.',
-      discountLabel: 'R$ 50 OFF',
-      minPurchaseLabel: 'Acima de R$ 499',
-      category: 'TV & Casa',
-      landingPath: '/selecao/ofertasdodia/',
-    },
-    {
-      code: '100MAGALU',
-      title: 'R$ 100 OFF em Smartphones e Notebooks',
-      description: 'Cupom promocional para linha selecionada de celulares, notebooks e Smart TVs 4K.',
-      discountLabel: 'R$ 100 OFF',
-      minPurchaseLabel: 'Acima de R$ 1.499',
-      category: 'Smartphones',
-      landingPath: '/celulares-e-smartphones/l/te/',
-    },
-  ],
-  'shopee.com.br': [
-    {
-      code: 'SHOPEE15',
-      title: '15% OFF em Lojas Oficiais Shopee Mall',
-      description: 'Desconto limitado a R$ 40 em produtos oficiais com envio nacional.',
-      discountLabel: '15% OFF',
-      minPurchaseLabel: 'Acima de R$ 99',
-      category: 'Shopee Mall',
-      landingPath: '/m/cupons-diarios',
-    },
-    {
-      code: 'FRETEZERO027',
-      title: 'Frete Grátis extra em compras no Brasil',
-      description: 'Válido para pedidos com vendedores indicados e lojas oficiais participantes.',
-      discountLabel: 'Frete Grátis',
-      minPurchaseLabel: 'Acima de R$ 19',
-      category: 'Frete Grátis',
-      landingPath: '/m/frete-gratis',
-    },
-  ],
-  'aliexpress.com': [
-    {
-      code: 'BRASIL45',
-      title: 'R$ 45 OFF em produtos com Remessa Conforme',
-      description: 'Válido para pedidos enviados para o Brasil em itens Choice e eletrônicos.',
-      discountLabel: 'R$ 45 OFF',
-      minPurchaseLabel: 'Acima de R$ 350',
-      category: 'Choice & Tech',
-      landingPath: '/gcp/300000512/nnKz2G2',
-    },
-    {
-      code: 'CHOICE12',
-      title: 'R$ 12 OFF em compras Choice selecionadas',
-      description: 'Desconto imediato no carrinho para acessórios, áudio e gadgets.',
-      discountLabel: 'R$ 12 OFF',
-      minPurchaseLabel: 'Acima de R$ 100',
-      category: 'Acessórios',
-      landingPath: '/',
-    },
-  ],
-};
 
 function buildCouponMeta(stores: StoreConfig[], nowMs: number, isRefreshing = false): CouponSyncMeta {
   const activeCount = stores.filter((s) => s.active).length;
@@ -1290,58 +1157,6 @@ function buildCouponMeta(stores: StoreConfig[], nowMs: number, isRefreshing = fa
     isRefreshing,
     verifiedStoresCount: activeCount,
   };
-}
-
-function buildVerifiedStoreCoupons(stores: StoreConfig[], nowMs: number): StoreCoupon[] {
-  const verifiedAt = new Date(nowMs).toISOString();
-  const nextRefreshAt = new Date(nowMs + COUPON_REFRESH_INTERVAL_MS).toISOString();
-  const activeStores = stores.filter((s) => s.active);
-  const result: StoreCoupon[] = [];
-
-  for (const store of activeStores) {
-    const cleanDomain = store.domain.toLowerCase().replace(/^www\./, '');
-    const matchedKey = Object.keys(KNOWN_STORE_COUPONS).find(
-      (k) => cleanDomain.includes(k) || k.includes(cleanDomain),
-    );
-    const seeds: StoreCouponSeed[] = matchedKey
-      ? KNOWN_STORE_COUPONS[matchedKey]
-      : [
-          {
-            code: `${store.name.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 7) || 'MEGA'}10`,
-            title: `10% OFF em ofertas selecionadas na ${store.name}`,
-            description: `Cupom promocional verificado para compras no site oficial ${store.domain}.`,
-            discountLabel: '10% OFF',
-            minPurchaseLabel: 'Acima de R$ 149',
-            category: 'Ofertas da Loja',
-            landingPath: '/',
-          },
-        ];
-
-    seeds.forEach((seed, idx) => {
-      const landingUrl = `https://www.${cleanDomain}${seed.landingPath.startsWith('/') ? seed.landingPath : `/${seed.landingPath}`}`;
-      result.push({
-        id: `cpn-${store.id}-${idx + 1}-${seed.code.toLowerCase()}`,
-        storeId: store.id,
-        storeName: store.name,
-        storeDomain: cleanDomain,
-        storeAccentHex: store.accentHex || '#EAB308',
-        code: seed.code,
-        title: seed.title,
-        description: seed.description,
-        discountLabel: seed.discountLabel,
-        minPurchaseLabel: seed.minPurchaseLabel,
-        category: seed.category,
-        affiliateUrl: buildAffiliateUrl(landingUrl, store),
-        verifiedAt,
-        nextRefreshAt,
-        verificationSource: 'store_verified',
-        sourceUrl: landingUrl,
-        active: true,
-      });
-    });
-  }
-
-  return result;
 }
 
 const PRODUCT_FINGERPRINT_STOPWORDS = new Set([
@@ -1560,17 +1375,23 @@ function loadState(): AppStateSnapshot {
           : [];
 
         const nowMs = Date.now();
-        const coupons =
-          Array.isArray(parsed.coupons) && parsed.coupons.length > 0
-            ? parsed.coupons.map((c) => {
+        const coupons = Array.isArray(parsed.coupons)
+          ? parsed.coupons
+              .filter(
+                (c) =>
+                  c.active &&
+                  c.verificationSource === 'google_search' &&
+                  !isCouponTextExpired(`${c.title || ''} ${c.description || ''}`, nowMs),
+              )
+              .map((c) => {
                 const store = storeById.get(c.storeId);
                 return store && c.affiliateUrl
                   ? {...c, affiliateUrl: buildAffiliateUrl(c.affiliateUrl, store)}
                   : c;
               })
-            : buildVerifiedStoreCoupons(stores, nowMs);
+          : [];
         const couponMeta: CouponSyncMeta =
-          parsed.couponMeta && parsed.couponMeta.nextRefreshAt
+          parsed.couponMeta && parsed.couponMeta.nextRefreshAt && coupons.length > 0
             ? {...parsed.couponMeta, isRefreshing: false, refreshIntervalMinutes: 30}
             : buildCouponMeta(stores, nowMs);
         const dealFeedMeta: DealFeedMeta =
@@ -1639,15 +1460,68 @@ function loadState(): AppStateSnapshot {
   return createInitialState();
 }
 
-function saveState(state: AppStateSnapshot) {
+let pendingStateToPersist: AppStateSnapshot | null = null;
+let statePersistTimer: ReturnType<typeof setTimeout> | null = null;
+let isPersistingState = false;
+let statePersistQueued = false;
+
+async function writeStateAtomically(snapshot: AppStateSnapshot) {
+  const payload = JSON.stringify(snapshot);
+  const tmpFile = `${DB_FILE}.${process.pid}.tmp`;
+  await fs.promises.mkdir(DATA_DIR, {recursive: true});
+  await fs.promises.writeFile(tmpFile, payload, 'utf-8');
+  await fs.promises.rename(tmpFile, DB_FILE);
+}
+
+async function drainPendingStatePersist() {
+  if (isPersistingState) {
+    statePersistQueued = true;
+    return;
+  }
+  const snapshot = pendingStateToPersist;
+  if (!snapshot) return;
+  pendingStateToPersist = null;
+  isPersistingState = true;
+  try {
+    await writeStateAtomically(snapshot);
+  } catch (err) {
+    console.warn('Could not persist state to disk:', err);
+  } finally {
+    isPersistingState = false;
+    if (statePersistQueued || pendingStateToPersist) {
+      statePersistQueued = false;
+      void drainPendingStatePersist();
+    }
+  }
+}
+
+function flushStateSync() {
+  if (statePersistTimer) {
+    clearTimeout(statePersistTimer);
+    statePersistTimer = null;
+  }
+  const snapshot = pendingStateToPersist;
+  if (!snapshot) return;
+  pendingStateToPersist = null;
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, {recursive: true});
     }
-    fs.writeFileSync(DB_FILE, JSON.stringify(state, null, 2), 'utf-8');
+    const tmpFile = `${DB_FILE}.${process.pid}.sync.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(snapshot), 'utf-8');
+    fs.renameSync(tmpFile, DB_FILE);
   } catch (err) {
-    console.warn('Could not persist state to disk:', err);
+    console.warn('Could not flush state synchronously to disk:', err);
   }
+}
+
+function saveState(nextState: AppStateSnapshot) {
+  pendingStateToPersist = nextState;
+  if (statePersistTimer) return;
+  statePersistTimer = setTimeout(() => {
+    statePersistTimer = null;
+    void drainPendingStatePersist();
+  }, 350);
 }
 
 function parseSafePublicWebhookUrl(rawUrl: string): URL | null {
@@ -1673,15 +1547,6 @@ function parseSafePublicWebhookUrl(rawUrl: string): URL | null {
   } catch {
     return null;
   }
-}
-
-function formatBRLServer(value: number): string {
-  return value.toLocaleString('pt-BR', {
-    style: 'currency',
-    currency: 'BRL',
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
 }
 
 function buildGroupDealMessage(deal: AnnouncedDeal, groupName: string): string {
@@ -2775,12 +2640,17 @@ async function handleIncomingGroupMessageForMirror(
   const sourceMatch = cfg.sourceGroups.find((g) => g.jid === msg.groupJid);
   if (!sourceMatch) return;
 
-  // Prune old dedupe entries
+  // Prune old dedupe entries & enforce hard size cap
   const now = Date.now();
   for (const [key, ts] of mirroredPromoDedupeMap.entries()) {
     if (now - ts > MIRROR_DEDUPE_TTL_MS) {
       mirroredPromoDedupeMap.delete(key);
     }
+  }
+  while (mirroredPromoDedupeMap.size > 2000) {
+    const oldestKey = mirroredPromoDedupeMap.keys().next().value;
+    if (oldestKey === undefined) break;
+    mirroredPromoDedupeMap.delete(oldestKey);
   }
 
   const msgDedupeKey = `msgid:${msg.groupJid}:${msg.messageId}`;
@@ -3023,10 +2893,17 @@ let state = loadState();
 const clients = new Set<WebSocket>();
 
 function broadcast(type: string, payload: unknown) {
+  if (clients.size === 0) return;
   const message = JSON.stringify({type, payload, timestamp: new Date().toISOString()});
   for (const ws of clients) {
     if (ws.readyState === WebSocket.OPEN) {
-      ws.send(message);
+      try {
+        ws.send(message);
+      } catch {
+        clients.delete(ws);
+      }
+    } else if (ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED) {
+      clients.delete(ws);
     }
   }
 }
@@ -3132,14 +3009,65 @@ function pruneExpiredAndInvalidDeals(shouldBroadcast = false): boolean {
       ) {
         changed = true;
       }
-      validDeals.push({
+      // Clean up stale, expired, or incompatible coupons on live-discovered deals
+      let sanitizedDeal: AnnouncedDeal = {
         ...deal,
         category: fixedCategory,
         imageUrl: fixedImageUrl,
         storeName: store.name,
         affiliateUrl: freshAffiliateUrl,
         lastVerifiedAt: nowIso,
-      });
+      };
+      if (sanitizedDeal.couponCode) {
+        const isAttachedFromStoreCoupons =
+          Boolean(sanitizedDeal.couponLabel) &&
+          /compat[ií]vel com este produto|v[aá]lido nesta loja/i.test(sanitizedDeal.couponLabel || '');
+        const ruleExpired = isCouponTextExpired(
+          `${sanitizedDeal.couponCode} ${sanitizedDeal.couponLabel || ''} ${sanitizedDeal.couponRule || ''}`,
+          nowMs,
+        );
+        const minRuleVal = parseMinPurchaseValue(sanitizedDeal.couponRule || '');
+        const maxRuleVal = parseMaxPurchaseValue(sanitizedDeal.couponRule || '');
+        const violatesDealPrice =
+          (minRuleVal > 0 && sanitizedDeal.announcedPrice < minRuleVal) ||
+          (maxRuleVal > 0 && sanitizedDeal.announcedPrice > maxRuleVal);
+        const isBlacklistedDeadCoupon = deadCouponKeys.has(
+          `${sanitizedDeal.storeId}:${sanitizedDeal.couponCode.trim().toUpperCase()}`,
+        );
+
+        let failsStoreCouponCheck = false;
+        if (isAttachedFromStoreCoupons) {
+          const matchedLiveCpn = state.coupons.find(
+            (c) =>
+              c.storeId === sanitizedDeal.storeId &&
+              c.code.trim().toUpperCase() === sanitizedDeal.couponCode!.trim().toUpperCase(),
+          );
+          if (!matchedLiveCpn) {
+            failsStoreCouponCheck = true;
+          } else {
+            const compat = evaluateCouponCompatibilityForProduct(matchedLiveCpn, {
+              productTitle: sanitizedDeal.productName,
+              brand: sanitizedDeal.brand,
+              category: sanitizedDeal.category,
+              price: sanitizedDeal.announcedPrice,
+              nowMs,
+            });
+            failsStoreCouponCheck = !compat.eligible;
+          }
+        }
+
+        if (ruleExpired || violatesDealPrice || isBlacklistedDeadCoupon || failsStoreCouponCheck) {
+          sanitizedDeal = {
+            ...sanitizedDeal,
+            couponCode: undefined,
+            couponLabel: undefined,
+            couponRule: undefined,
+            couponIsPageActivation: undefined,
+          };
+          changed = true;
+        }
+      }
+      validDeals.push(sanitizedDeal);
       continue;
     }
 
@@ -3522,6 +3450,7 @@ interface PromobitOfferEntry {
   offerOldPrice?: number | string;
   offerDiscontPercentage?: number | string;
   offerCoupon?: string | null;
+  offerStatusName?: string | null;
   offerPhoto?: string | null;
   offerSlug?: string | null;
   storeName?: string | null;
@@ -3782,6 +3711,9 @@ async function fetchPromobitPageCouponOffers(opts: {
     for (const item of rawOffers) {
       const offerId = String(item.offerId || '').trim();
       if (!offerId || seenIds.has(offerId)) continue;
+      if (item.offerStatusName && String(item.offerStatusName).toUpperCase() !== 'APPROVED') {
+        continue;
+      }
 
       const rawTitle = stripHtmlTags(String(item.offerTitle || ''));
       const price = Number(item.offerPrice || 0);
@@ -3792,24 +3724,39 @@ async function fetchPromobitPageCouponOffers(opts: {
       if (/^cupom\s+/i.test(rawTitle) || /grupo\s+do\s+promobit|whatsapp|telegram/i.test(rawTitle)) {
         continue;
       }
+      if (/\b(esgotad[oa]|expirad[oa]|encerrad[oa]|acabou)\b/i.test(`${rawTitle} ${rawCoupon}`)) {
+        continue;
+      }
 
       const store = matchConfiguredStore(activeStores, item.storeDomain, item.storeName);
       if (!store) continue;
 
       seenIds.add(offerId);
 
-      // Keep coupon info ONLY when this specific offer actually has a valid coupon (direct non-coupon deals are equally welcome!)
+      // Keep coupon info ONLY when this specific offer actually has a valid active coupon
       const hasRawCoupon =
-        rawCoupon.length >= 3 && !/resgate|sem cupom|ativar no link/i.test(rawCoupon);
+        rawCoupon.length >= 3 &&
+        !/resgate|sem cupom|ativar no link|esgotad|expirad|encerrad|acabou|inativ/i.test(rawCoupon);
       const isPageActivation =
         hasRawCoupon &&
-        (/\s/.test(rawCoupon) || /p[aá]gina|clicar|resgatar|marcar|an[uú]ncio/i.test(rawCoupon));
+        (/p[aá]gina|clicar|resgatar|marcar|an[uú]ncio/i.test(rawCoupon) ||
+          (/\s/.test(rawCoupon) && !/\s+(?:e|ou|\+|\/)\s+/i.test(rawCoupon)));
+      // Never concatenate multiple coupons like "SAMSUNG250 e SAMSUNG5" into one fake code
+      const firstSingleCouponToken = hasRawCoupon && !isPageActivation
+        ? rawCoupon
+            .split(/\s+(?:e|ou|\+|\/)\s+|[,/|]+/i)
+            .map((part) => part.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, ''))
+            .find((code) => code.length >= 3 && code.length <= 26) || ''
+        : '';
       const cleanCode = hasRawCoupon
         ? isPageActivation
           ? rawCoupon.slice(0, 32)
-          : rawCoupon.toUpperCase().replace(/[^A-Z0-9_-]/g, '')
+          : firstSingleCouponToken
         : '';
-      const validCouponCode = cleanCode.length >= 3 ? cleanCode : undefined;
+      const validCouponCode =
+        cleanCode.length >= 3 && !deadCouponKeys.has(`${store.id}:${cleanCode.toUpperCase()}`)
+          ? cleanCode
+          : undefined;
 
       const rawOldPrice = Number(item.offerOldPrice || 0);
       const rawPct = Number(item.offerDiscontPercentage || 0);
@@ -3892,6 +3839,8 @@ interface PechinchouPromoEntry {
   status?: string;
   coupons?: string[];
   discount_coupon?: string | null;
+  redeem_coupon?: boolean;
+  created_at?: string;
   store?: {
     name?: string;
     slug?: string;
@@ -3951,6 +3900,7 @@ async function fetchLivePechinchouMercadoLivreDeals(opts: {
     const qTokens = query ? normalizeSearchTokens(query) : [];
     const seenIds = new Set<string>();
     const results: AnnouncedDeal[] = [];
+    const nowMs = Date.now();
 
     for (const item of rawList) {
       const idStr = String(item.id || '').trim();
@@ -3963,7 +3913,9 @@ async function fetchLivePechinchouMercadoLivreDeals(opts: {
       const rawTitle = stripHtmlTags(String(item.title || '')).trim();
       const price = Number(item.price || 0);
       if (!rawTitle || price < 20) continue;
-      if (/^cupom\s+/i.test(rawTitle) || /whatsapp|telegram|grupo/i.test(rawTitle)) continue;
+      if (/^cupom\s+/i.test(rawTitle) || /whatsapp|telegram|grupo|esgotad|expirad|encerrad|acabou/i.test(rawTitle)) {
+        continue;
+      }
 
       const candidateUrl = String(item.long_url || item.short_url || '').trim();
       if (!candidateUrl || !/^https?:\/\//i.test(candidateUrl)) continue;
@@ -3987,14 +3939,24 @@ async function fetchLivePechinchouMercadoLivreDeals(opts: {
         Number((((referencePrice - price) / referencePrice) * 100).toFixed(1)),
       );
 
-      const firstCoupon =
-        (Array.isArray(item.coupons) && item.coupons[0] ? String(item.coupons[0]) : '') ||
-        String(item.discount_coupon || '');
+      // ML coupons frequently exhaust within hours; don't attach coupons from promos older than 8 hours
+      const createdAtMs = item.created_at ? new Date(item.created_at).getTime() : NaN;
+      const isFreshForCoupon = !Number.isFinite(createdAtMs) || nowMs - createdAtMs <= 8 * 60 * 60 * 1000;
+
+      const firstCoupon = isFreshForCoupon
+        ? (Array.isArray(item.coupons) && item.coupons[0] ? String(item.coupons[0]) : '') ||
+          String(item.discount_coupon || '')
+        : '';
       const cleanCoupon = firstCoupon
         .trim()
         .toUpperCase()
         .replace(/[^A-Z0-9_-]/g, '');
-      const validCouponCode = cleanCoupon.length >= 3 && cleanCoupon.length <= 28 ? cleanCoupon : undefined;
+      const validCouponCode =
+        cleanCoupon.length >= 3 &&
+        cleanCoupon.length <= 28 &&
+        !deadCouponKeys.has(`${store.id}:${cleanCoupon}`)
+          ? cleanCoupon
+          : undefined;
 
       const subCatHint = item.subcategory?.category?.name || item.subcategory?.name || fallbackCategory || 'Ofertas';
       const category = mapRetailerCategory(rawTitle, subCatHint);
@@ -4087,12 +4049,345 @@ const KNOWN_BRAND_TOKENS = [
   'sandisk',
   'husky',
   'kabum',
+  'edifier',
+  'ps5',
+  'natura',
+  'boticario',
+  'wap',
+  'midea',
+  'aoc',
+  'karcher',
+  'garmin',
+  'tp-link',
+  'ugreen',
+  'baseus',
+  'qcy',
+  'haylou',
+  'amazfit',
+  'bosch',
+  'makita',
+  'dewalt',
+  'canon',
+  'brother',
+  'multilaser',
+  'positivo',
+  'vaio',
+  'elgin',
+  'intelbras',
+  'seagate',
+  'crucial',
+  'gigabyte',
+  'msi',
+  'asrock',
+  'galax',
+  'zotac',
+  'xpg',
+  'sennheiser',
+  'bose',
+  'marshall',
+  'stanley',
+  'tramontina',
+  'arno',
+  'walita',
+  'roborock',
+  'poco',
+  'realme',
+  'huawei',
 ];
 
+// Tracks coupons that failed live re-verification or were confirmed exhausted
+const deadCouponKeys = new Set<string>();
+
+function getBrasiliaDateParts(nowMs = Date.now()): {year: number; month: number; day: number} {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date(nowMs));
+    const year = Number(parts.find((p) => p.type === 'year')?.value);
+    const month = Number(parts.find((p) => p.type === 'month')?.value);
+    const day = Number(parts.find((p) => p.type === 'day')?.value);
+    if (Number.isFinite(year) && Number.isFinite(month) && Number.isFinite(day)) {
+      return {year, month, day};
+    }
+  } catch {
+    // fallback
+  }
+  const d = new Date(nowMs);
+  return {year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate()};
+}
+
+function isCouponTextExpired(text: string, nowMs = Date.now()): boolean {
+  const norm = String(text || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (!norm.trim()) return false;
+
+  if (/\b(expirad[oa]|esgotad[oa]|encerrad[oa]|finalizad[oa]|acabou|inativ[oa]|indisponivel)\b/.test(norm)) {
+    return true;
+  }
+
+  const today = getBrasiliaDateParts(nowMs);
+  const todaySerial = today.year * 10000 + today.month * 100 + today.day;
+
+  // Check explicit dd/mm/yyyy dates (e.g., 12/08/2021)
+  const fullDateMatches = norm.matchAll(/\b(\d{1,2})\/(\d{1,2})\/(20\d{2})\b/g);
+  for (const m of fullDateMatches) {
+    const dd = Number(m[1]);
+    const mm = Number(m[2]);
+    const yyyy = Number(m[3]);
+    if (mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) {
+      const serial = yyyy * 10000 + mm * 100 + dd;
+      if (serial < todaySerial) return true;
+    }
+  }
+
+  // Check "valido ate [dia] dd/mm" without year
+  const shortDateMatch = norm.match(/\b(?:valido|valido\s+somente|ate(?:\s+o)?\s+dia|ate)\s+(?:dia\s+)?(\d{1,2})\/(\d{1,2})(?!\/\d)\b/);
+  if (shortDateMatch) {
+    const dd = Number(shortDateMatch[1]);
+    const mm = Number(shortDateMatch[2]);
+    if (mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) {
+      // Handle Dec->Jan year boundary (if currently Nov/Dec and target is Jan, assume next year)
+      const effectiveYear = today.month >= 11 && mm <= 2 ? today.year + 1 : today.year;
+      const serial = effectiveYear * 10000 + mm * 100 + dd;
+      if (serial < todaySerial) return true;
+    }
+  }
+
+  // Check "ate dia dd de <mes>"
+  const monthNames: Record<string, number> = {
+    janeiro: 1,
+    fevereiro: 2,
+    marco: 3,
+    abril: 4,
+    maio: 5,
+    junho: 6,
+    julho: 7,
+    agosto: 8,
+    setembro: 9,
+    outubro: 10,
+    novembro: 11,
+    dezembro: 12,
+  };
+  const namedDateMatch = norm.match(
+    /\b(?:valido|ate(?:\s+o)?\s+dia|ate)\s+(\d{1,2})\s+de\s+(janeiro|fevereiro|marco|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro)\b/,
+  );
+  if (namedDateMatch) {
+    const dd = Number(namedDateMatch[1]);
+    const mm = monthNames[namedDateMatch[2]] || 0;
+    if (mm >= 1 && dd >= 1 && dd <= 31) {
+      const effectiveYear = today.month >= 11 && mm <= 2 ? today.year + 1 : today.year;
+      const serial = effectiveYear * 10000 + mm * 100 + dd;
+      if (serial < todaySerial) return true;
+    }
+  }
+
+  return false;
+}
+
 function parseMinPurchaseValue(text: string): number {
-  const m = text.match(/(?:acima de|m[ií]nim[oa](?: de)?)\s*R\$\s*([0-9.]+(?:,[0-9]{2})?)/i);
+  const m = text.match(
+    /(?:acima\s+de|compra\s+m[ií]nima(?:\s+de)?|m[ií]nim[oa](?:\s+de)?)\s*R\$\s*([0-9.]+(?:,[0-9]{2})?)/i,
+  );
   if (!m) return 0;
   return Number(m[1].replace(/\./g, '').replace(',', '.')) || 0;
+}
+
+function parseMaxPurchaseValue(text: string): number {
+  const m = text.match(
+    /(?:compras?|pedidos?|v[aá]lid[oa]\s+para\s+compras?)\s+(?:de\s+)?at[eé]\s*R\$\s*([0-9.]+(?:,[0-9]{2})?)/i,
+  );
+  if (!m) return 0;
+  return Number(m[1].replace(/\./g, '').replace(',', '.')) || 0;
+}
+
+const COUPON_CATEGORY_CHECKS: Array<{cpnPattern: RegExp; prodPattern: RegExp}> = [
+  {
+    cpnPattern: /\b(tv|tvs|televisor|televisores|smart\s*tv|telona\d*|diatv\d*)\b/,
+    prodPattern: /\b(tv|smart\s*tv|oled|qled|televisor)\b/,
+  },
+  {
+    cpnPattern: /\b(smartphone|smartphones|celular|celulares)\b/,
+    prodPattern: /\b(smartphone|celular|galaxy|iphone|moto|redmi|xiaomi|poco|realme)\b/,
+  },
+  {
+    cpnPattern: /\b(notebook|notebooks|laptop|laptops)\b/,
+    prodPattern: /\b(notebook|laptop|macbook|ideapad|vivobook|thinkpad|inspiron|nitro)\b/,
+  },
+  {
+    cpnPattern: /\b(gamer|periferico|perifericos|headset|teclado|mouse|streamgg\d*)\b/,
+    prodPattern: /\b(gamer|periferico|headset|teclado|mouse|monitor|cadeira|microfone|webcam|capture)\b/,
+  },
+  {
+    cpnPattern: /\b(ps5|playstation|xbox|nintendo|switch|console|games?)\b/,
+    prodPattern: /\b(ps5|playstation|xbox|nintendo|switch|console|dualsense|joystick)\b/,
+  },
+  {
+    cpnPattern: /\b(hardware|placa|processador|ssd|memoria|gpu|cpu)\b/,
+    prodPattern: /\b(hardware|placa|rtx|rx|processador|ryzen|intel|ssd|nvme|memoria|ram|gabinete|fonte)\b/,
+  },
+  {
+    cpnPattern: /\b(audio|fone|fones|caixa\s+de\s+som|soundbar)\b/,
+    prodPattern: /\b(audio|fone|bluetooth|headset|caixa\s+de\s+som|earbuds|buds|headphone|soundbar|jbl|edifier)\b/,
+  },
+  {
+    cpnPattern: /\b(eletro|eletroportateis|eletrodomesticos|cozinha|fryer|cafeteira)\b/,
+    prodPattern: /\b(eletro|fryer|fritadeira|cafeteira|geladeira|refrigerador|lavadora|microondas|micro-ondas|aspirador|liquidificador|panela|batedeira|air\s*fryer)\b/,
+  },
+  {
+    cpnPattern: /\b(moveis|movel|moveisblack)\b/,
+    prodPattern: /\b(movel|moveis|sofa|guarda-roupa|guarda\s+roupa|mesa|cadeira|estante|armario|rack|escrivaninha|poltrona|comoda)\b/,
+  },
+  {
+    cpnPattern: /\b(colchao|colchoes)\b/,
+    prodPattern: /\b(colchao|colchoes|cama\s+box|ortobom|emma)\b/,
+  },
+  {
+    cpnPattern: /\b(cama|mesa\s+e\s+banho|banho|enxoval)\b/,
+    prodPattern: /\b(cama|lencol|edredom|travesseiro|toalha|banho|cobertor|fronha)\b/,
+  },
+  {
+    cpnPattern: /\b(bebe|bebes|infantil|brinquedo|brinquedos|mundoinfantil)\b/,
+    prodPattern: /\b(bebe|infantil|brinquedo|fralda|carrinho\s+de\s+bebe|berco|lego|boneca)\b/,
+  },
+  {
+    cpnPattern: /\b(limpeza|lavanderia)\b/,
+    prodPattern: /\b(limpeza|sabao|detergente|amaciante|desinfetante|agua\s+sanitaria|lava\s+roupas)\b/,
+  },
+  {
+    cpnPattern: /\b(beleza|perfume|perfumaria|maquiagem|skincare|glowup)\b/,
+    prodPattern: /\b(beleza|perfume|parfum|colonia|deo|hidratante|shampoo|condicionador|maquiagem|protetor\s+solar|creme|skincare|natura|boticario)\b/,
+  },
+  {
+    cpnPattern: /\b(moda|vestuario|calcado|calcados|tenis|roupa|roupas)\b/,
+    prodPattern: /\b(moda|tenis|camiseta|camisa|calca|legging|jaqueta|vestido|calcado|sapato|sandalia|bermuda|cueca)\b/,
+  },
+  {
+    cpnPattern: /\b(ferramenta|ferramentas|construcao|obrapro)\b/,
+    prodPattern: /\b(ferramenta|furadeira|parafusadeira|serra|lixadeira|esmerilhadeira|makita|bosch|dewalt|wap|lavadora\s+de\s+alta)\b/,
+  },
+  {
+    cpnPattern: /\b(esporte|suplemento|suplementos|whey|creatina)\b/,
+    prodPattern: /\b(esporte|suplemento|whey|creatina|bicicleta|esteira|halter|academia)\b/,
+  },
+  {
+    cpnPattern: /\b(livro|livros|papelaria|pet|mercado|automotivo|pneu)\b/,
+    prodPattern: /\b(livro|kindle|hq|manga|racao|pet|pneu|automotivo|cafe|azeite)\b/,
+  },
+];
+
+function evaluateCouponCompatibilityForProduct(
+  cpn: StoreCoupon,
+  opts: {
+    productTitle: string;
+    brand?: string;
+    category?: string;
+    price: number | null;
+    nowMs?: number;
+  },
+): {eligible: boolean; score: number; isSpecific: boolean} {
+  const nowMs = opts.nowMs ?? Date.now();
+  if (!cpn.active) return {eligible: false, score: 0, isSpecific: false};
+  // Never attach static unverified fallback placeholder coupons to real products
+  if (cpn.verificationSource !== 'google_search') {
+    return {eligible: false, score: 0, isSpecific: false};
+  }
+  if (deadCouponKeys.has(`${cpn.storeId}:${cpn.code.trim().toUpperCase()}`)) {
+    return {eligible: false, score: 0, isSpecific: false};
+  }
+
+  const rawText = `${cpn.title} ${cpn.description} ${cpn.minPurchaseLabel}`;
+  if (isCouponTextExpired(rawText, nowMs)) {
+    return {eligible: false, score: 0, isSpecific: false};
+  }
+
+  const cpnText = `${cpn.code} ${cpn.title} ${cpn.description} ${cpn.minPurchaseLabel} ${cpn.category}`
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+  const codeNorm = cpn.code
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+  // Reject restricted campaigns that do NOT work on normal web checkout or only apply to a small curated list
+  if (
+    codeNorm.includes('prime') ||
+    /\b(1[ªa]\s*compra|primeira\s+compra|novos?\s+usu[aá]rios?|novos?\s+clientes?|somente\s+no\s+app|apenas\s+no\s+app|exclusiv[oa]\s+no\s+app|assinantes?|meli\+|amazon\s*prime|banqi|cart[aã]o\s+(?:da\s+loja|magazine|luiza|casas\s+bahia|mercado\s+pago)|clube|compre\s+e\s+retire|retire\s+na\s+loja|retirada\s+em\s+loja)\b/.test(
+      cpnText,
+    )
+  ) {
+    return {eligible: false, score: 0, isSpecific: false};
+  }
+
+  // Reject "produtos selecionados / ofertas selecionadas" coupons unless explicitly sitewide without selection limits
+  if (
+    /\b(produtos?\s+selecionad[oa]s?|ofertas?\s+selecionad[oa]s?|itens?\s+selecionad[oa]s?|selecionad[oa]s|lista\s+selecionada|p[aá]gina\s+da\s+campanha)\b/.test(
+      cpnText,
+    )
+  ) {
+    return {eligible: false, score: 0, isSpecific: false};
+  }
+
+  // Strictly enforce both minimum and maximum purchase caps
+  const minVal = parseMinPurchaseValue(cpnText);
+  if (minVal > 0 && (opts.price === null || opts.price < minVal)) {
+    return {eligible: false, score: 0, isSpecific: false};
+  }
+  const maxVal = parseMaxPurchaseValue(cpnText);
+  if (maxVal > 0 && (opts.price === null || opts.price > maxVal)) {
+    return {eligible: false, score: 0, isSpecific: false};
+  }
+
+  const prodHay = `${opts.productTitle} ${opts.brand || ''} ${opts.category || ''}`
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+  // Check brand locks in BOTH coupon text and coupon code (e.g., EDIFIER5, JBL25, 150NOPS5)
+  const couponBrands = KNOWN_BRAND_TOKENS.filter((b) => {
+    if (new RegExp(`\\b${b}\\b`, 'i').test(cpnText)) return true;
+    if (b.length >= 4 && codeNorm.includes(b)) return true;
+    if ((b === 'jbl' || b === 'ps5') && codeNorm.includes(b)) return true;
+    return false;
+  });
+  if (couponBrands.length > 0) {
+    const matchesBrand = couponBrands.some((b) => new RegExp(`\\b${b}\\b`, 'i').test(prodHay));
+    if (!matchesBrand) return {eligible: false, score: 0, isSpecific: false};
+    return {eligible: true, score: 100, isSpecific: true};
+  }
+
+  // Check category restrictions in BOTH coupon text and coupon code (e.g., MOVEISBLACK, DIATV10, TELONA200)
+  let hasCategoryRestriction = false;
+  let matchesCategory = false;
+  for (const rule of COUPON_CATEGORY_CHECKS) {
+    if (rule.cpnPattern.test(cpnText)) {
+      hasCategoryRestriction = true;
+      if (rule.prodPattern.test(prodHay)) {
+        matchesCategory = true;
+      }
+    }
+  }
+  if (hasCategoryRestriction) {
+    if (!matchesCategory) return {eligible: false, score: 0, isSpecific: false};
+    return {eligible: true, score: 80, isSpecific: true};
+  }
+
+  // Only allow general store coupons when explicitly verified for the ENTIRE site without selection limits
+  const isExplicitSitewide =
+    /\b(todo\s+o\s+site|em\s+todo\s+o\s+site|site\s+inteiro|sem\s+restri[cç][oõ]es|qualquer\s+produto)\b/.test(
+      cpnText,
+    );
+  if (!isExplicitSitewide) {
+    return {eligible: false, score: 0, isSpecific: false};
+  }
+
+  return {eligible: true, score: 60, isSpecific: false};
 }
 
 function attachEligibleLiveCouponToDeal(
@@ -4104,78 +4399,20 @@ function attachEligibleLiveCouponToDeal(
   const storeCoupons = liveCoupons.filter((c) => c.active && c.storeId === deal.storeId);
   if (storeCoupons.length === 0) return deal;
 
-  const prodHay = `${deal.productName} ${deal.brand} ${deal.category}`
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
-
-  let bestMatch: {coupon: StoreCoupon; score: number} | null = null;
+  const nowMs = Date.now();
+  let bestMatch: {coupon: StoreCoupon; score: number; isSpecific: boolean} | null = null;
 
   for (const cpn of storeCoupons) {
-    const cpnText = `${cpn.title} ${cpn.description} ${cpn.minPurchaseLabel}`
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '');
-
-    // 1. Respect minimum order amount strictly
-    const minVal = parseMinPurchaseValue(cpnText);
-    if (minVal > 0 && deal.announcedPrice < minVal) continue;
-
-    // 2. If coupon is restricted to a specific brand, require that exact brand in this product
-    const couponBrands = KNOWN_BRAND_TOKENS.filter((b) =>
-      new RegExp(`\\b${b}\\b`, 'i').test(cpnText),
-    );
-    if (couponBrands.length > 0) {
-      const matchesBrand = couponBrands.some((b) => new RegExp(`\\b${b}\\b`, 'i').test(prodHay));
-      if (!matchesBrand) continue;
-      // Exact brand-specific coupon match gets highest priority!
-      if (!bestMatch || 100 > bestMatch.score) {
-        bestMatch = {coupon: cpn, score: 100};
-      }
-      continue;
-    }
-
-    // 3. Check category-specific coupon rules
-    const categoryChecks: Array<{cpnPattern: RegExp; prodPattern: RegExp}> = [
-      {cpnPattern: /\b(tv|tvs|televisor|smart tv)\b/, prodPattern: /\b(tv|smart tv|oled|qled)\b/},
-      {cpnPattern: /\b(smartphone|celular|celulares)\b/, prodPattern: /\b(smartphone|celular|galaxy|iphone|moto|redmi)\b/},
-      {cpnPattern: /\b(notebook|notebooks|laptop)\b/, prodPattern: /\b(notebook|laptop|macbook)\b/},
-      {cpnPattern: /\b(gamer|periferico|perifericos|headset|teclado|mouse)\b/, prodPattern: /\b(gamer|periferico|headset|teclado|mouse|monitor|mousepad)\b/},
-      {cpnPattern: /\b(hardware|placa|processador|ssd|memoria)\b/, prodPattern: /\b(hardware|placa|rtx|rx|processador|ryzen|intel|ssd|nvme|memoria)\b/},
-      {cpnPattern: /\b(audio|fone|fones|caixa de som)\b/, prodPattern: /\b(audio|fone|bluetooth|headset|caixa de som|earbuds|buds)\b/},
-      {cpnPattern: /\b(eletro|eletroportateis|cozinha|fryer|cafeteira)\b/, prodPattern: /\b(eletro|fryer|fritadeira|cafeteira|geladeira|lavadora|microondas)\b/},
-      {cpnPattern: /\b(livro|livros|moda|beleza|perfume|mercado|pet|brinquedo|esporte|suplemento|ferramenta)\b/, prodPattern: /\b(livro|moda|beleza|perfume|pet|brinquedo|esporte|suplemento|ferramenta)\b/},
-    ];
-
-    let hasCategoryRestriction = false;
-    let matchesCategory = false;
-    for (const rule of categoryChecks) {
-      if (rule.cpnPattern.test(cpnText)) {
-        hasCategoryRestriction = true;
-        if (rule.prodPattern.test(prodHay)) {
-          matchesCategory = true;
-        }
-      }
-    }
-
-    if (hasCategoryRestriction) {
-      if (!matchesCategory) continue;
-      if (!bestMatch || 80 > bestMatch.score) {
-        bestMatch = {coupon: cpn, score: 80};
-      }
-      continue;
-    }
-
-    // 4. Sitewide / general store coupon (valid for any item meeting min purchase)
-    const isGeneralValid =
-      /\b(todo o site|em suas compras|compras acima|1[ªa] compra|produtos selecionados|no app|no carrinho|frete gratis|sem restricoes|em todo)\b/.test(
-        cpnText,
-      );
-    if (isGeneralValid) {
-      const score = cpn.verificationSource === 'google_search' ? 60 : 40;
-      if (!bestMatch || score > bestMatch.score) {
-        bestMatch = {coupon: cpn, score};
-      }
+    const compat = evaluateCouponCompatibilityForProduct(cpn, {
+      productTitle: deal.productName,
+      brand: deal.brand,
+      category: deal.category,
+      price: deal.announcedPrice,
+      nowMs,
+    });
+    if (!compat.eligible) continue;
+    if (!bestMatch || compat.score > bestMatch.score) {
+      bestMatch = {coupon: cpn, score: compat.score, isSpecific: compat.isSpecific};
     }
   }
 
@@ -4184,10 +4421,9 @@ function attachEligibleLiveCouponToDeal(
   return {
     ...deal,
     couponCode: cpn.code,
-    couponLabel:
-      bestMatch.score >= 80
-        ? `Cupom ${cpn.discountLabel} compatível com este produto`
-        : `Cupom ${cpn.discountLabel} válido nesta loja`,
+    couponLabel: bestMatch.isSpecific
+      ? `Cupom ${cpn.discountLabel} compatível com este produto`
+      : `Cupom ${cpn.discountLabel} válido nesta loja`,
     couponRule: `${cpn.title}${cpn.minPurchaseLabel && cpn.minPurchaseLabel !== 'Ver regras na loja' ? ` · ${cpn.minPurchaseLabel}` : ''}`.slice(
       0,
       140,
@@ -6255,97 +6491,28 @@ function collectCouponsForStoreProduct(opts: {
     }
   }
 
-  // 3. Compatible live verified coupons configured/synced for this store (every 30 min)
+  // 3. Strictly compatible live-verified coupons synced for this store (never attach unverified or selective-list coupons!)
   const storeCoupons = liveCoupons.filter((c) => c.active && c.storeId === store.id);
-  const prodHay = productTitle
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
-
+  const nowMs = Date.now();
   const scored: Array<{coupon: StoreProductCoupon; score: number}> = [];
 
   for (const cpn of storeCoupons) {
-    const cpnText = `${cpn.code} ${cpn.title} ${cpn.description} ${cpn.minPurchaseLabel} ${cpn.category}`
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '');
+    const compat = evaluateCouponCompatibilityForProduct(cpn, {
+      productTitle,
+      price,
+      nowMs,
+    });
+    if (!compat.eligible) continue;
 
-    // Respect minimum purchase value if we know the product's live price
-    const minVal = parseMinPurchaseValue(cpnText);
-    if (price !== null && minVal > 0 && price < minVal) continue;
-
-    // Exclude coupons locked to a different specific brand
-    const couponBrands = KNOWN_BRAND_TOKENS.filter((b) =>
-      new RegExp(`\\b${b}\\b`, 'i').test(cpnText),
-    );
-    if (couponBrands.length > 0) {
-      const matchesBrand = couponBrands.some((b) => new RegExp(`\\b${b}\\b`, 'i').test(prodHay));
-      if (!matchesBrand) continue;
-      scored.push({
-        score: 100,
-        coupon: {
-          code: cpn.code,
-          title: cpn.title,
-          discountLabel: cpn.discountLabel,
-          minPurchaseLabel: cpn.minPurchaseLabel,
-          rule: cpn.description,
-          isProductSpecific: true,
-          verifiedAt: cpn.verifiedAt,
-        },
-      });
-      continue;
-    }
-
-    // Check category-restricted coupons (including code hints like DIATV10, ELETRO, etc.)
-    const categoryChecks: Array<{cpnPattern: RegExp; prodPattern: RegExp}> = [
-      {cpnPattern: /\b(tv|tvs|televisor|smart tv|diatv\d*)\b/, prodPattern: /\b(tv|smart tv|oled|qled)\b/},
-      {cpnPattern: /\b(smartphone|celular|celulares)\b/, prodPattern: /\b(smartphone|celular|galaxy|iphone|moto|redmi|xiaomi)\b/},
-      {cpnPattern: /\b(notebook|notebooks|laptop)\b/, prodPattern: /\b(notebook|laptop|macbook)\b/},
-      {cpnPattern: /\b(gamer|periferico|perifericos|headset|teclado|mouse)\b/, prodPattern: /\b(gamer|periferico|headset|teclado|mouse|monitor|cadeira)\b/},
-      {cpnPattern: /\b(hardware|placa|processador|ssd|memoria)\b/, prodPattern: /\b(hardware|placa|rtx|rx|processador|ryzen|intel|ssd|nvme|memoria)\b/},
-      {cpnPattern: /\b(audio|fone|fones|caixa de som)\b/, prodPattern: /\b(audio|fone|bluetooth|headset|caixa de som|earbuds|buds|jbl)\b/},
-      {cpnPattern: /\b(eletro|eletroportateis|cozinha|fryer|cafeteira)\b/, prodPattern: /\b(eletro|fryer|fritadeira|cafeteira|geladeira|lavadora|microondas|aspirador|liquidificador|panela)\b/},
-      {cpnPattern: /\b(livro|livros|moda|beleza|perfume|mercado|pet|brinquedo|esporte|suplemento|ferramenta)\b/, prodPattern: /\b(livro|moda|beleza|perfume|pet|brinquedo|esporte|suplemento|ferramenta|tenis|furadeira|parafusadeira)\b/},
-    ];
-
-    let hasCategoryRestriction = false;
-    let matchesCategory = false;
-    for (const rule of categoryChecks) {
-      if (rule.cpnPattern.test(cpnText)) {
-        hasCategoryRestriction = true;
-        if (rule.prodPattern.test(prodHay)) {
-          matchesCategory = true;
-        }
-      }
-    }
-
-    if (hasCategoryRestriction) {
-      if (!matchesCategory) continue;
-      scored.push({
-        score: 80,
-        coupon: {
-          code: cpn.code,
-          title: cpn.title,
-          discountLabel: cpn.discountLabel,
-          minPurchaseLabel: cpn.minPurchaseLabel,
-          rule: cpn.description,
-          isProductSpecific: true,
-          verifiedAt: cpn.verifiedAt,
-        },
-      });
-      continue;
-    }
-
-    // General storewide coupon eligible on this site
     scored.push({
-      score: cpn.verificationSource === 'google_search' ? 60 : 40,
+      score: compat.score,
       coupon: {
         code: cpn.code,
         title: cpn.title,
         discountLabel: cpn.discountLabel,
         minPurchaseLabel: cpn.minPurchaseLabel,
         rule: cpn.description,
-        isProductSpecific: false,
+        isProductSpecific: compat.isSpecific,
         verifiedAt: cpn.verifiedAt,
       },
     });
@@ -6937,13 +7104,19 @@ async function fetchLivePromobitCouponsForStore(
     const seenCodes = new Set<string>();
     const results: StoreCoupon[] = [];
 
+    const nowMs = Date.now();
     for (const item of list) {
-      if (results.length >= 3) break;
+      if (results.length >= 5) break;
+      // Reject FINISHED / EXPIRED / ENDED / INACTIVE coupons from Promobit!
+      if (item.couponStatusName && String(item.couponStatusName).toUpperCase() !== 'APPROVED') {
+        continue;
+      }
+
       const rawCode = String(item.couponCode || '').trim();
-      if (!rawCode || /resgate|ativar|link|sem cupom/i.test(rawCode)) continue;
+      if (!rawCode || /resgate|ativar|link|sem cupom|esgotad|expirad|acabou/i.test(rawCode)) continue;
       const code = rawCode.toUpperCase().replace(/[^A-Z0-9_-]/g, '');
       if (code.length < 3 || code.length > 26 || seenCodes.has(code)) continue;
-      seenCodes.add(code);
+      if (deadCouponKeys.has(`${store.id}:${code}`)) continue;
 
       const title = stripHtmlTags(String(item.couponTitle || `Cupom ativo ${store.name}`)).slice(0, 110);
       const rawInstr = stripHtmlTags(String(item.couponInstructions || ''));
@@ -6951,12 +7124,23 @@ async function fetchLivePromobitCouponsForStore(
         rawInstr ||
         `Cupom verificado em tempo real para compras no site oficial ${cleanDomain}.`
       ).slice(0, 180);
+
+      // Skip coupons whose text explicitly mentions a past expiration date or ended status
+      if (isCouponTextExpired(`${title} ${description}`, nowMs)) continue;
+
+      seenCodes.add(code);
+
       const discountLabel = stripHtmlTags(
         String(item.couponDiscountShort || item.couponDiscountValue || 'Desconto'),
       ).slice(0, 26);
 
-      const minMatch = `${title} ${description}`.match(/(?:acima de|m[ií]nim[oa](?: de)?)\s*(R\$\s*[0-9.,]+)/i);
-      const minPurchaseLabel = minMatch ? `Acima de ${minMatch[1].replace(/\s+/g, ' ')}` : 'Ver regras na loja';
+      const minMatch = `${title} ${description}`.match(/(?:acima de|compra m[ií]nima(?: de)?|m[ií]nim[oa](?: de)?)\s*(R\$\s*[0-9.,]+)/i);
+      const maxMatch = `${title} ${description}`.match(/(?:compras?|pedidos?)\s+(?:de\s+)?at[eé]\s*(R\$\s*[0-9.,]+)/i);
+      const minPurchaseLabel = minMatch
+        ? `Acima de ${minMatch[1].replace(/\s+/g, ' ')}`
+        : maxMatch
+          ? `Compras até ${maxMatch[1].replace(/\s+/g, ' ')}`
+          : 'Ver regras na loja';
 
       results.push({
         id: `cpn-live-${store.id}-${code.toLowerCase()}`,
@@ -7011,7 +7195,6 @@ async function refreshStoreCoupons(): Promise<{
     const verifiedAt = new Date(nowMs).toISOString();
     const nextRefreshAt = new Date(nowMs + COUPON_REFRESH_INTERVAL_MS).toISOString();
 
-    const fallbackCoupons = buildVerifiedStoreCoupons(state.stores, nowMs);
     const finalCoupons: StoreCoupon[] = [];
 
     // 1. Fetch real-time live verified coupons per active configured store in parallel
@@ -7114,21 +7297,238 @@ async function refreshStoreCoupons(): Promise<{
       }
     }
 
-    // 3. Ensure every active configured store has verified coupons
-    const coveredStores = new Set(finalCoupons.map((c) => c.storeId));
-    for (const cpn of fallbackCoupons) {
-      if (!coveredStores.has(cpn.storeId)) {
-        finalCoupons.push(cpn);
-      }
-    }
-
-    state.coupons = finalCoupons;
+    // 3. Do NOT inject unverified placeholder coupons onto real stores/products;
+    // keep only real live-verified active coupons so users never get non-working codes.
+    state.coupons = finalCoupons.filter(
+      (c) => c.active && !deadCouponKeys.has(`${c.storeId}:${c.code.trim().toUpperCase()}`),
+    );
     state.couponMeta = buildCouponMeta(state.stores, nowMs, false);
+    pruneExpiredAndInvalidDeals(true);
     saveState(state);
     broadcast('coupons:synced', {coupons: state.coupons, couponMeta: state.couponMeta});
     return {coupons: state.coupons, couponMeta: state.couponMeta};
   } finally {
     isRefreshingCoupons = false;
+  }
+}
+
+async function verifyOrCleanDealCoupon(
+  dealId: string,
+  reportInvalid = false,
+): Promise<{ok: boolean; valid: boolean; removedCoupon?: string; detail: string; deals: AnnouncedDeal[]}> {
+  const idx = state.announcedDeals.findIndex((d) => d.id === dealId);
+  if (idx === -1) {
+    return {
+      ok: false,
+      valid: false,
+      detail: 'Oferta não encontrada ou já expirada.',
+      deals: state.announcedDeals,
+    };
+  }
+
+  const deal = state.announcedDeals[idx];
+  const oldCode = deal.couponCode;
+  if (!oldCode) {
+    return {
+      ok: true,
+      valid: false,
+      detail: 'Esta oferta já está sem cupom.',
+      deals: state.announcedDeals,
+    };
+  }
+
+  const normalizedOldCode = oldCode.trim().toUpperCase();
+  let stillValid = true;
+  let reason = 'Cupom ainda consta como ativo na origem.';
+
+  const stripCouponFromDeal = (msg: string) => {
+    const currentIdx = state.announcedDeals.findIndex((d) => d.id === dealId);
+    if (currentIdx !== -1) {
+      state.announcedDeals[currentIdx] = {
+        ...state.announcedDeals[currentIdx],
+        couponCode: undefined,
+        couponLabel: undefined,
+        couponRule: undefined,
+        couponIsPageActivation: undefined,
+        lastVerifiedAt: new Date().toISOString(),
+      };
+    }
+    if (!deal.couponIsPageActivation && normalizedOldCode.length >= 3) {
+      // Only blacklist storewide coupons globally if user reported it as broken;
+      // for product-specific coupons we strip it from this deal right away
+      const wasAttachedStoreCoupon =
+        Boolean(deal.couponLabel) &&
+        /compat[ií]vel com este produto|v[aá]lido nesta loja/i.test(deal.couponLabel || '');
+      if (wasAttachedStoreCoupon && reportInvalid) {
+        deadCouponKeys.add(`${deal.storeId}:${normalizedOldCode}`);
+        while (deadCouponKeys.size > 500) {
+          const oldest = deadCouponKeys.values().next().value;
+          if (oldest === undefined) break;
+          deadCouponKeys.delete(oldest);
+        }
+        state.coupons = state.coupons.filter(
+          (c) => !(c.storeId === deal.storeId && c.code.trim().toUpperCase() === normalizedOldCode),
+        );
+        broadcast('coupons:synced', {coupons: state.coupons, couponMeta: state.couponMeta});
+      }
+    }
+    saveState(state);
+    broadcast('announcedDeals:synced', state.announcedDeals);
+    return {
+      ok: true,
+      valid: false,
+      removedCoupon: oldCode,
+      detail: msg,
+      deals: state.announcedDeals,
+    };
+  };
+
+  // 1. Check Pechinchou live status for Pechinchou ML deals
+  if (deal.productId.startsWith('pechinchou-ml-')) {
+    const pchId = deal.productId.replace('pechinchou-ml-', '');
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const resp = await fetch('https://pechinchou.com.br/lojas/mercado-livre', {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        },
+        signal: controller.signal,
+      }).finally(() => clearTimeout(timer));
+
+      if (resp.ok) {
+        const html = await resp.text();
+        const match = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+        if (match) {
+          const parsed = JSON.parse(match[1]) as {
+            props?: {
+              pageProps?: {
+                products?: {results?: PechinchouPromoEntry[]} | PechinchouPromoEntry[];
+                promos?: {results?: PechinchouPromoEntry[]} | PechinchouPromoEntry[];
+              };
+            };
+          };
+          const pp = parsed?.props?.pageProps;
+          const rawList: PechinchouPromoEntry[] = Array.isArray(pp?.products)
+            ? pp.products
+            : Array.isArray(pp?.products?.results)
+              ? pp.products.results
+              : Array.isArray(pp?.promos)
+                ? pp.promos
+                : Array.isArray(pp?.promos?.results)
+                  ? pp.promos.results
+                  : [];
+          const found = rawList.find((x) => String(x.id || '') === pchId);
+          if (!found || String(found.status || '').toUpperCase() !== 'ACTIVE') {
+            stillValid = false;
+            reason = `Cupom ${oldCode} encerrado na origem e removido desta oferta.`;
+          } else {
+            const liveCoupons = [
+              ...(Array.isArray(found.coupons) ? found.coupons : []),
+              ...(found.discount_coupon ? [found.discount_coupon] : []),
+            ].map((c) => String(c || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, ''));
+            if (!liveCoupons.includes(normalizedOldCode)) {
+              stillValid = false;
+              reason = `Cupom ${oldCode} não está mais ativo para este item e foi removido.`;
+            }
+          }
+        }
+      }
+    } catch {
+      // Fall through to reportInvalid handling
+    }
+  } else if (deal.productId.startsWith('promo-')) {
+    // 2. Check Promobit live offer status
+    const promoId = deal.productId.replace('promo-', '');
+    if (/^\d+$/.test(promoId)) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        const resp = await fetch(`https://www.promobit.com.br/oferta/${promoId}/`, {
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          },
+          signal: controller.signal,
+        }).finally(() => clearTimeout(timer));
+        if (resp.ok) {
+          const html = await resp.text();
+          const match = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
+          if (match) {
+            const parsed = JSON.parse(match[1]) as {
+              props?: {
+                pageProps?: {
+                  serverOffer?: {
+                    offerStatusName?: string;
+                    offerCoupon?: string;
+                  };
+                };
+              };
+            };
+            const so = parsed?.props?.pageProps?.serverOffer;
+            if (so && String(so.offerStatusName || 'APPROVED').toUpperCase() !== 'APPROVED') {
+              stillValid = false;
+              reason = `Oferta/cupom ${oldCode} encerrado na loja e removido.`;
+            }
+          }
+        }
+      } catch {
+        // Fall through to reportInvalid handling
+      }
+    }
+  } else {
+    // 3. Store-coupon-enriched deal: verify against live store coupons
+    const matchedLive = state.coupons.find(
+      (c) => c.storeId === deal.storeId && c.code.trim().toUpperCase() === normalizedOldCode,
+    );
+    if (
+      !matchedLive ||
+      !evaluateCouponCompatibilityForProduct(matchedLive, {
+        productTitle: deal.productName,
+        brand: deal.brand,
+        category: deal.category,
+        price: deal.announcedPrice,
+      }).eligible
+    ) {
+      stillValid = false;
+      reason = `Cupom ${oldCode} não é compatível ou expirou e foi removido desta oferta.`;
+    }
+  }
+
+  // If user explicitly reported that the coupon failed at checkout or expired, remove it immediately from this deal
+  if (!stillValid || reportInvalid) {
+    return stripCouponFromDeal(
+      stillValid
+        ? `Cupom ${oldCode} marcado como esgotado/incompatível e removido desta oferta.`
+        : reason,
+    );
+  }
+
+  return {
+    ok: true,
+    valid: true,
+    detail: reason,
+    deals: state.announcedDeals,
+  };
+}
+
+let isReverifyingDealCoupons = false;
+
+async function reverifyActiveCouponDeals(): Promise<void> {
+  if (isReverifyingDealCoupons) return;
+  const couponDeals = state.announcedDeals.filter((d) => Boolean(d.couponCode));
+  if (couponDeals.length === 0) return;
+
+  isReverifyingDealCoupons = true;
+  try {
+    for (const deal of couponDeals.slice(0, 6)) {
+      await verifyOrCleanDealCoupon(deal.id, false);
+    }
+  } catch {
+    // Ignore transient network errors
+  } finally {
+    isReverifyingDealCoupons = false;
   }
 }
 
@@ -7591,7 +7991,9 @@ function saveLocalAccounts(accounts: StoredLocalAccount[]) {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, {recursive: true});
     }
-    fs.writeFileSync(ACCOUNTS_FILE, JSON.stringify(accounts, null, 2), 'utf-8');
+    const tmpFile = `${ACCOUNTS_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(accounts, null, 2), 'utf-8');
+    fs.renameSync(tmpFile, ACCOUNTS_FILE);
   } catch (err) {
     console.warn('Could not persist local accounts DB:', err);
   }
@@ -7656,6 +8058,16 @@ const authRateBuckets = new Map<string, number[]>();
 function isAuthRateLimited(ipKey: string): boolean {
   const now = Date.now();
   const windowMs = 5 * 60 * 1000;
+  if (authRateBuckets.size > 500) {
+    for (const [key, timestamps] of authRateBuckets.entries()) {
+      const valid = timestamps.filter((ts) => now - ts < windowMs);
+      if (valid.length === 0) {
+        authRateBuckets.delete(key);
+      } else {
+        authRateBuckets.set(key, valid);
+      }
+    }
+  }
   const recent = (authRateBuckets.get(ipKey) || []).filter((ts) => now - ts < windowMs);
   if (recent.length >= 20) {
     authRateBuckets.set(ipKey, recent);
@@ -7727,29 +8139,31 @@ function isHttpsRequest(req: express.Request): boolean {
 
 function setSessionCookie(req: express.Request, res: express.Response, token: string) {
   const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  const https = isHttpsRequest(req);
   const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
     `Max-Age=${maxAgeSec}`,
-    'SameSite=Lax',
+    https ? 'SameSite=None' : 'SameSite=Lax',
   ];
-  if (isHttpsRequest(req)) {
-    parts.push('Secure');
+  if (https) {
+    parts.push('Secure', 'Partitioned');
   }
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
 function clearSessionCookie(req: express.Request, res: express.Response) {
+  const https = isHttpsRequest(req);
   const parts = [
     `${SESSION_COOKIE_NAME}=`,
     'Path=/',
     'HttpOnly',
     'Max-Age=0',
-    'SameSite=Lax',
+    https ? 'SameSite=None' : 'SameSite=Lax',
   ];
-  if (isHttpsRequest(req)) {
-    parts.push('Secure');
+  if (https) {
+    parts.push('Secure', 'Partitioned');
   }
   res.setHeader('Set-Cookie', parts.join('; '));
 }
@@ -7780,6 +8194,20 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({limit: '2mb'}));
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction,
+    ) => {
+      if (err instanceof SyntaxError && 'status' in err && (err as {status?: number}).status === 400) {
+        res.status(400).json({error: 'Corpo JSON inválido na requisição.'});
+        return;
+      }
+      next(err);
+    },
+  );
 
   // Ensure Service Worker & entry HTML are never trapped in stale browser caches
   app.use((req, res, next) => {
@@ -8287,6 +8715,16 @@ async function startServer() {
     res.json({ok: true, id: req.params.id});
   });
 
+  app.post('/api/deals/:id/verify-coupon', async (req, res) => {
+    const reportInvalid = req.body?.reportInvalid === true;
+    const result = await verifyOrCleanDealCoupon(req.params.id, reportInvalid);
+    if (!result.ok) {
+      res.status(404).json({ok: false, error: result.detail});
+      return;
+    }
+    res.json(result);
+  });
+
   app.post('/api/coupons/refresh', async (_req, res) => {
     const result = await refreshStoreCoupons();
     res.json({
@@ -8503,12 +8941,14 @@ async function startServer() {
       });
     });
 
-    state.coupons = buildVerifiedStoreCoupons(state.stores, Date.now());
+    const activeStoreIds = new Set(state.stores.filter((s) => s.active).map((s) => s.id));
+    state.coupons = state.coupons.filter((c) => activeStoreIds.has(c.storeId));
     state.couponMeta = buildCouponMeta(state.stores, Date.now());
     saveState(state);
     broadcast('store:created', newStore);
     broadcast('coupons:synced', {coupons: state.coupons, couponMeta: state.couponMeta});
     broadcast('state:synced', getPublicStatePayload());
+    void refreshStoreCoupons();
     res.status(201).json(newStore);
   });
 
@@ -8572,13 +9012,15 @@ async function startServer() {
     state.stores[idx] = updated;
     refreshAffiliateLinksForStore(updated);
     pruneExpiredAndInvalidDeals(true);
-    state.coupons = buildVerifiedStoreCoupons(state.stores, Date.now());
+    const activeStoreIds = new Set(state.stores.filter((s) => s.active).map((s) => s.id));
+    state.coupons = state.coupons.filter((c) => activeStoreIds.has(c.storeId));
     state.couponMeta = buildCouponMeta(state.stores, Date.now());
     saveState(state);
     broadcast('store:updated', updated);
     broadcast('alerts:synced', state.alerts);
     broadcast('coupons:synced', {coupons: state.coupons, couponMeta: state.couponMeta});
     broadcast('state:synced', getPublicStatePayload());
+    void refreshStoreCoupons();
     res.json(updated);
   });
 
@@ -9000,12 +9442,14 @@ async function startServer() {
       }),
     );
     pruneExpiredAndInvalidDeals(true);
-    state.coupons = buildVerifiedStoreCoupons(state.stores, Date.now());
+    const activeStoreIds = new Set(state.stores.filter((s) => s.active).map((s) => s.id));
+    state.coupons = state.coupons.filter((c) => activeStoreIds.has(c.storeId));
     state.couponMeta = buildCouponMeta(state.stores, Date.now());
     saveState(state);
     broadcast('store:deleted', {id: req.params.id});
     broadcast('coupons:synced', {coupons: state.coupons, couponMeta: state.couponMeta});
     broadcast('state:synced', getPublicStatePayload());
+    void refreshStoreCoupons();
     res.json({ok: true, id: req.params.id});
   });
 
@@ -10499,8 +10943,19 @@ async function startServer() {
         fetchedAt: new Date().toISOString(),
       };
 
+      const nowTs = Date.now();
+      for (const [k, entry] of flightLiveCache.entries()) {
+        if (entry.expiresAt <= nowTs) {
+          flightLiveCache.delete(k);
+        }
+      }
+      while (flightLiveCache.size >= 200) {
+        const oldestKey = flightLiveCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        flightLiveCache.delete(oldestKey);
+      }
       flightLiveCache.set(cacheKey, {
-        expiresAt: Date.now() + FLIGHT_CACHE_TTL_MS,
+        expiresAt: nowTs + FLIGHT_CACHE_TTL_MS,
         data: payload,
       });
 
@@ -11605,9 +12060,13 @@ async function startServer() {
 
   // Server-side real-time price monitoring, 5-minute automatic deal publisher, 3-hour deal expiration & 30-minute coupon renewal scheduler
   let lastAutoScanMs = Date.now();
-  const hasLiveCoupons = state.coupons.some((c) => c.verificationSource === 'google_search');
+  let lastCouponDealVerifyMs = 0;
+  // Always refresh live coupons on startup if empty, stale, or containing unverified placeholders
+  const hasOnlyLiveCoupons =
+    state.coupons.length > 0 &&
+    state.coupons.every((c) => c.verificationSource === 'google_search');
   if (
-    !hasLiveCoupons ||
+    !hasOnlyLiveCoupons ||
     !state.couponMeta?.nextRefreshAt ||
     Date.now() >= new Date(state.couponMeta.nextRefreshAt).getTime()
   ) {
@@ -11684,6 +12143,12 @@ async function startServer() {
       void refreshStoreCoupons();
     }
 
+    // 3b. Re-verify active deal coupons against source status every 10 minutes
+    if (!isReverifyingDealCoupons && Date.now() - lastCouponDealVerifyMs >= 10 * 60 * 1000) {
+      lastCouponDealVerifyMs = Date.now();
+      void reverifyActiveCouponDeals();
+    }
+
     // 4. Automatically send active store coupons digest to the official WhatsApp group every 2 hours
     if (
       botActiveNow &&
@@ -11738,6 +12203,16 @@ async function startServer() {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Mega Achados 027 server running on http://localhost:${PORT}`);
+  });
+}
+
+process.on('beforeExit', () => {
+  flushStateSync();
+});
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(signal, () => {
+    flushStateSync();
+    process.exit(0);
   });
 }
 

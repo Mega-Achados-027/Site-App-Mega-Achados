@@ -43,6 +43,10 @@ interface MemberDealsViewProps {
     checkedCount: number;
   }>;
   onLiveProductSearch: (query: string) => Promise<LiveProductStoreSearchResult>;
+  onVerifyDealCoupon?: (
+    dealId: string,
+    reportInvalid?: boolean,
+  ) => Promise<{valid: boolean; removedCoupon?: string; detail: string}>;
   onRequireAuth: (mode?: 'login' | 'signup') => void;
 }
 
@@ -53,6 +57,22 @@ function formatNextDropCountdown(targetIso?: string, nowMs = Date.now()): string
   const secs = diffSec % 60;
   return `${String(mins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
 }
+
+const NextDropCountdown: React.FC<{targetIso?: string}> = ({targetIso}) => {
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [targetIso]);
+
+  return (
+    <span className="font-mono-num font-bold text-amber-700 dark:text-yellow-400">
+      {formatNextDropCountdown(targetIso, nowMs)}
+    </span>
+  );
+};
 
 function formatRemainingTtl(expiresAtIso: string, nowMs: number): string {
   const diffMs = Math.max(0, new Date(expiresAtIso).getTime() - nowMs);
@@ -83,6 +103,7 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
   whatsappGroupInviteUrl,
   onManualSearch,
   onLiveProductSearch,
+  onVerifyDealCoupon,
   onRequireAuth,
 }) => {
   const storeById = useMemo(() => new Map(stores.map((s) => [s.id, s])), [stores]);
@@ -114,11 +135,12 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
   const [liveSearchError, setLiveSearchError] = useState<string | null>(null);
   const [copiedDealId, setCopiedDealId] = useState<string | null>(null);
   const [copiedStoreCouponKey, setCopiedStoreCouponKey] = useState<string | null>(null);
+  const [verifyingCouponDealId, setVerifyingCouponDealId] = useState<string | null>(null);
   const [searchFeedback, setSearchFeedback] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30000);
     return () => window.clearInterval(timer);
   }, []);
 
@@ -183,6 +205,19 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
       }, 2500);
     } catch {
       // Clipboard fallback ignored safely in sandboxed frames
+    }
+  };
+
+  const handleReportBrokenDealCoupon = async (deal: AnnouncedDeal) => {
+    if (!onVerifyDealCoupon || !deal.couponCode) return;
+    setVerifyingCouponDealId(deal.id);
+    try {
+      const result = await onVerifyDealCoupon(deal.id, true);
+      setSearchFeedback(result.detail);
+    } catch {
+      setSearchFeedback('Não foi possível verificar o status desse cupom agora.');
+    } finally {
+      setVerifyingCouponDealId((prev) => (prev === deal.id ? null : prev));
     }
   };
 
@@ -295,9 +330,7 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
             <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-yellow-400 shrink-0" />
             <span>{dealFeedMeta?.isPublishing ? 'Publicando novas ofertas...' : 'Próximas ofertas em:'}</span>
             {!dealFeedMeta?.isPublishing && (
-              <span className="font-mono-num font-bold text-amber-700 dark:text-yellow-400">
-                {formatNextDropCountdown(dealFeedMeta?.nextPublishAt, nowMs)}
-              </span>
+              <NextDropCountdown targetIso={dealFeedMeta?.nextPublishAt} />
             )}
           </div>
 
@@ -995,6 +1028,21 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
                         <p className="text-[11px] text-zinc-600 dark:text-zinc-400 leading-snug">
                           {deal.couponRule}
                         </p>
+                      )}
+
+                      {onVerifyDealCoupon && (
+                        <div className="pt-0.5 flex justify-end">
+                          <button
+                            type="button"
+                            disabled={verifyingCouponDealId === deal.id}
+                            onClick={() => void handleReportBrokenDealCoupon(deal)}
+                            className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400 hover:text-red-600 dark:hover:text-yellow-300 underline-offset-2 hover:underline disabled:opacity-50 transition-colors"
+                          >
+                            {verifyingCouponDealId === deal.id
+                              ? 'Verificando cupom...'
+                              : 'Cupom acabou ou não funcionou?'}
+                          </button>
+                        </div>
                       )}
                     </div>
                   )}

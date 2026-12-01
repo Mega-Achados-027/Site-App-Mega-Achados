@@ -265,6 +265,21 @@ export default function App() {
     await fetch('/api/coupons/refresh', {method: 'POST'});
   };
 
+  const handleVerifyDealCoupon = async (
+    dealId: string,
+    reportInvalid = true,
+  ): Promise<{valid: boolean; removedCoupon?: string; detail: string}> => {
+    const resp = await fetch(`/api/deals/${encodeURIComponent(dealId)}/verify-coupon`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({reportInvalid}),
+    });
+    if (!resp.ok) {
+      throw new Error('Não foi possível revalidar este cupom agora.');
+    }
+    return (await resp.json()) as {valid: boolean; removedCoupon?: string; detail: string};
+  };
+
   const handleCreateProduct = async (payload: {
     name: string;
     category: string;
@@ -630,6 +645,7 @@ export default function App() {
                   whatsappGroupInviteUrl={botConfig?.whatsappGroupInviteUrl}
                   onManualSearch={handleManualDealSearch}
                   onLiveProductSearch={handleLiveProductSearch}
+                  onVerifyDealCoupon={handleVerifyDealCoupon}
                   onRequireAuth={(mode = 'login') => setAuthModalMode(mode)}
                 />
               )}

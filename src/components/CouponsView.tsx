@@ -28,6 +28,22 @@ function formatCountdown(targetIso?: string, nowMs = Date.now()): string {
   return `${String(mins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
 }
 
+const CouponRenewalCountdown: React.FC<{targetIso?: string}> = ({targetIso}) => {
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [targetIso]);
+
+  return (
+    <span className="font-mono-num font-bold text-amber-700 dark:text-yellow-400">
+      {formatCountdown(targetIso, nowMs)}
+    </span>
+  );
+};
+
 export const CouponsView: React.FC<CouponsViewProps> = ({
   coupons,
   stores,
@@ -38,12 +54,6 @@ export const CouponsView: React.FC<CouponsViewProps> = ({
   const [selectedStoreId, setSelectedStoreId] = useState<string>('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
 
   const activeStores = useMemo(() => stores.filter((s) => s.active), [stores]);
   const activeStoreIds = useMemo(() => new Set(activeStores.map((s) => s.id)), [activeStores]);
@@ -114,9 +124,7 @@ export const CouponsView: React.FC<CouponsViewProps> = ({
           <div className="min-h-[40px] px-3.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#13141A] flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300">
             <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-yellow-400 shrink-0" />
             <span>Próxima renovação:</span>
-            <span className="font-mono-num font-bold text-amber-700 dark:text-yellow-400">
-              {formatCountdown(couponMeta?.nextRefreshAt, nowMs)}
-            </span>
+            <CouponRenewalCountdown targetIso={couponMeta?.nextRefreshAt} />
           </div>
 
           <button

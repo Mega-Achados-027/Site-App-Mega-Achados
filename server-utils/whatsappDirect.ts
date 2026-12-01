@@ -261,10 +261,18 @@ async function resolveLatestWhatsappWebVersion(
   return best;
 }
 
+let cachedWaVaultSecret: string | null = null;
+let cachedWaVaultKey: Buffer | null = null;
+
 function getOptionalSessionCipherKey(): Buffer | null {
   const secret = (process.env.WHATSAPP_SESSION_SECRET || '').trim();
   if (!secret) return null;
-  return crypto.scryptSync(secret, 'megaachados027-wa-vault-v1', 32);
+  if (cachedWaVaultSecret === secret && cachedWaVaultKey) {
+    return cachedWaVaultKey;
+  }
+  cachedWaVaultSecret = secret;
+  cachedWaVaultKey = crypto.scryptSync(secret, 'megaachados027-wa-vault-v1', 32);
+  return cachedWaVaultKey;
 }
 
 function bumpSessionRevisionDebounced(immediate = false) {

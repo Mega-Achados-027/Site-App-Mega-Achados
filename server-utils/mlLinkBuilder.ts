@@ -69,9 +69,28 @@ export function isOfficialMlShortUrl(url: string | null | undefined): boolean {
   return Boolean(url && OFFICIAL_ML_SHORT_RE.test(url.trim()));
 }
 
+let cachedPersistenceSecret: string | null = null;
+let cachedPersistenceKey: Buffer | null = null;
+let cachedCloudSecret: string | null = null;
+let cachedCloudKey: Buffer | null = null;
+let shortlinkPersistTimer: ReturnType<typeof setTimeout> | null = null;
+
+function setBoundedShortlinkCache(key: string, value: string) {
+  shortlinkCache.delete(key);
+  shortlinkCache.set(key, value);
+  while (shortlinkCache.size > 1500) {
+    const oldest = shortlinkCache.keys().next().value;
+    if (oldest === undefined) break;
+    shortlinkCache.delete(oldest);
+  }
+}
+
 function getConfiguredPersistenceKey(): Buffer | null {
   let rawSecret = (process.env.ML_SESSION_SECRET || process.env.SESSION_SECRET || '').trim();
   if (!rawSecret) {
+    if (cachedPersistenceSecret && cachedPersistenceKey) {
+      return cachedPersistenceKey;
+    }
     try {
       if (fs.existsSync(SESSION_SECRET_FILE)) {
         const stored = fs.readFileSync(SESSION_SECRET_FILE, 'utf8').trim();
@@ -91,7 +110,12 @@ function getConfiguredPersistenceKey(): Buffer | null {
     }
   }
   if (!rawSecret) return null;
-  return crypto.scryptSync(rawSecret, 'megaachados027-ml-session-v1', 32);
+  if (cachedPersistenceSecret === rawSecret && cachedPersistenceKey) {
+    return cachedPersistenceKey;
+  }
+  cachedPersistenceSecret = rawSecret;
+  cachedPersistenceKey = crypto.scryptSync(rawSecret, 'megaachados027-ml-session-v1', 32);
+  return cachedPersistenceKey;
 }
 
 function encryptSession(record: MlSessionRecord, key: Buffer): string {
@@ -149,19 +173,23 @@ function ensureShortlinkCacheLoaded() {
 }
 
 function persistShortlinkCache() {
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, {recursive: true});
-    }
+  if (shortlinkPersistTimer) return;
+  shortlinkPersistTimer = setTimeout(() => {
+    shortlinkPersistTimer = null;
     const entries = Array.from(shortlinkCache.entries()).slice(-1500);
     const obj: Record<string, string> = {};
     for (const [k, v] of entries) {
       obj[k] = v;
     }
-    fs.writeFileSync(SHORTLINK_CACHE_FILE, JSON.stringify(obj, null, 2), 'utf8');
-  } catch {
-    // Ignore disk write failure
-  }
+    const tmpFile = `${SHORTLINK_CACHE_FILE}.${process.pid}.tmp`;
+    void fs.promises
+      .mkdir(DATA_DIR, {recursive: true})
+      .then(() => fs.promises.writeFile(tmpFile, JSON.stringify(obj), 'utf8'))
+      .then(() => fs.promises.rename(tmpFile, SHORTLINK_CACHE_FILE))
+      .catch(() => {
+        // Ignore disk write failure
+      });
+  }, 500);
 }
 
 function ensureSessionLoaded() {
@@ -650,7 +678,7 @@ export async function generateMlAffiliateLinkWithSession(
       const json = (await response.json()) as unknown;
       const found = findShortUrlInJson(json);
       if (found.shortUrl) {
-        shortlinkCache.set(cacheKey, found.shortUrl);
+        setBoundedShortlinkCache(cacheKey, found.shortUrl);
         persistShortlinkCache();
         session.verified = true;
         session.lastVerifiedAt = new Date().toISOString();
@@ -696,7 +724,12 @@ export async function generateMlAffiliateLinkWithSession(
 function getOptionalMlCloudCipherKey(): Buffer | null {
   const secret = (process.env.ML_SESSION_SECRET || '').trim();
   if (!secret) return null;
-  return crypto.scryptSync(secret, 'megaachados027-ml-vault-v1', 32);
+  if (cachedCloudSecret === secret && cachedCloudKey) {
+    return cachedCloudKey;
+  }
+  cachedCloudSecret = secret;
+  cachedCloudKey = crypto.scryptSync(secret, 'megaachados027-ml-vault-v1', 32);
+  return cachedCloudKey;
 }
 
 export function exportMlSessionBundle(): {
