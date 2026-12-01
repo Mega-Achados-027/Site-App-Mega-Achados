@@ -15,44 +15,39 @@ import {
  */
 export function useCloudSessionSync() {
   const {isAdmin, authReady, getAdminAuthHeaders} = useAuth();
-  const attemptedInitialRestoreRef = useRef(false);
+  const lastWaRestoredBootIdRef = useRef<string | null>(null);
+  const lastMlRestoredBootIdRef = useRef<string | null>(null);
   const lastBackedUpWaRevisionRef = useRef<number>(0);
-  const backedUpMlSessionRef = useRef(false);
+  const lastBackedUpWaBootIdRef = useRef<string | null>(null);
+  const backedUpMlBootIdRef = useRef<string | null>(null);
+  const syncInFlightRef = useRef(false);
+  const lastSyncStartRef = useRef(0);
 
   useEffect(() => {
     if (!authReady || !isAdmin || !auth.currentUser?.emailVerified) {
-      attemptedInitialRestoreRef.current = false;
+      lastWaRestoredBootIdRef.current = null;
+      lastMlRestoredBootIdRef.current = null;
       lastBackedUpWaRevisionRef.current = 0;
-      backedUpMlSessionRef.current = false;
+      lastBackedUpWaBootIdRef.current = null;
+      backedUpMlBootIdRef.current = null;
       return;
     }
 
     let cancelled = false;
 
-    const runSync = async () => {
+    const runSync = async (forceCheck = false) => {
+      if (cancelled || syncInFlightRef.current) return;
+      const now = Date.now();
+      if (!forceCheck && now - lastSyncStartRef.current < 4_000) return;
+      syncInFlightRef.current = true;
+      lastSyncStartRef.current = now;
+
       try {
         const headers = await getAdminAuthHeaders();
         if (cancelled || !headers.Authorization) return;
 
-        // 1. Mercado Livre Link Builder session (restore first so official shortlinks are ready before WhatsApp dispatches!)
-        try {
-          const mlRes = await fetch('/api/admin/mercadolivre-session', {headers});
-          if (mlRes.ok && !cancelled) {
-            const mlStatus = (await mlRes.json()) as {connected?: boolean};
-            if (!mlStatus.connected && !attemptedInitialRestoreRef.current) {
-              await restoreMlSessionFromCloud(headers);
-            } else if (mlStatus.connected && !backedUpMlSessionRef.current) {
-              const saved = await saveMlSessionToCloud(headers);
-              if (saved.ok) {
-                backedUpMlSessionRef.current = true;
-              }
-            }
-          }
-        } catch {
-          // Non-fatal ML sync check
-        }
-
-        // 2. Direct WhatsApp QR session
+        // 1. Check WhatsApp status first to obtain the current serverBootId (changes on every Render restart)
+        let currentBootId = 'default-boot';
         try {
           const waRes = await fetch('/api/admin/whatsapp-direct/status', {headers});
           if (waRes.ok && !cancelled) {
@@ -61,44 +56,93 @@ export function useCloudSessionSync() {
               connected?: boolean;
               hasLocalSession?: boolean;
               sessionRevision?: number;
+              serverBootId?: string;
             };
+            if (waStatus.serverBootId) {
+              currentBootId = waStatus.serverBootId;
+            }
 
-            if (
+            const needsCloudRestore =
               !waStatus.connected &&
               waStatus.status !== 'connecting' &&
-              !waStatus.hasLocalSession &&
-              !attemptedInitialRestoreRef.current
-            ) {
-              await restoreWhatsappSessionFromCloud(headers);
+              waStatus.status !== 'qr_ready' &&
+              !waStatus.hasLocalSession;
+
+            if (needsCloudRestore && lastWaRestoredBootIdRef.current !== currentBootId) {
+              const restored = await restoreWhatsappSessionFromCloud(headers);
+              if (!cancelled) {
+                if (restored.restored) {
+                  lastWaRestoredBootIdRef.current = currentBootId;
+                  window.dispatchEvent(new CustomEvent('megaachados:whatsapp-session-restored'));
+                } else if (!restored.error) {
+                  // No cloud backup exists in Firestore for this boot
+                  lastWaRestoredBootIdRef.current = currentBootId;
+                }
+              }
             } else if (
               waStatus.connected &&
-              (waStatus.sessionRevision || 1) > lastBackedUpWaRevisionRef.current
+              (lastBackedUpWaBootIdRef.current !== currentBootId ||
+                (waStatus.sessionRevision || 1) > lastBackedUpWaRevisionRef.current)
             ) {
               const saved = await saveWhatsappSessionToCloud(headers);
-              if (saved.ok && saved.revision) {
-                lastBackedUpWaRevisionRef.current = saved.revision;
+              if (!cancelled && saved.ok) {
+                lastBackedUpWaBootIdRef.current = currentBootId;
+                lastBackedUpWaRevisionRef.current = saved.revision || waStatus.sessionRevision || 1;
               }
             }
           }
         } catch {
-          // Non-fatal WhatsApp sync check
+          // Transient error (e.g. Render still booting / 502) — do NOT lock out restore so next tick retries!
         }
 
-        attemptedInitialRestoreRef.current = true;
+        // 2. Mercado Livre Link Builder session
+        try {
+          const mlRes = await fetch('/api/admin/mercadolivre-session', {headers});
+          if (mlRes.ok && !cancelled) {
+            const mlStatus = (await mlRes.json()) as {connected?: boolean};
+            if (!mlStatus.connected && lastMlRestoredBootIdRef.current !== currentBootId) {
+              const restoredMl = await restoreMlSessionFromCloud(headers);
+              if (!cancelled && (restoredMl.restored || !restoredMl.error)) {
+                lastMlRestoredBootIdRef.current = currentBootId;
+              }
+            } else if (mlStatus.connected && backedUpMlBootIdRef.current !== currentBootId) {
+              const saved = await saveMlSessionToCloud(headers);
+              if (!cancelled && saved.ok) {
+                backedUpMlBootIdRef.current = currentBootId;
+              }
+            }
+          }
+        } catch {
+          // Non-fatal ML sync check
+        }
       } catch {
         // Ignore transient sync error
+      } finally {
+        syncInFlightRef.current = false;
       }
     };
 
-    void runSync();
+    void runSync(true);
 
-    // Gentle periodic sync every 90s while admin has the site open so rotated Signal keys stay saved in Firestore
+    const handleVisibilityOrOnline = () => {
+      if (document.visibilityState === 'hidden') return;
+      void runSync(false);
+    };
+
+    window.addEventListener('focus', handleVisibilityOrOnline);
+    window.addEventListener('online', handleVisibilityOrOnline);
+    document.addEventListener('visibilitychange', handleVisibilityOrOnline);
+
+    // Periodic sync every 45s while admin has the site open so rotated Signal keys stay saved & Render restarts auto-recover
     const interval = window.setInterval(() => {
-      void runSync();
-    }, 90_000);
+      void runSync(false);
+    }, 45_000);
 
     return () => {
       cancelled = true;
+      window.removeEventListener('focus', handleVisibilityOrOnline);
+      window.removeEventListener('online', handleVisibilityOrOnline);
+      document.removeEventListener('visibilitychange', handleVisibilityOrOnline);
       window.clearInterval(interval);
     };
   }, [authReady, isAdmin, getAdminAuthHeaders]);

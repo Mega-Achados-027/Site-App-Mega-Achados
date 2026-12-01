@@ -92,6 +92,8 @@ export default function App() {
     storeId?: string;
   } | null>(null);
   const [scanningAll, setScanningAll] = useState(false);
+  const [refreshingRadar, setRefreshingRadar] = useState(false);
+  const [radarFeedback, setRadarFeedback] = useState<string | null>(null);
   const [liveToast, setLiveToast] = useState<AlertNotification | null>(null);
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     if (typeof window === 'undefined') return true;
@@ -211,14 +213,60 @@ export default function App() {
 
   const handleGlobalScan = async () => {
     setScanningAll(true);
+    setRadarFeedback(null);
     try {
-      await fetch('/api/scan', {
+      const resp = await fetch('/api/scan', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({manual: true}),
       });
+      if (resp.ok) {
+        const data = (await resp.json()) as {announcedCount?: number};
+        if (data.announcedCount && data.announcedCount > 0) {
+          setRadarFeedback(`${data.announcedCount} nova(s) oferta(s) adicionada(s) ao Radar.`);
+        }
+      }
     } finally {
       setScanningAll(false);
+    }
+  };
+
+  const handleRefreshRadarItems = async () => {
+    if (refreshingRadar) return;
+    setRefreshingRadar(true);
+    setRadarFeedback(null);
+    try {
+      const resp = await fetch('/api/radar/refresh', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          query: searchQuery.trim() || undefined,
+          category: categoryFilter !== 'all' ? categoryFilter : undefined,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        addedCount?: number;
+        totalCount?: number;
+        products?: MonitoredProduct[];
+        error?: string;
+      };
+      if (!resp.ok || !data.ok) {
+        setRadarFeedback(data.error || 'Não foi possível buscar novos itens agora.');
+        return;
+      }
+      if (Array.isArray(data.products) && data.products.length > 0 && data.addedCount && data.addedCount > 0) {
+        setSelectedProductId(data.products[0].id);
+      }
+      setRadarFeedback(
+        data.addedCount && data.addedCount > 0
+          ? `+${data.addedCount} novo(s) item(ns) descoberto(s) e sincronizado(s) no Radar (${data.totalCount ?? products.length} ativos).`
+          : `Radar sincronizado com ${data.totalCount ?? products.length} ofertas reais em tempo real.`,
+      );
+    } catch {
+      setRadarFeedback('Falha de rede ao buscar novos itens para o Radar.');
+    } finally {
+      setRefreshingRadar(false);
     }
   };
 
@@ -1088,7 +1136,7 @@ export default function App() {
                             type="text"
                             value={searchQuery}
                             onChange={(e) => setSearchQuery(e.target.value)}
-                            placeholder="Buscar produto monitorado..."
+                            placeholder="Buscar ou descobrir produto no radar..."
                             className="w-full min-h-[42px] pl-10 pr-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#13141A] text-sm text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
                           />
                         </div>
@@ -1096,7 +1144,7 @@ export default function App() {
                           aria-label="Filtrar categoria"
                           value={categoryFilter}
                           onChange={(e) => setCategoryFilter(e.target.value)}
-                          className="min-h-[42px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#13141A] text-xs font-medium text-zinc-700 dark:text-zinc-300 shrink-0 sm:max-w-[160px]"
+                          className="min-h-[42px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#13141A] text-xs font-medium text-zinc-700 dark:text-zinc-300 shrink-0 sm:max-w-[150px]"
                         >
                           <option value="all">Todas</option>
                           {categories.map((cat) => (
@@ -1107,19 +1155,50 @@ export default function App() {
                         </select>
                       </div>
 
-                      <div className="rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 divide-y divide-zinc-100 dark:divide-zinc-800 overflow-hidden">
+                      <div className="flex items-center justify-between gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+                        <span className="truncate">
+                          {filteredProducts.length} de {products.length} ofertas reais no radar
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleRefreshRadarItems()}
+                          disabled={refreshingRadar}
+                          className="min-h-[34px] px-3 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#13141A] text-xs font-semibold text-zinc-800 dark:text-yellow-400 hover:border-zinc-400 dark:hover:border-yellow-400/60 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${refreshingRadar ? 'animate-spin' : ''}`} />
+                          <span>{refreshingRadar ? 'Buscando...' : 'Buscar Novos Itens'}</span>
+                        </button>
+                      </div>
+
+                      {radarFeedback && (
+                        <p className="text-xs text-emerald-700 dark:text-emerald-400 px-1">
+                          {radarFeedback}
+                        </p>
+                      )}
+
+                      <div className="rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 divide-y divide-zinc-100 dark:divide-zinc-800 overflow-hidden max-h-[680px] overflow-y-auto">
                         {filteredProducts.length === 0 ? (
                           <div className="p-8 text-center">
                             <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
-                              Nenhum produto encontrado
+                              Nenhum produto encontrado para este filtro
                             </p>
-                            <button
-                              type="button"
-                              onClick={() => setShowAddModal(true)}
-                              className="mt-3 min-h-[38px] px-4 rounded-xl bg-red-600 text-white text-xs font-semibold"
-                            >
-                              Monitorar primeiro produto
-                            </button>
+                            <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => void handleRefreshRadarItems()}
+                                disabled={refreshingRadar}
+                                className="min-h-[38px] px-4 rounded-xl bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 text-xs font-semibold whitespace-nowrap"
+                              >
+                                {refreshingRadar ? 'Buscando...' : 'Buscar ofertas reais agora'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setShowAddModal(true)}
+                                className="min-h-[38px] px-4 rounded-xl bg-red-600 text-white text-xs font-semibold whitespace-nowrap"
+                              >
+                                Monitorar manualmente
+                              </button>
+                            </div>
                           </div>
                         ) : (
                           filteredProducts.map((prod) => {

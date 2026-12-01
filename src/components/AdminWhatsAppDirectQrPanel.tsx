@@ -3,11 +3,14 @@ import {
   AlertCircle,
   Check,
   CheckCircle2,
+  CloudDownload,
+  Copy,
   Loader2,
   Phone,
   QrCode,
   RefreshCw,
   Send,
+  ShieldCheck,
   Smartphone,
   Ticket,
   Unlink,
@@ -16,6 +19,8 @@ import {
 import {useAuth} from '../contexts/AuthContext.tsx';
 import {
   clearWhatsappSessionFromCloud,
+  readWhatsappSessionFromCloud,
+  restoreWhatsappSessionFromCloud,
   saveWhatsappSessionToCloud,
 } from '../utils/cloudSessionVault.ts';
 
@@ -31,6 +36,9 @@ export interface WhatsappDirectStatusPayload {
   groupsCount: number;
   hasLocalSession?: boolean;
   sessionRevision?: number;
+  serverBootId?: string;
+  envBackupConfigured?: boolean;
+  persistentAuthDirConfigured?: boolean;
 }
 
 interface WhatsappDirectGroup {
@@ -81,6 +89,10 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
   const [sendingTestMode, setSendingTestMode] = useState<'group' | 'self' | null>(null);
   const [sendingCoupons, setSendingCoupons] = useState(false);
   const [cloudSavedRev, setCloudSavedRev] = useState<number>(0);
+  const [hasCloudBackup, setHasCloudBackup] = useState(false);
+  const [restoringFromCloud, setRestoringFromCloud] = useState(false);
+  const [copyingRenderBackup, setCopyingRenderBackup] = useState(false);
+  const [copiedRenderBackup, setCopiedRenderBackup] = useState(false);
   const [feedback, setFeedback] = useState<{type: 'success' | 'error'; text: string} | null>(null);
 
   useEffect(() => {
@@ -128,7 +140,28 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
 
   useEffect(() => {
     void fetchStatus();
+    const handleRestoredEvent = () => {
+      void fetchStatus();
+    };
+    window.addEventListener('megaachados:whatsapp-session-restored', handleRestoredEvent);
+    return () => {
+      window.removeEventListener('megaachados:whatsapp-session-restored', handleRestoredEvent);
+    };
   }, [fetchStatus]);
+
+  // Check if a cloud backup exists in Firestore when disconnected so we can offer 1-click recovery
+  useEffect(() => {
+    if (!isAdmin || status?.connected) return;
+    let active = true;
+    void readWhatsappSessionFromCloud()
+      .then((rec) => {
+        if (active) setHasCloudBackup(Boolean(rec?.sessionBundle));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isAdmin, status?.connected]);
 
   // Auto-poll every 2.5s while connecting or waiting for QR scan so it switches to Connected immediately
   useEffect(() => {
@@ -159,6 +192,7 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
         const saved = await saveWhatsappSessionToCloud(headers);
         if (active && saved.ok) {
           setCloudSavedRev(saved.revision || rev);
+          setHasCloudBackup(true);
         }
       } catch {
         // Non-fatal background save
@@ -189,7 +223,6 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
     try {
       if (forceFresh) {
         setCloudSavedRev(0);
-        void clearWhatsappSessionFromCloud().catch(() => {});
       }
       const headers = await getAdminAuthHeaders();
       const res = await fetch('/api/admin/whatsapp-direct/connect', {
@@ -245,6 +278,7 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
         setStatus(data);
         setGroups([]);
         setCloudSavedRev(0);
+        setHasCloudBackup(false);
         onConnectionChange?.(false, null);
         await clearWhatsappSessionFromCloud().catch(() => {});
         setFeedback({
@@ -259,6 +293,71 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
       }
     } finally {
       setBusyDisconnect(false);
+    }
+  };
+
+  const handleRestoreFromCloud = async () => {
+    setRestoringFromCloud(true);
+    setFeedback(null);
+    try {
+      const headers = await getAdminAuthHeaders();
+      const result = await restoreWhatsappSessionFromCloud(headers, {force: true});
+      if (!result.restored) {
+        setFeedback({
+          type: 'error',
+          text:
+            result.error ||
+            'Nenhuma sessão salva encontrada na nuvem. Gere um novo QR Code para conectar.',
+        });
+        return;
+      }
+      await fetchStatus();
+      setFeedback({
+        type: 'success',
+        text: 'Sessão restaurada da nuvem! Reconectando seu WhatsApp automaticamente...',
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? `Erro ao restaurar sessão da nuvem: ${err.message}`
+            : 'Erro ao restaurar sessão da nuvem.',
+      });
+    } finally {
+      setRestoringFromCloud(false);
+    }
+  };
+
+  const handleCopyRenderBackupKey = async () => {
+    setCopyingRenderBackup(true);
+    setCopiedRenderBackup(false);
+    setFeedback(null);
+    try {
+      const headers = await getAdminAuthHeaders();
+      const res = await fetch('/api/admin/whatsapp-direct/session-backup', {headers});
+      const {data} = await parseSafeJson<{ok?: boolean; bundle?: string; error?: string}>(res);
+      if (!res.ok || !data?.ok || !data.bundle) {
+        setFeedback({
+          type: 'error',
+          text: data?.error || 'Não foi possível gerar a chave de backup da sessão agora.',
+        });
+        return;
+      }
+      await navigator.clipboard.writeText(data.bundle);
+      setCopiedRenderBackup(true);
+      setFeedback({
+        type: 'success',
+        text: 'Chave WHATSAPP_SESSION_BACKUP copiada! No Render, vá em Environment → Add Environment Variable, nomeie como WHATSAPP_SESSION_BACKUP, cole o valor e salve. Assim o WhatsApp reconecta sozinho em qualquer restart, mesmo com o site fechado.',
+      });
+      window.setTimeout(() => setCopiedRenderBackup(false), 5000);
+    } catch {
+      setFeedback({
+        type: 'error',
+        text: 'Não foi possível copiar para a área de transferência. Verifique a permissão do navegador.',
+      });
+    } finally {
+      setCopyingRenderBackup(false);
     }
   };
 
@@ -501,6 +600,45 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
                   </p>
                 )}
               </div>
+
+              {/* Render restart permanence strip */}
+              <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-900 dark:text-white">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <span>Manter conectado após restart no Render</span>
+                  </div>
+                  <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                    {status?.envBackupConfigured || status?.persistentAuthDirConfigured
+                      ? 'Backup permanente ativo no servidor'
+                      : 'Nuvem ativa · opcional fixar no Render'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
+                  {status?.envBackupConfigured || status?.persistentAuthDirConfigured
+                    ? 'A variável WHATSAPP_SESSION_BACKUP (ou disco persistente) está ativa no servidor. Se você trocar de número ou reconectar por novo QR, atualize a variável no Render.'
+                    : 'A nuvem restaura sozinha quando você abre o site. Para reconectar automaticamente em restarts do Render mesmo com o site fechado, copie a chave abaixo e salve como WHATSAPP_SESSION_BACKUP nas variáveis de ambiente do Render.'}
+                </p>
+                <button
+                  type="button"
+                  disabled={copyingRenderBackup}
+                  onClick={() => void handleCopyRenderBackupKey()}
+                  className="min-h-[34px] px-3 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] hover:border-emerald-500/60 text-xs font-medium text-zinc-800 dark:text-zinc-200 inline-flex items-center gap-1.5 disabled:opacity-50 transition-colors"
+                >
+                  {copyingRenderBackup ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : copiedRenderBackup ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {copiedRenderBackup
+                      ? 'WHATSAPP_SESSION_BACKUP copiada!'
+                      : 'Copiar WHATSAPP_SESSION_BACKUP para o Render'}
+                  </span>
+                </button>
+              </div>
             </div>
 
             <div className="lg:col-span-5 rounded-xl bg-zinc-50 dark:bg-[#0B0C10] border border-zinc-200 dark:border-zinc-800 p-4 space-y-3">
@@ -668,9 +806,43 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
               )}
 
               <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                {status?.hasLocalSession && !isWaitingScan && (
+                  <button
+                    type="button"
+                    disabled={busyConnect || restoringFromCloud}
+                    onClick={() => void handleStartConnect(false)}
+                    className="min-h-[42px] px-4 rounded-xl bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 text-xs font-semibold inline-flex items-center gap-2 hover:opacity-90 disabled:opacity-50 transition-opacity"
+                  >
+                    <RefreshCw className={`w-4 h-4 ${busyConnect ? 'animate-spin' : ''}`} />
+                    <span>Reconectar Sessão Salva</span>
+                  </button>
+                )}
+
+                {hasCloudBackup && !isWaitingScan && (
+                  <button
+                    type="button"
+                    disabled={restoringFromCloud || busyConnect}
+                    onClick={() => void handleRestoreFromCloud()}
+                    className="min-h-[42px] px-4 rounded-xl border border-emerald-500/50 bg-emerald-50 dark:bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 text-xs font-semibold inline-flex items-center gap-2 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 disabled:opacity-50 transition-colors"
+                  >
+                    {restoringFromCloud ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <CloudDownload className="w-4 h-4" />
+                    )}
+                    <span>
+                      {restoringFromCloud ? 'Restaurando da Nuvem...' : 'Restaurar Sessão da Nuvem'}
+                    </span>
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  disabled={busyConnect || (mode === 'code' && pairingPhone.replace(/\D/g, '').length < 10)}
+                  disabled={
+                    busyConnect ||
+                    restoringFromCloud ||
+                    (mode === 'code' && pairingPhone.replace(/\D/g, '').length < 10)
+                  }
                   onClick={() => void handleStartConnect(true)}
                   className="min-h-[42px] px-5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-2 transition-colors"
                 >

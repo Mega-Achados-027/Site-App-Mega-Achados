@@ -131,6 +131,11 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
                 });
                 break;
               }
+              case 'products:synced': {
+                const products = msg.payload as MonitoredProduct[];
+                setState((prev) => (prev ? {...prev, products} : prev));
+                break;
+              }
               case 'alert:triggered': {
                 const alert = msg.payload as AlertNotification;
                 setState((prev) => {

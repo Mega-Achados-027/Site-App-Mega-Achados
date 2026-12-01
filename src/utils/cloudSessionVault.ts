@@ -107,6 +107,7 @@ export async function readWhatsappSessionFromCloud(): Promise<CloudWhatsappBacku
 
 export async function restoreWhatsappSessionFromCloud(
   authHeaders: Record<string, string>,
+  options?: {force?: boolean},
 ): Promise<{restored: boolean; groupJid?: string; error?: string}> {
   const saved = await readWhatsappSessionFromCloud();
   if (!saved) return {restored: false};
@@ -122,6 +123,7 @@ export async function restoreWhatsappSessionFromCloud(
         bundle: saved.sessionBundle,
         groupJid: saved.groupJid,
         groupName: saved.groupName,
+        force: Boolean(options?.force),
       }),
     });
     const data = (await res.json()) as {ok?: boolean; error?: string};

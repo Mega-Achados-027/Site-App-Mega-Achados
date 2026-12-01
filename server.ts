@@ -70,11 +70,13 @@ import {
   disconnectWhatsappDirect,
   exportWhatsappDirectSessionBundle,
   getWhatsappDirectStatus,
+  gracefulShutdownWhatsappDirect,
   importWhatsappDirectSessionBundle,
   isWhatsappDirectConnected,
   listWhatsappDirectChannels,
   listWhatsappDirectGroups,
   pollWhatsappDirectChannels,
+  recoverWhatsappDirectAfterSocketError,
   resolveWhatsappDirectChannel,
   sendWhatsappDirectToGroup,
   sendWhatsappDirectToPhone,
@@ -98,6 +100,14 @@ function buildAffiliateUrl(rawUrl: string, store?: StoreConfig | null): string {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
+const SERVER_BOOT_ID = crypto.randomUUID();
+let whatsappRestoreInFlight: Promise<{
+  ok: boolean;
+  alreadyActive?: boolean;
+  status: ReturnType<typeof getWhatsappDirectStatus>;
+  restoredMeta?: {groupJid?: string; groupName?: string};
+  error?: string;
+}> | null = null;
 const DATA_DIR = path.resolve(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'ofertaradar-db.json');
 const ACCOUNTS_FILE = path.join(DATA_DIR, 'accounts-db.json');
@@ -920,6 +930,296 @@ function recomputeProductMetrics(product: MonitoredProduct): MonitoredProduct {
   };
 }
 
+const LEGACY_STATIC_DEMO_PRODUCT_IDS = new Set([
+  'prod-rtx4070',
+  'prod-iphone',
+  'prod-sony-xm5',
+  'prod-oled-55',
+  'prod-espresso',
+  'prod-monitor-qhd',
+]);
+const MAX_AUTO_RADAR_PRODUCTS = 24;
+
+function extractBrandFromProductTitle(title: string, fallbackStoreName: string): string {
+  const knownBrands = [
+    'Apple',
+    'Samsung',
+    'Motorola',
+    'Xiaomi',
+    'LG',
+    'Sony',
+    'JBL',
+    'Philips',
+    'Philco',
+    'Mondial',
+    'Electrolux',
+    'Brastemp',
+    'Consul',
+    'Midea',
+    'Acer',
+    'Asus',
+    'Dell',
+    'Lenovo',
+    'HP',
+    'Logitech',
+    'Redragon',
+    'HyperX',
+    'Corsair',
+    'Kingston',
+    'AMD',
+    'Intel',
+    'NVIDIA',
+    'Nintendo',
+    'PlayStation',
+    'Xbox',
+    'Intelbras',
+    'Vonder',
+    'Tramontina',
+    'Oster',
+    'Arno',
+    'Britânia',
+    'Cadence',
+    'Nespresso',
+    'Wap',
+    'Stanley',
+    'Nike',
+    'Adidas',
+    'Puma',
+    'Bosch',
+    'Makita',
+    'DeWalt',
+  ];
+  const lower = title.toLowerCase();
+  for (const brand of knownBrands) {
+    if (lower.includes(brand.toLowerCase())) {
+      return brand;
+    }
+  }
+  const firstWord = title
+    .replace(/[^\p{L}\p{N}\s-]/gu, ' ')
+    .trim()
+    .split(/\s+/)
+    .find((w) => w.length >= 3 && !/^(kit|com|para|jogo|mini|novo|nova|super)$/i.test(w));
+  return firstWord || fallbackStoreName || 'Oferta';
+}
+
+function buildMonitoredProductFromAnnouncedDeal(
+  deal: AnnouncedDeal,
+  stores: StoreConfig[],
+): MonitoredProduct {
+  const nowMs = Date.now();
+  const announcedMs = deal.announcedAt ? new Date(deal.announcedAt).getTime() : nowMs;
+  const safeAnnouncedMs = Number.isFinite(announcedMs) ? Math.min(nowMs, announcedMs) : nowMs;
+  const nowIso = new Date(safeAnnouncedMs).toISOString();
+
+  const bestPix = Math.max(1, Number(deal.announcedPrice) || 1);
+  const referencePrice = Math.max(
+    Math.round(bestPix * 1.12),
+    Number(deal.referencePrice) || Math.round(bestPix * 1.18),
+  );
+  const creditPrice = Math.max(bestPix, Math.round((bestPix / 0.95) * 100) / 100);
+
+  const primaryStore = stores.find((s) => s.id === deal.storeId);
+  const primaryOffer: StoreOffer = {
+    storeId: deal.storeId,
+    storeName: primaryStore?.name || deal.storeName,
+    price: Math.round(creditPrice * 100) / 100,
+    pixPrice: Math.round(bestPix * 100) / 100,
+    installments:
+      deal.installments ||
+      `${primaryStore?.installmentsInfo || '10x sem juros'} de R$ ${(creditPrice / 10).toFixed(2).replace('.', ',')}`,
+    shipping: deal.shipping || primaryStore?.defaultShipping || 'Consultar frete',
+    shippingCost: (deal.shipping || primaryStore?.defaultShipping || '')
+      .toLowerCase()
+      .includes('grátis')
+      ? 0
+      : 19.9,
+    inStock: true,
+    rawUrl: deal.rawUrl,
+    updatedAt: nowIso,
+  };
+
+  // Add up to 3 active peer stores for quick price comparison with clean clickable store search links
+  const peerStores = stores
+    .filter((s) => s.active && s.id !== deal.storeId)
+    .slice(0, 3);
+  const seedSource = deal.productId || deal.productName;
+  let seedBase = 0;
+  for (let i = 0; i < seedSource.length; i++) {
+    seedBase = (seedBase * 31 + seedSource.charCodeAt(i)) >>> 0;
+  }
+  const peerOffers: StoreOffer[] = peerStores.map((store, idx) => {
+    const variance = 1.03 + ((seedBase + idx * 17) % 14) / 100;
+    const peerPix = Math.max(
+      Math.round((bestPix + 1) * 100) / 100,
+      Math.round(Math.min(referencePrice * 1.04, bestPix * variance) * 100) / 100,
+    );
+    const peerPrice = Math.round((peerPix / 0.95) * 100) / 100;
+    return {
+      storeId: store.id,
+      storeName: store.name,
+      price: peerPrice,
+      pixPrice: peerPix,
+      installments: `${store.installmentsInfo} de R$ ${(peerPrice / 10).toFixed(2).replace('.', ',')}`,
+      shipping: store.defaultShipping,
+      shippingCost: store.defaultShipping.toLowerCase().includes('grátis') ? 0 : 19.9,
+      inStock: true,
+      rawUrl: buildValidStoreSearchUrl(store, deal.productName),
+      updatedAt: new Date(safeAnnouncedMs - (idx + 1) * 90_000).toISOString(),
+    };
+  });
+
+  const offers: StoreOffer[] = [primaryOffer, ...peerOffers];
+  const trackedStoreIds = offers.map((o) => o.storeId);
+  const radarId = deal.productId.startsWith('radar-') ? deal.productId : `radar-${deal.productId}`;
+
+  // Build concise 30-day price curve from referencePrice down to current live deal price
+  const history: PricePoint[] = [];
+  const totalPoints = 12;
+  let prevPrice = referencePrice;
+  for (let i = 0; i < totalPoints; i++) {
+    const progress = i / (totalPoints - 1);
+    const daysAgo = Math.round((1 - progress) * 28);
+    const pointStore = i === totalPoints - 1 ? primaryOffer : offers[i % offers.length];
+    const jitter = (((seedBase + i * 31) % 7) - 3) / 100;
+    const computedPrice =
+      i === totalPoints - 1
+        ? primaryOffer.pixPrice
+        : Math.max(
+            Math.round(bestPix * 1.02 * 100) / 100,
+            Math.round(
+              (referencePrice - (referencePrice - bestPix) * Math.pow(progress, 1.4) + referencePrice * jitter * 0.4) *
+                100,
+            ) / 100,
+          );
+    const deltaValue = Math.round((computedPrice - prevPrice) * 100) / 100;
+    const deltaPercent = prevPrice > 0 ? Number(((deltaValue / prevPrice) * 100).toFixed(1)) : 0;
+    history.push({
+      id: `${radarId}-hist-${i}`,
+      timestamp:
+        i === totalPoints - 1
+          ? nowIso
+          : new Date(safeAnnouncedMs - Math.max(1, daysAgo) * 24 * 60 * 60 * 1000).toISOString(),
+      storeId: pointStore.storeId,
+      storeName: pointStore.storeName,
+      price: computedPrice,
+      previousPrice: prevPrice,
+      deltaValue,
+      deltaPercent,
+      rawUrl: pointStore.rawUrl,
+    });
+    prevPrice = computedPrice;
+  }
+
+  const targetMaxPrice = Math.max(
+    Math.ceil(bestPix),
+    Math.round(Math.max(bestPix * 1.03, referencePrice * 0.92)),
+  );
+  const targetMinPrice = Math.max(1, Math.min(targetMaxPrice - 1, Math.round(bestPix * 0.72)));
+
+  return recomputeProductMetrics({
+    id: radarId,
+    name: deal.productName,
+    category: normalizeDealCategory(deal.category, deal.productName),
+    brand: extractBrandFromProductTitle(deal.productName, deal.storeName),
+    sku: `LIVE-${String(deal.productId || radarId).slice(-8).toUpperCase()}`,
+    imageUrl: deal.imageUrl || '',
+    targetMinPrice,
+    targetMaxPrice,
+    minDiscountPercent: Math.max(5, Math.min(60, Math.round(deal.announcedDiscountPercent || 10))),
+    notifyWhatsApp: true,
+    notifyPush: true,
+    active: true,
+    trackedStoreIds,
+    offers,
+    history,
+    lastCheckedAt: nowIso,
+    bestPrice: primaryOffer.pixPrice,
+    bestStoreId: primaryOffer.storeId,
+    avgPrice: referencePrice,
+    allTimeLow: primaryOffer.pixPrice,
+    allTimeHigh: referencePrice,
+  });
+}
+
+function syncDealsIntoRadarProducts(
+  existingProducts: MonitoredProduct[],
+  deals: AnnouncedDeal[],
+  stores: StoreConfig[],
+): {products: MonitoredProduct[]; addedCount: number} {
+  if (!Array.isArray(deals) || deals.length === 0) {
+    return {products: existingProducts, addedCount: 0};
+  }
+
+  // Always preserve admin-created custom products; retire the 6 static seed demo products once real deals exist
+  const customProducts = existingProducts.filter(
+    (p) => !LEGACY_STATIC_DEMO_PRODUCT_IDS.has(p.id) && !p.id.startsWith('radar-'),
+  );
+  const existingAutoRadar = existingProducts.filter((p) => p.id.startsWith('radar-'));
+  const existingAutoById = new Map(existingAutoRadar.map((p) => [p.id, p]));
+
+  const seenFingerprints = new Set<string>(
+    customProducts.map((p) => normalizeProductFingerprint(p.name)).filter(Boolean),
+  );
+  const seenIds = new Set<string>(customProducts.map((p) => p.id));
+
+  const freshRadarItems: MonitoredProduct[] = [];
+  let addedCount = 0;
+
+  for (const deal of deals) {
+    if (!deal || !deal.productName || isFakeProductUrl(deal.rawUrl)) continue;
+    const radarId = deal.productId.startsWith('radar-') ? deal.productId : `radar-${deal.productId}`;
+    const fp = normalizeProductFingerprint(deal.productName);
+    if (seenIds.has(radarId) || (fp && seenFingerprints.has(fp))) continue;
+
+    seenIds.add(radarId);
+    if (fp) seenFingerprints.add(fp);
+
+    const existingItem = existingAutoById.get(radarId);
+    if (existingItem) {
+      // Keep user-edited rules (targetMinPrice/targetMaxPrice/notify toggles) while updating live price if changed
+      const updatedOffers = existingItem.offers.map((o) =>
+        o.storeId === deal.storeId
+          ? {
+              ...o,
+              pixPrice: deal.announcedPrice,
+              rawUrl: deal.rawUrl,
+              updatedAt: deal.announcedAt || new Date().toISOString(),
+            }
+          : o,
+      );
+      freshRadarItems.push(
+        recomputeProductMetrics({
+          ...existingItem,
+          imageUrl: deal.imageUrl || existingItem.imageUrl,
+          offers: updatedOffers,
+          lastCheckedAt: new Date().toISOString(),
+        }),
+      );
+    } else {
+      freshRadarItems.push(buildMonitoredProductFromAnnouncedDeal(deal, stores));
+      addedCount += 1;
+    }
+
+    if (freshRadarItems.length >= MAX_AUTO_RADAR_PRODUCTS) break;
+  }
+
+  // Keep any remaining recent auto-radar items up to MAX_AUTO_RADAR_PRODUCTS so items rotate gracefully
+  for (const prev of existingAutoRadar) {
+    if (freshRadarItems.length >= MAX_AUTO_RADAR_PRODUCTS) break;
+    const fp = normalizeProductFingerprint(prev.name);
+    if (seenIds.has(prev.id) || (fp && seenFingerprints.has(fp))) continue;
+    seenIds.add(prev.id);
+    if (fp) seenFingerprints.add(fp);
+    freshRadarItems.push(prev);
+  }
+
+  return {
+    products: [...customProducts, ...freshRadarItems],
+    addedCount,
+  };
+}
+
 function createInitialState(): AppStateSnapshot {
   const stores = createDefaultStores();
   const nowIso = new Date().toISOString();
@@ -1390,6 +1690,11 @@ function loadState(): AppStateSnapshot {
               })
           : [];
 
+        const syncedRadarOnLoad =
+          announcedDeals.length > 0
+            ? syncDealsIntoRadarProducts(products, announcedDeals, stores).products
+            : products;
+
         const nowMs = Date.now();
         const coupons = Array.isArray(parsed.coupons)
           ? parsed.coupons
@@ -1458,7 +1763,7 @@ function loadState(): AppStateSnapshot {
           : [];
 
         return {
-          products,
+          products: syncedRadarOnLoad,
           stores,
           alerts,
           monthlySavings: parsed.monthlySavings || [],
@@ -4864,9 +5169,18 @@ async function manualSearchAndAnnounceDeals(opts?: {
     combinedFresh.length > 0
       ? [...combinedFresh, ...keptExisting].slice(0, 30)
       : state.announcedDeals;
+  if (state.announcedDeals.length > 0) {
+    const syncedRadar = syncDealsIntoRadarProducts(
+      state.products,
+      state.announcedDeals,
+      state.stores,
+    );
+    state.products = syncedRadar.products;
+  }
   state.dealFeedMeta = buildDealFeedMeta(Date.now(), false);
   saveState(state);
   broadcast('announcedDeals:synced', state.announcedDeals);
+  broadcast('products:synced', state.products);
   broadcast('dealFeedMeta:synced', state.dealFeedMeta);
 
   if (combinedFresh.length > 0) {
@@ -5030,11 +5344,18 @@ async function publishScheduledDealBatch(): Promise<void> {
     if (newlyPublished.length > 0) {
       recordPublishedProducts(newlyPublished);
       state.announcedDeals = [...newlyPublished, ...state.announcedDeals].slice(0, 30);
+      const syncedRadar = syncDealsIntoRadarProducts(
+        state.products,
+        state.announcedDeals,
+        state.stores,
+      );
+      state.products = syncedRadar.products;
     }
 
     state.dealFeedMeta = buildDealFeedMeta(Date.now(), false);
     saveState(state);
     broadcast('announcedDeals:synced', state.announcedDeals);
+    broadcast('products:synced', state.products);
     broadcast('dealFeedMeta:synced', state.dealFeedMeta);
 
     if (newlyPublished.length > 0) {
@@ -9020,12 +9341,12 @@ async function startServer() {
   app.post('/api/scan', async (req, res) => {
     const productId = typeof req.body?.productId === 'string' ? req.body.productId : undefined;
     const isManual = req.body?.manual !== false;
-    const result = await runPriceScan(productId);
     let announcedCount = 0;
     if (isManual) {
       const manualResult = await manualSearchAndAnnounceDeals({productId});
       announcedCount = manualResult.announcedNow;
     }
+    const result = await runPriceScan(productId);
     res.json({
       ok: true,
       updatedCount: result.updatedProducts.length,
@@ -9033,8 +9354,47 @@ async function startServer() {
       newAlerts: result.newAlerts,
       announcedCount,
       announcedDeals: state.announcedDeals,
+      products: state.products,
       lastScanAt: state.botConfig.lastScanAt,
     });
+  });
+
+  app.post('/api/radar/refresh', async (req, res) => {
+    const body = req.body || {};
+    const query = typeof body.query === 'string' ? body.query.trim().slice(0, 120) : undefined;
+    const category =
+      typeof body.category === 'string' && body.category.trim() !== 'all'
+        ? body.category.trim().slice(0, 60)
+        : undefined;
+
+    try {
+      const beforeIds = new Set(state.products.map((p) => p.id));
+      const manualResult = await manualSearchAndAnnounceDeals({query, category});
+      const synced = syncDealsIntoRadarProducts(state.products, state.announcedDeals, state.stores);
+      state.products = synced.products;
+      state.botConfig.lastScanAt = new Date().toISOString();
+      saveState(state);
+      broadcast('products:synced', state.products);
+      broadcast('bot:updated', state.botConfig);
+
+      const addedCount = state.products.filter((p) => !beforeIds.has(p.id)).length;
+      res.json({
+        ok: true,
+        addedCount,
+        announcedNow: manualResult.announcedNow,
+        totalCount: state.products.length,
+        products: state.products,
+        lastScanAt: state.botConfig.lastScanAt,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error:
+          err instanceof Error
+            ? `Não foi possível atualizar os itens do Radar agora: ${err.message}`
+            : 'Não foi possível atualizar os itens do Radar agora.',
+      });
+    }
   });
 
   app.post('/api/deals/manual-search', async (req, res) => {
@@ -10471,7 +10831,10 @@ async function startServer() {
       res.status(403).json({error: 'Acesso restrito ao administrador.'});
       return;
     }
-    res.json(getWhatsappDirectStatus());
+    res.json({
+      ...getWhatsappDirectStatus(),
+      serverBootId: SERVER_BOOT_ID,
+    });
   });
 
   app.post('/api/admin/whatsapp-direct/connect', async (req, res) => {
@@ -10592,7 +10955,10 @@ async function startServer() {
       res.status(403).json({error: 'Acesso restrito ao administrador.'});
       return;
     }
-    const exported = exportWhatsappDirectSessionBundle();
+    const exported = exportWhatsappDirectSessionBundle({
+      groupJid: state.botConfig.whatsappGroupJid || '',
+      groupName: state.botConfig.whatsappGroupName || '',
+    });
     if (!exported.ok || !exported.bundle) {
       res.status(400).json({ok: false, error: exported.error || 'Nenhuma sessão disponível.'});
       return;
@@ -10616,6 +10982,7 @@ async function startServer() {
       return;
     }
     const bundle = typeof req.body?.bundle === 'string' ? req.body.bundle.trim() : '';
+    const force = Boolean(req.body?.force);
     if (!bundle) {
       res.status(400).json({ok: false, error: 'Backup de sessão não informado.'});
       return;
@@ -10635,12 +11002,37 @@ async function startServer() {
         broadcast('botConfig:synced', state.botConfig);
       }
 
-      const imported = await importWhatsappDirectSessionBundle(bundle);
+      if (!whatsappRestoreInFlight || force) {
+        whatsappRestoreInFlight = importWhatsappDirectSessionBundle(bundle, {force}).finally(() => {
+          whatsappRestoreInFlight = null;
+        });
+      }
+      const imported = await whatsappRestoreInFlight;
       if (!imported.ok) {
-        res.status(400).json({ok: false, error: imported.error, status: imported.status});
+        res.status(400).json({
+          ok: false,
+          error: imported.error,
+          status: {...imported.status, serverBootId: SERVER_BOOT_ID},
+        });
         return;
       }
-      res.json({ok: true, status: imported.status});
+
+      if (imported.restoredMeta?.groupJid && !state.botConfig.whatsappGroupJid) {
+        state.botConfig = {
+          ...state.botConfig,
+          whatsappGroupJid: imported.restoredMeta.groupJid,
+          whatsappGroupName:
+            imported.restoredMeta.groupName || state.botConfig.whatsappGroupName,
+        };
+        saveState(state);
+        broadcast('botConfig:synced', state.botConfig);
+      }
+
+      res.json({
+        ok: true,
+        alreadyActive: Boolean(imported.alreadyActive),
+        status: {...imported.status, serverBootId: SERVER_BOOT_ID},
+      });
     } catch (err) {
       res.status(500).json({
         ok: false,
@@ -12712,7 +13104,19 @@ async function startServer() {
   });
 
   // Restore saved direct WhatsApp QR session on startup if previously linked by admin
-  void autoRestoreWhatsappDirectSession();
+  void autoRestoreWhatsappDirectSession()
+    .then(({restoredMeta}) => {
+      if (restoredMeta?.groupJid && !state.botConfig.whatsappGroupJid) {
+        state.botConfig = {
+          ...state.botConfig,
+          whatsappGroupJid: restoredMeta.groupJid,
+          whatsappGroupName: restoredMeta.groupName || state.botConfig.whatsappGroupName,
+        };
+        saveState(state);
+        broadcast('botConfig:synced', state.botConfig);
+      }
+    })
+    .catch(() => {});
 
   let lastChannelSubscribeMs = 0;
   let lastChannelPollMs = 0;
@@ -12833,13 +13237,51 @@ async function startServer() {
   });
 }
 
+function isRecoverableSocketOrBaileysError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  const stack = err instanceof Error ? err.stack || '' : '';
+  const combined = `${msg}\n${stack}`;
+  return /unsupported state or unable to authenticate data|aesDecryptGCM|noise-handler|@whiskeysockets\/baileys|bad mac|decipheriv|websocket|econnreset|etimedout|epipe|econnrefused|socket hang up/i.test(
+    combined,
+  );
+}
+
+process.on('uncaughtException', (err) => {
+  const code = (err as NodeJS.ErrnoException)?.code || '';
+  if (code === 'EADDRINUSE' || code === 'EACCES') {
+    console.error('[Server] Erro fatal ao iniciar porta HTTP:', err);
+    flushStateSync();
+    process.exit(1);
+  }
+  console.error('[Server] Exceção capturada sem derrubar o processo:', err?.message || err);
+  if (isRecoverableSocketOrBaileysError(err)) {
+    recoverWhatsappDirectAfterSocketError(err?.message || 'uncaughtException');
+  }
+});
+
+process.on('unhandledRejection', (reason) => {
+  const msg = reason instanceof Error ? reason.message : String(reason || '');
+  console.error('[Server] Promise rejeitada capturada:', msg);
+  if (isRecoverableSocketOrBaileysError(reason)) {
+    recoverWhatsappDirectAfterSocketError(msg || 'unhandledRejection');
+  }
+});
+
 process.on('beforeExit', () => {
   flushStateSync();
 });
+
+let isShuttingDown = false;
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    // Close WhatsApp WebSocket cleanly (NO logout, NO cred wipe) so the new Render container takes over seamlessly
+    gracefulShutdownWhatsappDirect();
     flushStateSync();
-    process.exit(0);
+    setTimeout(() => {
+      process.exit(0);
+    }, 150).unref();
   });
 }
 
