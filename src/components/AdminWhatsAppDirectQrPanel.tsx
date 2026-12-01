@@ -354,7 +354,9 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
   };
 
   const isConnected = Boolean(status?.connected);
-  const isWaitingScan = status?.status === 'qr_ready' || status?.status === 'connecting';
+  const isQrReady = status?.status === 'qr_ready';
+  const isConnecting = status?.status === 'connecting';
+  const isWaitingScan = isQrReady || isConnecting;
 
   return (
     <section className="rounded-2xl bg-white dark:bg-[#13141A] border border-emerald-500/40 dark:border-emerald-500/35 overflow-hidden">
@@ -374,9 +376,11 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
                   ? '· Verificando...'
                   : isConnected
                     ? `· Conectado (${status?.connectedPhone || status?.connectedName || 'Ativo'})`
-                    : isWaitingScan
+                    : isQrReady
                       ? '· Aguardando leitura no celular'
-                      : '· Desconectado'}
+                      : isConnecting
+                        ? '· Conectando aos servidores...'
+                        : '· Desconectado'}
               </span>
             </div>
             <p className="mt-0.5 text-xs text-zinc-600 dark:text-zinc-400">

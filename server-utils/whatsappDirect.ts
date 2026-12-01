@@ -10,6 +10,7 @@ import {
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   isJidBroadcast,
   makeCacheableSignalKeyStore,
   makeWASocket,
@@ -119,11 +120,17 @@ let connectedAt: string | null = null;
 let lastError: string | null = null;
 let cachedGroups: WhatsappDirectGroup[] = [];
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let connectingWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
 let revisionBumpTimer: ReturnType<typeof setTimeout> | null = null;
 let isStartingSocket = false;
 let manualDisconnectFlag = false;
 let qrGenerationCount = 0;
+let consecutiveReconnectFailures = 0;
+let socketGeneration = 0;
 let sessionRevision = 0;
+const MAX_AUTO_RECONNECT_ATTEMPTS = 3;
+const MAX_RESTART_REQUIRED_RETRIES = 4;
+const CONNECTING_WATCHDOG_MS = 30_000;
 let onStatusChangeCallback: ((status: WhatsappDirectPublicStatus) => void) | null = null;
 let onIncomingGroupMessageCallback:
   | ((msg: IncomingWhatsappGroupMessage) => void | Promise<void>)
@@ -342,11 +349,19 @@ export function isWhatsappDirectConnected(): boolean {
   return currentStatus === 'connected' && Boolean(activeSock);
 }
 
+function clearConnectingWatchdog() {
+  if (connectingWatchdogTimer) {
+    clearTimeout(connectingWatchdogTimer);
+    connectingWatchdogTimer = null;
+  }
+}
+
 function closeSocketSilently() {
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+  clearConnectingWatchdog();
   if (activeSock) {
     try {
       activeSock.ev.removeAllListeners('connection.update');
@@ -596,12 +611,14 @@ export async function startWhatsappDirectConnection(options?: {
   }
 
   manualDisconnectFlag = false;
+  const myGeneration = ++socketGeneration;
   isStartingSocket = true;
   lastError = null;
   currentPairingCode = null;
   qrGenerationCount = 0;
 
   if (options?.forceFresh) {
+    consecutiveReconnectFailures = 0;
     closeSocketSilently();
     clearAuthDir();
     groupMetadataCache.clear();
@@ -621,14 +638,32 @@ export async function startWhatsappDirectConnection(options?: {
 
     let version: [number, number, number] | undefined;
     try {
-      const latest = await withTimeout(
-        fetchLatestBaileysVersion(),
-        6_000,
-        'Timeout fetching WA version',
+      const liveWa = await withTimeout(
+        fetchLatestWaWebVersion({}),
+        5_000,
+        'Timeout fetching live WA Web version',
       );
-      version = latest.version;
+      if (Array.isArray(liveWa.version) && liveWa.version.length === 3) {
+        version = liveWa.version;
+      }
     } catch {
-      // Fallback to Baileys default bundled version
+      // Fall back to Baileys GitHub version JSON
+    }
+    if (!version) {
+      try {
+        const latest = await withTimeout(
+          fetchLatestBaileysVersion(),
+          5_000,
+          'Timeout fetching Baileys version',
+        );
+        version = latest.version;
+      } catch {
+        // Fallback to Baileys default bundled version
+      }
+    }
+
+    if (myGeneration !== socketGeneration || manualDisconnectFlag) {
+      return getWhatsappDirectStatus();
     }
 
     const sock = makeWASocket({
@@ -653,6 +688,21 @@ export async function startWhatsappDirectConnection(options?: {
     });
 
     activeSock = sock;
+
+    // Watchdog: never let the UI stay stuck on "Conectando aos servidores do WhatsApp..." forever
+    clearConnectingWatchdog();
+    connectingWatchdogTimer = setTimeout(() => {
+      connectingWatchdogTimer = null;
+      if (activeSock === sock && currentStatus === 'connecting') {
+        closeSocketSilently();
+        currentStatus = 'disconnected';
+        currentQrDataUrl = null;
+        currentPairingCode = null;
+        lastError =
+          'Tempo esgotado ao conectar aos servidores do WhatsApp. Clique em "Gerar QR Code Agora" para gerar uma nova conexão.';
+        notifyStatusChange();
+      }
+    }, CONNECTING_WATCHDOG_MS);
 
     sock.ev.on('creds.update', async () => {
       try {
@@ -764,6 +814,8 @@ export async function startWhatsappDirectConnection(options?: {
       const {connection, lastDisconnect, qr} = update;
 
       if (qr && !pairingDigits) {
+        clearConnectingWatchdog();
+        consecutiveReconnectFailures = 0;
         qrGenerationCount += 1;
         if (qrGenerationCount > 4) {
           closeSocketSilently();
@@ -791,6 +843,8 @@ export async function startWhatsappDirectConnection(options?: {
       }
 
       if (connection === 'open') {
+        clearConnectingWatchdog();
+        consecutiveReconnectFailures = 0;
         currentStatus = 'connected';
         currentQrDataUrl = null;
         currentPairingCode = null;
@@ -806,6 +860,7 @@ export async function startWhatsappDirectConnection(options?: {
       }
 
       if (connection === 'close') {
+        clearConnectingWatchdog();
         const errObj = lastDisconnect?.error as
           | {output?: {statusCode?: number}; message?: string}
           | undefined;
@@ -814,6 +869,7 @@ export async function startWhatsappDirectConnection(options?: {
         activeSock = null;
 
         if (manualDisconnectFlag) {
+          consecutiveReconnectFailures = 0;
           currentStatus = 'disconnected';
           currentQrDataUrl = null;
           currentPairingCode = null;
@@ -834,6 +890,7 @@ export async function startWhatsappDirectConnection(options?: {
           statusCode === 401;
 
         if (isLoggedOut) {
+          consecutiveReconnectFailures = 0;
           clearAuthDir();
           currentStatus = 'disconnected';
           currentQrDataUrl = null;
@@ -844,34 +901,57 @@ export async function startWhatsappDirectConnection(options?: {
           cachedGroups = [];
           groupMetadataCache.clear();
           lastError =
-            'Sessão do WhatsApp desconectada no celular. Gere um novo QR Code para vincular novamente.';
+            'Sessão do WhatsApp desconectada ou expirada. Clique em "Gerar QR Code Agora" para vincular novamente.';
           notifyStatusChange();
           signalReady();
           return;
         }
 
-        const shouldAutoReconnect =
-          statusCode === DisconnectReason.restartRequired ||
-          wasConnected ||
-          hasSavedWhatsappAuthCreds();
+        // Release initial wait BEFORE scheduling reconnect so reconnectTimer never hits an isStartingSocket deadlock
+        signalReady();
 
-        if (shouldAutoReconnect) {
+        const isRestartRequired = statusCode === DisconnectReason.restartRequired;
+        consecutiveReconnectFailures += 1;
+
+        const maxAttempts = isRestartRequired
+          ? MAX_RESTART_REQUIRED_RETRIES
+          : statusCode === DisconnectReason.connectionReplaced
+            ? 1
+            : MAX_AUTO_RECONNECT_ATTEMPTS;
+
+        const canRetry =
+          (isRestartRequired || wasConnected || hasSavedWhatsappAuthCreds()) &&
+          consecutiveReconnectFailures <= maxAttempts;
+
+        if (canRetry) {
           currentStatus = 'connecting';
           notifyStatusChange();
+          const backoffMs = isRestartRequired
+            ? 1500
+            : Math.min(6000, consecutiveReconnectFailures * 2000);
           reconnectTimer = setTimeout(() => {
             reconnectTimer = null;
             void startWhatsappDirectConnection();
-          }, 2500);
+          }, backoffMs);
         } else {
+          consecutiveReconnectFailures = 0;
+          // If saved session repeatedly fails after restart (e.g. 405/440/expired keys), clear stale local creds so fresh QR works immediately
+          if (hasSavedWhatsappAuthCreds() && !wasConnected) {
+            clearAuthDir();
+          }
           currentStatus = 'disconnected';
           currentQrDataUrl = null;
           currentPairingCode = null;
+          connectedPhone = null;
+          connectedName = null;
+          connectedAt = null;
           lastError =
-            statusCode === DisconnectReason.timedOut
-              ? 'Tempo limite ao conectar ao WhatsApp. Clique em "Gerar QR Code" novamente.'
-              : 'Conexão encerrada antes de ler o QR Code. Tente novamente.';
+            statusCode === DisconnectReason.connectionReplaced
+              ? 'Sessão substituída por outra conexão do WhatsApp. Clique em "Gerar QR Code Agora" para reconectar.'
+              : statusCode === DisconnectReason.timedOut
+                ? 'Tempo limite ao conectar ao WhatsApp. Clique em "Gerar QR Code Agora" novamente.'
+                : `Não foi possível reconectar a sessão salva após reiniciar o servidor${statusCode ? ` (código ${statusCode})` : ''}. Clique em "Gerar QR Code Agora" para vincular novamente.`;
           notifyStatusChange();
-          signalReady();
         }
       }
     });
@@ -885,12 +965,14 @@ export async function startWhatsappDirectConnection(options?: {
           const code = await sock.requestPairingCode(normalized);
           const formatted =
             code && code.length === 8 ? `${code.slice(0, 4)}-${code.slice(4)}` : code;
+          clearConnectingWatchdog();
           currentPairingCode = formatted;
           currentStatus = 'qr_ready';
           lastError = null;
           notifyStatusChange();
           signalReady();
         } catch (err) {
+          clearConnectingWatchdog();
           lastError =
             err instanceof Error
               ? `Não foi possível gerar código de pareamento: ${err.message}`
@@ -902,9 +984,14 @@ export async function startWhatsappDirectConnection(options?: {
       }, 2200);
     }
 
+    // Release startup lock now that socket & listeners are live (before awaiting initialReadyPromise!)
+    isStartingSocket = false;
+
     await initialReadyPromise;
     return getWhatsappDirectStatus();
   } catch (err) {
+    isStartingSocket = false;
+    clearConnectingWatchdog();
     currentStatus = 'error';
     currentQrDataUrl = null;
     currentPairingCode = null;
@@ -914,13 +1001,15 @@ export async function startWhatsappDirectConnection(options?: {
         : 'Falha ao iniciar conexão direta com WhatsApp.';
     notifyStatusChange();
     return getWhatsappDirectStatus();
-  } finally {
-    isStartingSocket = false;
   }
 }
 
 export async function disconnectWhatsappDirect(): Promise<WhatsappDirectPublicStatus> {
   manualDisconnectFlag = true;
+  socketGeneration += 1;
+  isStartingSocket = false;
+  consecutiveReconnectFailures = 0;
+  clearConnectingWatchdog();
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
