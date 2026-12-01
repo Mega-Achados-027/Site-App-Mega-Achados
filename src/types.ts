@@ -158,6 +158,7 @@ export interface BotConfig {
   quietHoursStart: string;
   quietHoursEnd: string;
   autoDispatchWhatsApp: boolean;
+  lastGreetingPeriodKey?: string;
   telegramImportedCount: number;
   lastScanAt: string;
 }

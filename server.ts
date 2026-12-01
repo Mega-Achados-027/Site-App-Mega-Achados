@@ -223,6 +223,80 @@ function isWithinBotSchedule(config: BotConfig, nowDate = new Date()): boolean {
   return false;
 }
 
+function getBrasiliaGreetingWindow(nowDate = new Date()): {
+  periodKey: string;
+  greetingPrefix: string;
+} {
+  let year = nowDate.getFullYear();
+  let month = nowDate.getMonth() + 1;
+  let day = nowDate.getDate();
+  let hour = nowDate.getHours();
+
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      hour12: false,
+    }).formatToParts(nowDate);
+    const y = Number(parts.find((p) => p.type === 'year')?.value);
+    const m = Number(parts.find((p) => p.type === 'month')?.value);
+    const d = Number(parts.find((p) => p.type === 'day')?.value);
+    const hRaw = Number(parts.find((p) => p.type === 'hour')?.value);
+    if (Number.isFinite(y) && Number.isFinite(m) && Number.isFinite(d) && Number.isFinite(hRaw)) {
+      year = y;
+      month = m;
+      day = d;
+      hour = hRaw === 24 ? 0 : hRaw;
+    }
+  } catch {
+    // Fallback to local server time
+  }
+
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const todayKey = `${year}-${pad2(month)}-${pad2(day)}`;
+
+  if (hour >= 6 && hour < 12) {
+    return {periodKey: `${todayKey}:morning`, greetingPrefix: 'Bom dia! ☀️'};
+  }
+  if (hour >= 12 && hour < 18) {
+    return {periodKey: `${todayKey}:afternoon`, greetingPrefix: 'Boa tarde! 🌤️'};
+  }
+  if (hour >= 18) {
+    return {periodKey: `${todayKey}:evening`, greetingPrefix: 'Boa noite! 🌙'};
+  }
+  // 00:00..05:59 stays in the same night window that started at 18:00 yesterday
+  const prevDate = new Date(Date.UTC(year, month - 1, day - 1));
+  const prevKey = `${prevDate.getUTCFullYear()}-${pad2(prevDate.getUTCMonth() + 1)}-${pad2(prevDate.getUTCDate())}`;
+  return {periodKey: `${prevKey}:evening`, greetingPrefix: 'Boa noite! 🌙'};
+}
+
+function applyFirstPeriodGreeting(rawMessage: string, nowDate = new Date()): {
+  message: string;
+  periodKeyToCommit: string | null;
+} {
+  const {periodKey, greetingPrefix} = getBrasiliaGreetingWindow(nowDate);
+  if (state.botConfig.lastGreetingPeriodKey === periodKey) {
+    return {message: rawMessage, periodKeyToCommit: null};
+  }
+  return {
+    message: `${greetingPrefix}\n\n${rawMessage}`,
+    periodKeyToCommit: periodKey,
+  };
+}
+
+function commitPeriodGreetingSent(periodKey: string | null): void {
+  if (!periodKey) return;
+  if (state.botConfig.lastGreetingPeriodKey === periodKey) return;
+  state.botConfig = {
+    ...state.botConfig,
+    lastGreetingPeriodKey: periodKey,
+  };
+  saveState(state);
+}
+
 const DEFAULT_ML_AFFILIATE_TAG =
   'matt_word=mh20241004134402&matt_tool=88747486&forceInApp=true';
 
@@ -1790,7 +1864,8 @@ async function dispatchSingleDealToWhatsappGroup(
   }
 
   // Always render using the latest saved "Modelo da Mensagem WhatsApp" from botConfig
-  const message = buildGroupDealMessage(effectiveDeal, groupName);
+  const baseMessage = buildGroupDealMessage(effectiveDeal, groupName);
+  const {message, periodKeyToCommit} = applyFirstPeriodGreeting(baseMessage);
   let status: GroupForwardEntry['status'] = 'ready_for_group';
   const hasDirectQrReady = isWhatsappDirectConnected() && Boolean(groupJid);
   let lastAttemptDetail = hasDirectQrReady
@@ -1808,6 +1883,7 @@ async function dispatchSingleDealToWhatsappGroup(
     if (directRes.ok) {
       status = 'webhook_sent';
       lastAttemptDetail = directRes.detail;
+      commitPeriodGreetingSent(periodKeyToCommit);
     } else {
       lastAttemptDetail = directRes.detail;
     }
@@ -1846,6 +1922,7 @@ async function dispatchSingleDealToWhatsappGroup(
       if (resp.ok) {
         status = 'webhook_sent';
         lastAttemptDetail = `Enviado automaticamente ao grupo (HTTP ${resp.status})`;
+        commitPeriodGreetingSent(periodKeyToCommit);
       } else {
         status = 'ready_for_group';
         lastAttemptDetail = `Webhook retornou HTTP ${resp.status} — disponível para envio manual`;
@@ -2557,13 +2634,15 @@ async function dispatchMirroredPromoToWhatsappGroup(opts: {
   const groupJid = String(state.botConfig.whatsappGroupJid || '').trim();
   const groupName = (state.botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027').trim();
   const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
+  const {message: messageToSend, periodKeyToCommit} = applyFirstPeriodGreeting(opts.message);
 
   if (isWhatsappDirectConnected() && groupJid) {
-    const directRes = await sendWhatsappDirectToGroup(groupJid, opts.message, {
+    const directRes = await sendWhatsappDirectToGroup(groupJid, messageToSend, {
       imageBuffer: opts.imageBuffer,
       imageMimetype: opts.imageMimetype,
     });
     if (directRes.ok) {
+      commitPeriodGreetingSent(periodKeyToCommit);
       updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
         status: 'sent',
         detail: directRes.withImage
@@ -2590,11 +2669,12 @@ async function dispatchMirroredPromoToWhatsappGroup(opts: {
           targetType: 'group',
           groupName,
           groupJid,
-          message: opts.message,
+          message: messageToSend,
           timestamp: new Date().toISOString(),
         }),
       });
       if (resp.ok) {
+        commitPeriodGreetingSent(periodKeyToCommit);
         updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
           status: 'sent',
           detail: `Enviado via Webhook (HTTP ${resp.status})`,
@@ -2860,7 +2940,8 @@ async function forwardCouponsToWhatsappGroup(options?: {
       return {ok: false, detail: 'Nenhum cupom ativo encontrado no momento.', couponsCount: 0};
     }
 
-    const message = await buildGroupCouponsDigestMessage(finalCoupons, groupName);
+    const baseMessage = await buildGroupCouponsDigestMessage(finalCoupons, groupName);
+    const {message, periodKeyToCommit} = applyFirstPeriodGreeting(baseMessage);
     let sentOk = false;
     let detail = '';
 
@@ -2900,6 +2981,7 @@ async function forwardCouponsToWhatsappGroup(options?: {
     const nowMs = Date.now();
     const intervalHours = Math.max(1, Number(state.botConfig.couponGroupIntervalHours) || 2);
     if (sentOk) {
+      commitPeriodGreetingSent(periodKeyToCommit);
       state.botConfig = {
         ...state.botConfig,
         lastCouponGroupSentAt: new Date(nowMs).toISOString(),
@@ -7054,21 +7136,28 @@ async function refreshStoreCoupons(): Promise<{
 pruneExpiredAndInvalidDeals(false);
 
 async function dispatchOptionalWebhook(webhookUrl: string, alert: AlertNotification): Promise<boolean> {
+  const {message: messageToSend, periodKeyToCommit} = applyFirstPeriodGreeting(alert.whatsappMessage);
   if (isWhatsappDirectConnected()) {
     const matchingProduct = state.products.find((p) => p.id === alert.productId);
     const matchingDeal = state.announcedDeals.find((d) => d.productId === alert.productId);
     const alertImageUrl = matchingDeal?.imageUrl || matchingProduct?.imageUrl || '';
     const groupJid = String(state.botConfig.whatsappGroupJid || '').trim();
     if (groupJid) {
-      const res = await sendWhatsappDirectToGroup(groupJid, alert.whatsappMessage, {
+      const res = await sendWhatsappDirectToGroup(groupJid, messageToSend, {
         imageUrl: alertImageUrl,
       });
-      if (res.ok) return true;
+      if (res.ok) {
+        commitPeriodGreetingSent(periodKeyToCommit);
+        return true;
+      }
     } else if (state.botConfig.whatsappPhone) {
-      const res = await sendWhatsappDirectToPhone(state.botConfig.whatsappPhone, alert.whatsappMessage, {
+      const res = await sendWhatsappDirectToPhone(state.botConfig.whatsappPhone, messageToSend, {
         imageUrl: alertImageUrl,
       });
-      if (res.ok) return true;
+      if (res.ok) {
+        commitPeriodGreetingSent(periodKeyToCommit);
+        return true;
+      }
     }
   }
   if (!webhookUrl.trim()) return false;
@@ -7082,7 +7171,7 @@ async function dispatchOptionalWebhook(webhookUrl: string, alert: AlertNotificat
         event: 'ofertaradar.alert',
         phone: state.botConfig.whatsappPhone,
         group: state.botConfig.whatsappGroupName,
-        message: alert.whatsappMessage,
+        message: messageToSend,
         product: alert.productName,
         store: alert.storeName,
         price: alert.newPrice,
@@ -7093,6 +7182,9 @@ async function dispatchOptionalWebhook(webhookUrl: string, alert: AlertNotificat
       signal: controller.signal,
     });
     clearTimeout(timer);
+    if (resp.ok) {
+      commitPeriodGreetingSent(periodKeyToCommit);
+    }
     return resp.ok;
   } catch {
     return false;
