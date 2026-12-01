@@ -159,6 +159,11 @@ export interface BotConfig {
   quietHoursEnd: string;
   autoDispatchWhatsApp: boolean;
   lastGreetingPeriodKey?: string;
+  telegramGroupEnabled?: boolean;
+  telegramBotToken?: string;
+  telegramBotTokenConfigured?: boolean;
+  telegramChatId?: string;
+  telegramGroupName?: string;
   telegramImportedCount: number;
   lastScanAt: string;
 }

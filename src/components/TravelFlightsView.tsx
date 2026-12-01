@@ -1339,6 +1339,9 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
                           ({result.passengers} {result.passengers === 1 ? 'adulto' : 'adultos'})
                           {diffFromLowest > 0 ? ` · +${formatBRL(diffFromLowest)}` : ''}
                         </p>
+                        <p className="text-[10px] text-zinc-400 dark:text-zinc-500 leading-snug">
+                          Tarifa dinâmica ao vivo. No site da cia, a 1ª etapa pode exibir só o trecho de ida ou classe Light/Full.
+                        </p>
                       </div>
                     </div>
 
@@ -1535,17 +1538,17 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
                               href={offer.rawUrl}
                               target="_blank"
                               rel="noopener noreferrer"
-                              title={`Abrir opções da ${offer.airlineName} no Google Voos com rota e datas preenchidas`}
+                              title={`Ver esta tarifa exata da ${offer.airlineName} no Google Voos com rota e datas preenchidas`}
                               className="min-h-[38px] px-3.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
                             >
-                              <span>Google Voos</span>
+                              <span>Ver tarifa no Google Voos</span>
                               <ExternalLink className="w-3 h-3" />
                             </a>
                             <a
                               href={avoidThirdParty ? offer.officialUrl : offer.affiliatePartnerUrl || offer.officialUrl}
                               target="_blank"
                               rel="noopener noreferrer"
-                              title={`Abrir tela de seleção de voos diretamente no site oficial da ${offer.airlineName}`}
+                              title={`Abrir busca com datas preenchidas no site oficial da ${offer.airlineName}`}
                               className={`min-h-[38px] px-4 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
                                 isBest
                                   ? 'bg-red-600 hover:bg-red-700 text-white'
@@ -1554,7 +1557,7 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
                             >
                               <span>
                                 {avoidThirdParty
-                                  ? `Escolher Voo (${offer.airlineCode})`
+                                  ? `Buscar na ${offer.airlineCode}`
                                   : 'Ver Pacote'}
                               </span>
                               <ExternalLink className="w-3.5 h-3.5" />

@@ -18,6 +18,7 @@ import {DEFAULT_WHATSAPP_TEMPLATE} from '../utils/affiliate.ts';
 import {formatBRL} from '../utils/format.ts';
 import {AdminWhatsAppDirectQrPanel} from './AdminWhatsAppDirectQrPanel.tsx';
 import {WhatsAppWebhookTutorialPanel} from './WhatsAppWebhookTutorialPanel.tsx';
+import {useAuth} from '../contexts/AuthContext.tsx';
 
 interface BotAutomationViewProps {
   botConfig: BotConfig;
@@ -128,6 +129,7 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   onTestPush,
   onImportTelegram,
 }) => {
+  const {getAdminAuthHeaders} = useAuth();
   const [phone, setPhone] = useState(botConfig.whatsappPhone);
   const [groupName, setGroupName] = useState(botConfig.whatsappGroupName);
   const [webhookUrl, setWebhookUrl] = useState(botConfig.whatsappWebhookUrl);
@@ -135,6 +137,25 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   const [scanInterval, setScanInterval] = useState(String(botConfig.scanIntervalSec));
   const [autoDispatchWA, setAutoDispatchWA] = useState(botConfig.autoDispatchWhatsApp);
   const [queueRemainingSec, setQueueRemainingSec] = useState<number | null>(null);
+
+  // Telegram Group/Channel auto-dispatch config (receives same offers as WhatsApp)
+  const [tgGroupEnabled, setTgGroupEnabled] = useState(Boolean(botConfig.telegramGroupEnabled));
+  const [tgBotTokenInput, setTgBotTokenInput] = useState('');
+  const [tgChatId, setTgChatId] = useState(botConfig.telegramChatId || '');
+  const [tgGroupName, setTgGroupName] = useState(botConfig.telegramGroupName || '');
+  const [savingTgGroup, setSavingTgGroup] = useState(false);
+  const [testingTgGroup, setTestingTgGroup] = useState(false);
+  const [tgGroupFeedback, setTgGroupFeedback] = useState<{ok: boolean; text: string} | null>(null);
+
+  useEffect(() => {
+    setTgGroupEnabled(Boolean(botConfig.telegramGroupEnabled));
+    setTgChatId(botConfig.telegramChatId || '');
+    setTgGroupName(botConfig.telegramGroupName || '');
+  }, [
+    botConfig.telegramGroupEnabled,
+    botConfig.telegramChatId,
+    botConfig.telegramGroupName,
+  ]);
 
   useEffect(() => {
     if (botConfig.whatsappTemplate) {
@@ -240,6 +261,87 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
       window.setTimeout(() => setSavedBanner(false), 2400);
     } finally {
       setSavingConfig(false);
+    }
+  };
+
+  const handleSaveTelegramGroup = async (clearToken = false) => {
+    setSavingTgGroup(true);
+    setTgGroupFeedback(null);
+    try {
+      const headers = await getAdminAuthHeaders();
+      const payload: Record<string, unknown> = {
+        telegramGroupEnabled: tgGroupEnabled,
+        telegramChatId: tgChatId.trim(),
+        telegramGroupName: tgGroupName.trim(),
+      };
+      if (clearToken) {
+        payload.clearTelegramBotToken = true;
+      } else if (tgBotTokenInput.trim()) {
+        payload.telegramBotToken = tgBotTokenInput.trim();
+      }
+      const resp = await fetch('/api/bot/config', {
+        method: 'PATCH',
+        headers: {'Content-Type': 'application/json', ...headers},
+        body: JSON.stringify(payload),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {error?: string};
+      if (!resp.ok) {
+        setTgGroupFeedback({
+          ok: false,
+          text: data.error || 'Não foi possível salvar a configuração do Telegram.',
+        });
+        return;
+      }
+      setTgBotTokenInput('');
+      setTgGroupFeedback({
+        ok: true,
+        text: clearToken
+          ? 'Token do bot do Telegram removido com segurança.'
+          : 'Configuração do grupo/canal do Telegram salva com sucesso!',
+      });
+    } catch {
+      setTgGroupFeedback({
+        ok: false,
+        text: 'Erro de conexão ao salvar o grupo do Telegram.',
+      });
+    } finally {
+      setSavingTgGroup(false);
+    }
+  };
+
+  const handleTestTelegramGroup = async () => {
+    setTestingTgGroup(true);
+    setTgGroupFeedback(null);
+    try {
+      const headers = await getAdminAuthHeaders();
+      const resp = await fetch('/api/admin/telegram-group/test', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', ...headers},
+        body: JSON.stringify({
+          botToken: tgBotTokenInput.trim() || undefined,
+          chatId: tgChatId.trim() || undefined,
+          groupName: tgGroupName.trim() || undefined,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        detail?: string;
+        error?: string;
+      };
+      setTgGroupFeedback({
+        ok: Boolean(resp.ok && data.ok),
+        text:
+          data.detail ||
+          data.error ||
+          (resp.ok ? 'Mensagem de teste enviada no Telegram!' : 'Falha ao enviar teste no Telegram.'),
+      });
+    } catch {
+      setTgGroupFeedback({
+        ok: false,
+        text: 'Erro de conexão ao testar envio no Telegram.',
+      });
+    } finally {
+      setTestingTgGroup(false);
     }
   };
 
@@ -775,6 +877,132 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
           </div>
         </section>
       </form>
+
+      {/* Telegram Group / Channel Auto-Dispatch (Same Offers as WhatsApp) */}
+      <section className="rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 p-5 sm:p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-zinc-950 dark:text-white flex items-center gap-2">
+              <Send className="w-4 h-4 text-amber-600 dark:text-yellow-400" />
+              Grupo / Canal do Telegram (Mesmas Ofertas do WhatsApp)
+            </h2>
+            <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400 max-w-2xl">
+              Envie automaticamente as mesmas ofertas, cupons, espelhamentos e saudações disparados no WhatsApp para o seu grupo ou canal do Telegram — com foto, preço e seus links de afiliado.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={testingTgGroup}
+              onClick={() => void handleTestTelegramGroup()}
+              className="min-h-[38px] px-3.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 whitespace-nowrap disabled:opacity-50"
+            >
+              {testingTgGroup ? 'Testando...' : 'Testar Envio no Telegram'}
+            </button>
+            <button
+              type="button"
+              disabled={savingTgGroup}
+              onClick={() => void handleSaveTelegramGroup(false)}
+              className="min-h-[38px] px-4 rounded-xl bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 whitespace-nowrap disabled:opacity-50"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>{savingTgGroup ? 'Salvando...' : 'Salvar Telegram'}</span>
+            </button>
+          </div>
+        </div>
+
+        <label className="flex items-center gap-2.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={tgGroupEnabled}
+            onChange={(e) => setTgGroupEnabled(e.target.checked)}
+            className="rounded border-zinc-300 text-red-600 focus:ring-red-600"
+          />
+          <span>Ativar envio automático das mesmas ofertas do WhatsApp no grupo/canal do Telegram</span>
+        </label>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div>
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                Token do Bot (@BotFather)
+              </label>
+              {botConfig.telegramBotTokenConfigured && (
+                <button
+                  type="button"
+                  disabled={savingTgGroup}
+                  onClick={() => void handleSaveTelegramGroup(true)}
+                  className="text-[11px] font-medium text-red-600 dark:text-red-400 hover:underline"
+                >
+                  Remover token
+                </button>
+              )}
+            </div>
+            <input
+              type="password"
+              autoComplete="off"
+              value={tgBotTokenInput}
+              onChange={(e) => setTgBotTokenInput(e.target.value)}
+              placeholder={
+                botConfig.telegramBotTokenConfigured
+                  ? 'Token salvo no servidor (preencha para trocar)'
+                  : '123456789:AAH...'
+              }
+              className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs font-mono text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
+            />
+            {botConfig.telegramBotTokenConfigured && (
+              <p className="mt-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                Token salvo com segurança no servidor.
+              </p>
+            )}
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+              ID do Grupo ou @usuario do Canal
+            </label>
+            <input
+              type="text"
+              value={tgChatId}
+              onChange={(e) => setTgChatId(e.target.value)}
+              placeholder="Ex: -1001234567890 ou @megaachados027"
+              className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs font-mono text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+              Nome do Grupo / Canal (opcional)
+            </label>
+            <input
+              type="text"
+              value={tgGroupName}
+              onChange={(e) => setTgGroupName(e.target.value)}
+              placeholder="Ex: Mega Achados 027 Telegram"
+              className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
+            />
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#0B0C10] p-3 text-[11px] text-zinc-600 dark:text-zinc-400 leading-relaxed">
+          <strong className="text-zinc-900 dark:text-zinc-200">Como configurar em 3 passos:</strong>{' '}
+          1) Crie seu bot no <strong>@BotFather</strong> no Telegram e copie o token acima.{' '}
+          2) Adicione o bot como <strong>Administrador</strong> do seu grupo ou canal com permissão para publicar mensagens.{' '}
+          3) Informe o <strong>@canal</strong> (para canais públicos) ou o ID numérico (ex: <code className="font-mono">-100...</code>, obtido via @userinfobot ou @RawDataBot) e clique em <strong>Salvar Telegram</strong> e <strong>Testar Envio</strong>.
+        </div>
+
+        {tgGroupFeedback && (
+          <p
+            className={`text-xs font-medium ${
+              tgGroupFeedback.ok
+                ? 'text-emerald-700 dark:text-emerald-400'
+                : 'text-red-600 dark:text-red-400'
+            }`}
+          >
+            {tgGroupFeedback.text}
+          </p>
+        )}
+      </section>
 
       {/* Telegram Bot Migration Assistant */}
       <section className="rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 p-5 sm:p-6">
