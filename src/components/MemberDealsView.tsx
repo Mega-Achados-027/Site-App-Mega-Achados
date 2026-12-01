@@ -1,4 +1,4 @@
-import React, {useEffect, useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   Bell,
   BellRing,
@@ -18,6 +18,7 @@ import {
   Ticket,
   Truck,
   X,
+  XCircle,
 } from 'lucide-react';
 import type {
   AnnouncedDeal,
@@ -136,8 +137,23 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
   const [copiedDealId, setCopiedDealId] = useState<string | null>(null);
   const [copiedStoreCouponKey, setCopiedStoreCouponKey] = useState<string | null>(null);
   const [verifyingCouponDealId, setVerifyingCouponDealId] = useState<string | null>(null);
+  const [expiredCouponByDealId, setExpiredCouponByDealId] = useState<
+    Record<string, {code: string; detail: string; fading: boolean}>
+  >({});
   const [searchFeedback, setSearchFeedback] = useState<string | null>(null);
+  const [feedbackTone, setFeedbackTone] = useState<'info' | 'expired'>('info');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const couponTimersRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    const activeTimers = couponTimersRef.current;
+    return () => {
+      for (const id of activeTimers) {
+        window.clearTimeout(id);
+      }
+      activeTimers.clear();
+    };
+  }, []);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30000);
@@ -210,11 +226,47 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
 
   const handleReportBrokenDealCoupon = async (deal: AnnouncedDeal) => {
     if (!onVerifyDealCoupon || !deal.couponCode) return;
+    const reportedCode = deal.couponCode;
     setVerifyingCouponDealId(deal.id);
     try {
       const result = await onVerifyDealCoupon(deal.id, true);
+      if (!result.valid) {
+        setExpiredCouponByDealId((prev) => ({
+          ...prev,
+          [deal.id]: {
+            code: result.removedCoupon || reportedCode,
+            detail: result.detail,
+            fading: false,
+          },
+        }));
+        const fadeTimer = window.setTimeout(() => {
+          couponTimersRef.current.delete(fadeTimer);
+          setExpiredCouponByDealId((prev) => {
+            const entry = prev[deal.id];
+            if (!entry) return prev;
+            return {...prev, [deal.id]: {...entry, fading: true}};
+          });
+        }, 3000);
+        couponTimersRef.current.add(fadeTimer);
+
+        const removeTimer = window.setTimeout(() => {
+          couponTimersRef.current.delete(removeTimer);
+          setExpiredCouponByDealId((prev) => {
+            if (!(deal.id in prev)) return prev;
+            const next = {...prev};
+            delete next[deal.id];
+            return next;
+          });
+        }, 3400);
+        couponTimersRef.current.add(removeTimer);
+
+        setFeedbackTone('expired');
+      } else {
+        setFeedbackTone('info');
+      }
       setSearchFeedback(result.detail);
     } catch {
+      setFeedbackTone('info');
       setSearchFeedback('Não foi possível verificar o status desse cupom agora.');
     } finally {
       setVerifyingCouponDealId((prev) => (prev === deal.id ? null : prev));
@@ -257,6 +309,7 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
 
   const runManualDealSearch = async (opts?: {query?: string; category?: string}) => {
     setSearching(true);
+    setFeedbackTone('info');
     setSearchFeedback(null);
     const effectiveQuery = opts?.query !== undefined ? opts.query : searchQuery;
     const effectiveCategory = opts?.category !== undefined ? opts.category : categoryFilter;
@@ -463,9 +516,31 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
       </form>
 
       {searchFeedback && (
-        <div className="rounded-xl bg-amber-50 dark:bg-yellow-400/10 border border-amber-300 dark:border-yellow-400/40 px-4 py-3 text-xs font-medium text-amber-900 dark:text-yellow-300 flex items-center gap-2">
-          <ShieldCheck className="w-4 h-4 shrink-0" />
-          <span>{searchFeedback}</span>
+        <div
+          role="status"
+          aria-live="polite"
+          className={`rounded-xl border px-4 py-3 text-xs font-medium flex items-center justify-between gap-3 ${
+            feedbackTone === 'expired'
+              ? 'bg-red-50 dark:bg-red-950/35 border-red-300 dark:border-red-500/45 text-red-800 dark:text-red-200'
+              : 'bg-amber-50 dark:bg-yellow-400/10 border-amber-300 dark:border-yellow-400/40 text-amber-900 dark:text-yellow-300'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            {feedbackTone === 'expired' ? (
+              <XCircle className="w-4 h-4 shrink-0 text-red-600 dark:text-red-400" />
+            ) : (
+              <ShieldCheck className="w-4 h-4 shrink-0" />
+            )}
+            <span>{searchFeedback}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSearchFeedback(null)}
+            aria-label="Fechar aviso"
+            className="p-1 rounded-lg opacity-75 hover:opacity-100 transition-opacity shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
@@ -982,6 +1057,30 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
 
                 {/* Product-Specific Coupon & Action Footer */}
                 <div className="px-5 pb-5 pt-2 space-y-2.5">
+                  {!deal.couponCode && expiredCouponByDealId[deal.id] && (
+                    <div
+                      role="status"
+                      className={`rounded-xl border border-dashed border-red-400/75 dark:border-red-500/50 bg-red-50/85 dark:bg-red-950/35 p-3 space-y-1.5 transition-all duration-300 ${
+                        expiredCouponByDealId[deal.id].fading
+                          ? 'opacity-0 scale-[0.98]'
+                          : 'opacity-100 scale-100'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="inline-flex items-center gap-1.5 font-bold text-red-700 dark:text-red-300">
+                          <XCircle className="w-3.5 h-3.5 shrink-0" />
+                          <span>Cupom expirado</span>
+                        </span>
+                        <span className="font-mono-num text-[11px] font-bold text-red-700/80 dark:text-red-300/80 line-through">
+                          {expiredCouponByDealId[deal.id].code}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-red-700/90 dark:text-red-200/90 leading-snug">
+                        Removido automaticamente desta oferta ativa.
+                      </p>
+                    </div>
+                  )}
+
                   {deal.couponCode && (
                     <div className="rounded-xl border border-dashed border-amber-500/70 dark:border-yellow-400/55 bg-amber-50/70 dark:bg-yellow-400/[0.07] p-3 space-y-2">
                       <div className="flex items-center justify-between gap-2 text-[11px]">

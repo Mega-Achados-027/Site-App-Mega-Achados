@@ -7176,9 +7176,16 @@ let isRefreshingCoupons = false;
 async function refreshStoreCoupons(): Promise<{
   coupons: StoreCoupon[];
   couponMeta: CouponSyncMeta;
+  removedExpired: Array<{id: string; code: string; storeName: string}>;
+  affectedDealsCount: number;
 }> {
   if (isRefreshingCoupons) {
-    return {coupons: state.coupons, couponMeta: state.couponMeta};
+    return {
+      coupons: state.coupons,
+      couponMeta: state.couponMeta,
+      removedExpired: [],
+      affectedDealsCount: 0,
+    };
   }
   isRefreshingCoupons = true;
 
@@ -7299,17 +7306,220 @@ async function refreshStoreCoupons(): Promise<{
 
     // 3. Do NOT inject unverified placeholder coupons onto real stores/products;
     // keep only real live-verified active coupons so users never get non-working codes.
-    state.coupons = finalCoupons.filter(
+    const previousCoupons = state.coupons;
+    const nextCoupons = finalCoupons.filter(
       (c) => c.active && !deadCouponKeys.has(`${c.storeId}:${c.code.trim().toUpperCase()}`),
     );
+    const nextCouponKeySet = new Set(
+      nextCoupons.map((c) => `${c.storeId}:${c.code.trim().toUpperCase()}`),
+    );
+
+    const removedExpiredCoupons = previousCoupons
+      .filter((prev) => {
+        const key = `${prev.storeId}:${prev.code.trim().toUpperCase()}`;
+        return prev.active && !nextCouponKeySet.has(key);
+      })
+      .map((c) => ({id: c.id, code: c.code, storeName: c.storeName, storeId: c.storeId}));
+
+    state.coupons = nextCoupons;
     state.couponMeta = buildCouponMeta(state.stores, nowMs, false);
+
+    // Automatically remove any expired store coupons from currently active deals
+    let strippedFromDealsCount = 0;
+    if (removedExpiredCoupons.length > 0) {
+      const removedKeySet = new Set(
+        removedExpiredCoupons.map((c) => `${c.storeId}:${c.code.trim().toUpperCase()}`),
+      );
+      const nowIso = new Date(nowMs).toISOString();
+      state.announcedDeals = state.announcedDeals.map((deal) => {
+        if (!deal.couponCode || deal.couponIsPageActivation) return deal;
+        const dealKey = `${deal.storeId}:${deal.couponCode.trim().toUpperCase()}`;
+        if (!removedKeySet.has(dealKey)) return deal;
+        strippedFromDealsCount += 1;
+        return {
+          ...deal,
+          couponCode: undefined,
+          couponLabel: undefined,
+          couponRule: undefined,
+          couponIsPageActivation: undefined,
+          lastVerifiedAt: nowIso,
+        };
+      });
+    }
+
     pruneExpiredAndInvalidDeals(true);
     saveState(state);
     broadcast('coupons:synced', {coupons: state.coupons, couponMeta: state.couponMeta});
-    return {coupons: state.coupons, couponMeta: state.couponMeta};
+    if (strippedFromDealsCount > 0) {
+      broadcast('announcedDeals:synced', state.announcedDeals);
+    }
+    return {
+      coupons: state.coupons,
+      couponMeta: state.couponMeta,
+      removedExpired: removedExpiredCoupons.map(({id, code, storeName}) => ({id, code, storeName})),
+      affectedDealsCount: strippedFromDealsCount,
+    };
   } finally {
     isRefreshingCoupons = false;
   }
+}
+
+function stripExpiredCouponFromActiveDeals(storeId: string, normalizedCode: string): number {
+  let affected = 0;
+  const nowIso = new Date().toISOString();
+  state.announcedDeals = state.announcedDeals.map((deal) => {
+    if (!deal.couponCode || deal.couponIsPageActivation) return deal;
+    if (
+      deal.storeId === storeId &&
+      deal.couponCode.trim().toUpperCase() === normalizedCode
+    ) {
+      affected += 1;
+      return {
+        ...deal,
+        couponCode: undefined,
+        couponLabel: undefined,
+        couponRule: undefined,
+        couponIsPageActivation: undefined,
+        lastVerifiedAt: nowIso,
+      };
+    }
+    return deal;
+  });
+  return affected;
+}
+
+async function verifyOrInvalidateStoreCoupon(
+  couponId: string,
+  reportInvalid = false,
+): Promise<{
+  ok: boolean;
+  valid: boolean;
+  status: 'valid' | 'expired';
+  couponId: string;
+  code?: string;
+  storeName?: string;
+  affectedDealsCount: number;
+  detail: string;
+  coupons: StoreCoupon[];
+  couponMeta: CouponSyncMeta;
+}> {
+  const cleanId = String(couponId || '').trim().slice(0, 160);
+  const idx = state.coupons.findIndex((c) => c.id === cleanId);
+  if (idx === -1) {
+    return {
+      ok: true,
+      valid: false,
+      status: 'expired',
+      couponId: cleanId,
+      affectedDealsCount: 0,
+      detail: 'Este cupom já expirou e foi removido da lista de ofertas ativas.',
+      coupons: state.coupons,
+      couponMeta: state.couponMeta,
+    };
+  }
+
+  const coupon = state.coupons[idx];
+  const normalizedCode = coupon.code.trim().toUpperCase();
+  const deadKey = `${coupon.storeId}:${normalizedCode}`;
+  let stillValid = !reportInvalid && !deadCouponKeys.has(deadKey);
+  let reason = `Cupom ${coupon.code} (${coupon.storeName}) verificado ao vivo e continua ativo.`;
+
+  if (stillValid) {
+    if (isCouponTextExpired(`${coupon.title} ${coupon.description} ${coupon.minPurchaseLabel}`)) {
+      stillValid = false;
+      reason = `Cupom ${coupon.code} (${coupon.storeName}) está com validade encerrada.`;
+    }
+  }
+
+  if (stillValid) {
+    const store = state.stores.find((s) => s.id === coupon.storeId && s.active);
+    if (!store) {
+      stillValid = false;
+      reason = `A loja ${coupon.storeName} não está mais ativa; cupom ${coupon.code} removido.`;
+    } else {
+      try {
+        const nowMs = Date.now();
+        const liveCoupons = await fetchLivePromobitCouponsForStore(
+          store,
+          new Date(nowMs).toISOString(),
+          new Date(nowMs + COUPON_REFRESH_INTERVAL_MS).toISOString(),
+        );
+        if (liveCoupons.length > 0) {
+          const foundLive = liveCoupons.some(
+            (lc) => lc.code.trim().toUpperCase() === normalizedCode,
+          );
+          if (!foundLive) {
+            stillValid = false;
+            reason = `Cupom ${coupon.code} (${coupon.storeName}) não consta mais como ativo na loja e foi marcado como expirado.`;
+          }
+        }
+      } catch {
+        // Keep current status on transient network failure unless user reported it invalid
+      }
+    }
+  }
+
+  if (!stillValid || reportInvalid) {
+    deadCouponKeys.add(deadKey);
+    while (deadCouponKeys.size > 500) {
+      const oldest = deadCouponKeys.values().next().value;
+      if (oldest === undefined) break;
+      deadCouponKeys.delete(oldest);
+    }
+
+    state.coupons = state.coupons.filter(
+      (c) => !(c.id === coupon.id || (c.storeId === coupon.storeId && c.code.trim().toUpperCase() === normalizedCode)),
+    );
+    const affectedDealsCount = stripExpiredCouponFromActiveDeals(coupon.storeId, normalizedCode);
+
+    saveState(state);
+    broadcast('coupons:synced', {coupons: state.coupons, couponMeta: state.couponMeta});
+    if (affectedDealsCount > 0) {
+      broadcast('announcedDeals:synced', state.announcedDeals);
+    }
+
+    const baseMsg = reportInvalid
+      ? `Cupom ${coupon.code} (${coupon.storeName}) marcado como expirado/inválido e removido da lista ativa`
+      : reason.replace(/\.$/, '');
+    const fullDetail =
+      affectedDealsCount > 0
+        ? `${baseMsg} e de ${affectedDealsCount} ${affectedDealsCount === 1 ? 'oferta ativa' : 'ofertas ativas'}.`
+        : `${baseMsg}.`;
+
+    return {
+      ok: true,
+      valid: false,
+      status: 'expired',
+      couponId: coupon.id,
+      code: coupon.code,
+      storeName: coupon.storeName,
+      affectedDealsCount,
+      detail: fullDetail,
+      coupons: state.coupons,
+      couponMeta: state.couponMeta,
+    };
+  }
+
+  const verifiedAt = new Date().toISOString();
+  state.coupons[idx] = {
+    ...coupon,
+    verifiedAt,
+  };
+  saveState(state);
+  broadcast('coupons:synced', {coupons: state.coupons, couponMeta: state.couponMeta});
+
+  return {
+    ok: true,
+    valid: true,
+    status: 'valid',
+    couponId: coupon.id,
+    code: coupon.code,
+    storeName: coupon.storeName,
+    affectedDealsCount: 0,
+    detail: reason,
+    coupons: state.coupons,
+    couponMeta: state.couponMeta,
+  };
 }
 
 async function verifyOrCleanDealCoupon(
@@ -8731,7 +8941,20 @@ async function startServer() {
       ok: true,
       coupons: result.coupons,
       couponMeta: result.couponMeta,
+      removedExpired: result.removedExpired,
+      affectedDealsCount: result.affectedDealsCount,
     });
+  });
+
+  app.post('/api/coupons/:id/verify', async (req, res) => {
+    const couponId = String(req.params.id || '').trim();
+    if (!couponId || couponId.length > 160) {
+      res.status(400).json({ok: false, error: 'Identificador de cupom inválido.'});
+      return;
+    }
+    const reportInvalid = req.body?.reportInvalid === true;
+    const result = await verifyOrInvalidateStoreCoupon(couponId, reportInvalid);
+    res.json(result);
   });
 
   app.post('/api/products', (req, res) => {

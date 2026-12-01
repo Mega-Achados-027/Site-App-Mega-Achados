@@ -31,6 +31,8 @@ import type {
   ActiveTab,
   AlertNotification,
   BotConfig,
+  CouponRefreshResult,
+  CouponVerificationResult,
   LiveProductStoreSearchResult,
   MonitoredProduct,
   StoreConfig,
@@ -261,8 +263,31 @@ export default function App() {
     return (await resp.json()) as LiveProductStoreSearchResult;
   };
 
-  const handleRefreshCoupons = async () => {
-    await fetch('/api/coupons/refresh', {method: 'POST'});
+  const handleRefreshCoupons = async (): Promise<CouponRefreshResult> => {
+    const resp = await fetch('/api/coupons/refresh', {method: 'POST'});
+    if (!resp.ok) {
+      throw new Error('Não foi possível renovar os cupons agora.');
+    }
+    const data = (await resp.json().catch(() => ({}))) as CouponRefreshResult;
+    return {
+      removedExpired: Array.isArray(data.removedExpired) ? data.removedExpired : [],
+      affectedDealsCount: Number(data.affectedDealsCount || 0),
+    };
+  };
+
+  const handleVerifyStoreCoupon = async (
+    couponId: string,
+    reportInvalid = false,
+  ): Promise<CouponVerificationResult> => {
+    const resp = await fetch(`/api/coupons/${encodeURIComponent(couponId)}/verify`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({reportInvalid}),
+    });
+    if (!resp.ok) {
+      throw new Error('Não foi possível verificar a validade deste cupom agora.');
+    }
+    return (await resp.json()) as CouponVerificationResult;
   };
 
   const handleVerifyDealCoupon = async (
@@ -655,6 +680,7 @@ export default function App() {
                   stores={stores}
                   couponMeta={couponMeta}
                   onRefreshCoupons={handleRefreshCoupons}
+                  onVerifyCoupon={handleVerifyStoreCoupon}
                 />
               )}
               {memberTab === 'travel' && botConfig && (
@@ -1269,6 +1295,7 @@ export default function App() {
                   stores={stores}
                   couponMeta={couponMeta}
                   onRefreshCoupons={handleRefreshCoupons}
+                  onVerifyCoupon={handleVerifyStoreCoupon}
                 />
               )}
 

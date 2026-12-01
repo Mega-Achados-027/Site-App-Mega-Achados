@@ -240,6 +240,22 @@ export interface CouponSyncMeta {
   verifiedStoresCount: number;
 }
 
+export interface CouponVerificationResult {
+  ok: boolean;
+  valid: boolean;
+  status: 'valid' | 'expired';
+  couponId: string;
+  code?: string;
+  storeName?: string;
+  affectedDealsCount: number;
+  detail: string;
+}
+
+export interface CouponRefreshResult {
+  removedExpired?: Array<{id: string; code: string; storeName: string}>;
+  affectedDealsCount?: number;
+}
+
 export interface DealFeedMeta {
   lastPublishedAt: string;
   nextPublishAt: string;
