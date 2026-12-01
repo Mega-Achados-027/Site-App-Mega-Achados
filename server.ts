@@ -129,6 +129,100 @@ function buildDealFeedMeta(nowMs: number, isPublishing = false): DealFeedMeta {
   };
 }
 
+const ALL_WEEK_DAYS = [0, 1, 2, 3, 4, 5, 6];
+const BOT_SCHEDULE_TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+const WEEKDAY_SHORT_TO_INDEX: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+function sanitizeBotScheduleTime(raw: unknown, fallback: string): string {
+  const str = typeof raw === 'string' ? raw.trim() : '';
+  return BOT_SCHEDULE_TIME_RE.test(str) ? str : fallback;
+}
+
+function sanitizeBotScheduleDays(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return [...ALL_WEEK_DAYS];
+  const unique = new Set<number>();
+  for (const item of raw) {
+    const n = Number(item);
+    if (Number.isInteger(n) && n >= 0 && n <= 6) {
+      unique.add(n);
+    }
+  }
+  return unique.size > 0 ? Array.from(unique).sort((a, b) => a - b) : [...ALL_WEEK_DAYS];
+}
+
+function parseTimeToMinutes(hhmm: string): number {
+  const match = BOT_SCHEDULE_TIME_RE.exec(hhmm);
+  if (!match) return 0;
+  return Number(match[1]) * 60 + Number(match[2]);
+}
+
+function getBrasiliaDayAndMinutes(nowDate = new Date()): {dayOfWeek: number; minutesOfDay: number} {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Sao_Paulo',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(nowDate);
+    const weekdayPart = parts.find((p) => p.type === 'weekday')?.value || '';
+    const hourRaw = Number(parts.find((p) => p.type === 'hour')?.value || 0);
+    const minuteRaw = Number(parts.find((p) => p.type === 'minute')?.value || 0);
+    const hour = hourRaw === 24 ? 0 : hourRaw;
+    const dayOfWeek =
+      WEEKDAY_SHORT_TO_INDEX[weekdayPart] !== undefined
+        ? WEEKDAY_SHORT_TO_INDEX[weekdayPart]
+        : nowDate.getDay();
+    return {dayOfWeek, minutesOfDay: hour * 60 + minuteRaw};
+  } catch {
+    return {
+      dayOfWeek: nowDate.getDay(),
+      minutesOfDay: nowDate.getHours() * 60 + nowDate.getMinutes(),
+    };
+  }
+}
+
+function isWithinBotSchedule(config: BotConfig, nowDate = new Date()): boolean {
+  if (!config || config.botScheduleMode !== 'custom') {
+    return true;
+  }
+
+  const allowedDays = sanitizeBotScheduleDays(config.botScheduleDays);
+  const startStr = sanitizeBotScheduleTime(config.botScheduleStart, '08:00');
+  const endStr = sanitizeBotScheduleTime(config.botScheduleEnd, '22:00');
+  const startMin = parseTimeToMinutes(startStr);
+  const endMin = parseTimeToMinutes(endStr);
+
+  const {dayOfWeek, minutesOfDay} = getBrasiliaDayAndMinutes(nowDate);
+
+  // Same start and end means full 24h on the selected weekdays
+  if (startMin === endMin) {
+    return allowedDays.includes(dayOfWeek);
+  }
+
+  if (startMin < endMin) {
+    return allowedDays.includes(dayOfWeek) && minutesOfDay >= startMin && minutesOfDay < endMin;
+  }
+
+  // Overnight window (e.g. 22:00 -> 06:00): after start belongs to today; before end belongs to yesterday's shift
+  if (minutesOfDay >= startMin) {
+    return allowedDays.includes(dayOfWeek);
+  }
+  if (minutesOfDay < endMin) {
+    const prevDay = (dayOfWeek + 6) % 7;
+    return allowedDays.includes(prevDay);
+  }
+  return false;
+}
+
 const DEFAULT_ML_AFFILIATE_TAG =
   'matt_word=mh20241004134402&matt_tool=88747486&forceInApp=true';
 
@@ -954,6 +1048,10 @@ function createInitialState(): AppStateSnapshot {
     pushMinDiscount: 8,
     quietHoursStart: '23:00',
     quietHoursEnd: '07:00',
+    botScheduleMode: '24h',
+    botScheduleStart: '08:00',
+    botScheduleEnd: '22:00',
+    botScheduleDays: [...ALL_WEEK_DAYS],
     autoDispatchWhatsApp: true,
     telegramImportedCount: 0,
     lastScanAt: nowIso,
@@ -1432,6 +1530,10 @@ function loadState(): AppStateSnapshot {
             rawBotConfig.whatsappGroupMirror,
             rawBotConfig.whatsappGroupJid || '',
           ),
+          botScheduleMode: rawBotConfig.botScheduleMode === 'custom' ? 'custom' : '24h',
+          botScheduleStart: sanitizeBotScheduleTime(rawBotConfig.botScheduleStart, '08:00'),
+          botScheduleEnd: sanitizeBotScheduleTime(rawBotConfig.botScheduleEnd, '22:00'),
+          botScheduleDays: sanitizeBotScheduleDays(rawBotConfig.botScheduleDays),
         };
 
         const groupForwardLog: GroupForwardEntry[] = Array.isArray(parsed.groupForwardLog)
@@ -1799,6 +1901,7 @@ async function runWhatsappGroupQueueWorker(): Promise<void> {
   // Single-worker lock: never run two queues concurrently
   if (isWhatsappQueueWorkerRunning) return;
   if (whatsappGroupQueue.length === 0) return;
+  if (!state.botConfig.enabled || !isWithinBotSchedule(state.botConfig)) return;
 
   isWhatsappQueueWorkerRunning = true;
   whatsappQueueStatus = {
@@ -1810,6 +1913,9 @@ async function runWhatsappGroupQueueWorker(): Promise<void> {
 
   try {
     while (whatsappGroupQueue.length > 0) {
+      if (!state.botConfig.enabled || !isWithinBotSchedule(state.botConfig)) {
+        break;
+      }
       // Enforce anti-ban random cooldown even if a new scan arrives shortly after the previous queue finished
       const elapsedSinceLastMs =
         lastWhatsappQueueDispatchMs > 0 ? Date.now() - lastWhatsappQueueDispatchMs : Infinity;
@@ -2574,6 +2680,9 @@ function enqueueMirroredPromoMessage(opts: {
 async function handleIncomingGroupMessageForMirror(
   msg: IncomingWhatsappGroupMessage,
 ): Promise<void> {
+  if (!state.botConfig.enabled || !isWithinBotSchedule(state.botConfig)) {
+    return;
+  }
   const cfg = state.botConfig.whatsappGroupMirror || DEFAULT_WHATSAPP_GROUP_MIRROR_CONFIG;
   if (!cfg.enabled || !Array.isArray(cfg.sourceGroups) || cfg.sourceGroups.length === 0) {
     return;
@@ -8989,6 +9098,30 @@ async function startServer() {
           : state.botConfig.quietHoursStart,
       quietHoursEnd:
         typeof body.quietHoursEnd === 'string' ? body.quietHoursEnd : state.botConfig.quietHoursEnd,
+      botScheduleMode:
+        body.botScheduleMode === 'custom'
+          ? 'custom'
+          : body.botScheduleMode === '24h'
+            ? '24h'
+            : state.botConfig.botScheduleMode || '24h',
+      botScheduleStart:
+        body.botScheduleStart !== undefined
+          ? sanitizeBotScheduleTime(
+              body.botScheduleStart,
+              state.botConfig.botScheduleStart || '08:00',
+            )
+          : state.botConfig.botScheduleStart || '08:00',
+      botScheduleEnd:
+        body.botScheduleEnd !== undefined
+          ? sanitizeBotScheduleTime(
+              body.botScheduleEnd,
+              state.botConfig.botScheduleEnd || '22:00',
+            )
+          : state.botConfig.botScheduleEnd || '22:00',
+      botScheduleDays:
+        body.botScheduleDays !== undefined
+          ? sanitizeBotScheduleDays(body.botScheduleDays)
+          : sanitizeBotScheduleDays(state.botConfig.botScheduleDays),
       autoDispatchWhatsApp:
         typeof body.autoDispatchWhatsApp === 'boolean'
           ? body.autoDispatchWhatsApp
@@ -8997,6 +9130,14 @@ async function startServer() {
 
     saveState(state);
     broadcast('bot:updated', state.botConfig);
+    if (
+      state.botConfig.enabled &&
+      isWithinBotSchedule(state.botConfig) &&
+      whatsappGroupQueue.length > 0 &&
+      !isWhatsappQueueWorkerRunning
+    ) {
+      void runWhatsappGroupQueueWorker();
+    }
     res.json(state.botConfig);
   });
 
@@ -11428,11 +11569,18 @@ async function startServer() {
     // 1. Always enforce 3-hour deal TTL & active discount verification
     pruneExpiredAndInvalidDeals(true);
 
+    const botActiveNow = state.botConfig.enabled && isWithinBotSchedule(state.botConfig);
+
+    // 1b. Resume any queued WhatsApp dispatches as soon as we enter the active schedule window
+    if (botActiveNow && whatsappGroupQueue.length > 0 && !isWhatsappQueueWorkerRunning) {
+      void runWhatsappGroupQueueWorker();
+    }
+
     // 2. Automatically publish new real deals every 5 minutes (and forward every new offer to WhatsApp!)
     const nextDealPublishMs = state.dealFeedMeta?.nextPublishAt
       ? new Date(state.dealFeedMeta.nextPublishAt).getTime()
       : 0;
-    if (!isPublishingScheduledDeals && Date.now() >= nextDealPublishMs) {
+    if (botActiveNow && !isPublishingScheduledDeals && Date.now() >= nextDealPublishMs) {
       void publishScheduledDealBatch();
     }
 
@@ -11446,6 +11594,7 @@ async function startServer() {
 
     // 4. Automatically send active store coupons digest to the official WhatsApp group every 2 hours
     if (
+      botActiveNow &&
       !isSendingCouponGroupDigest &&
       state.botConfig.autoForwardCouponsToGroup !== false &&
       ((isWhatsappDirectConnected() && Boolean(state.botConfig.whatsappGroupJid)) ||
@@ -11466,7 +11615,7 @@ async function startServer() {
     }
 
     // 5. Background price monitoring for Radar alerts
-    if (!state.botConfig.enabled) return;
+    if (!botActiveNow) return;
     const intervalMs = Math.max(8, state.botConfig.scanIntervalSec) * 1000;
     if (Date.now() - lastAutoScanMs >= intervalMs) {
       lastAutoScanMs = Date.now();

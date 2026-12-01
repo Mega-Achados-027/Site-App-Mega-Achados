@@ -174,7 +174,23 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
   const handleStartConnect = async (forceFresh = false) => {
     setBusyConnect(true);
     setFeedback(null);
+    setStatus((prev) =>
+      prev
+        ? {
+            ...prev,
+            status: 'connecting',
+            connected: false,
+            qrDataUrl: null,
+            pairingCode: null,
+            lastError: null,
+          }
+        : prev,
+    );
     try {
+      if (forceFresh) {
+        setCloudSavedRev(0);
+        void clearWhatsappSessionFromCloud().catch(() => {});
+      }
       const headers = await getAdminAuthHeaders();
       const res = await fetch('/api/admin/whatsapp-direct/connect', {
         method: 'POST',

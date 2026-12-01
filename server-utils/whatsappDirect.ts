@@ -131,6 +131,9 @@ let sessionRevision = 0;
 const MAX_AUTO_RECONNECT_ATTEMPTS = 3;
 const MAX_RESTART_REQUIRED_RETRIES = 4;
 const CONNECTING_WATCHDOG_MS = 30_000;
+const MIN_WA_WEB_VERSION: [number, number, number] = [2, 3000, 1056670190];
+const WA_VERSION_CACHE_TTL_MS = 30 * 60 * 1000;
+let cachedWaWebVersion: {version: [number, number, number]; fetchedAt: number} | null = null;
 let onStatusChangeCallback: ((status: WhatsappDirectPublicStatus) => void) | null = null;
 let onIncomingGroupMessageCallback:
   | ((msg: IncomingWhatsappGroupMessage) => void | Promise<void>)
@@ -152,6 +155,110 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: 
       },
     );
   });
+}
+
+function isNewerOrEqualWaVersion(
+  candidate: [number, number, number],
+  floor: [number, number, number],
+): boolean {
+  if (candidate[0] !== floor[0]) return candidate[0] > floor[0];
+  if (candidate[1] !== floor[1]) return candidate[1] > floor[1];
+  return candidate[2] >= floor[2];
+}
+
+function parseWaVersionTuple(raw: string | undefined | null): [number, number, number] | null {
+  if (!raw) return null;
+  const match = String(raw).match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!match) return null;
+  const tuple: [number, number, number] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  if (tuple.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  return tuple;
+}
+
+async function resolveLatestWhatsappWebVersion(
+  forceRefresh = false,
+): Promise<[number, number, number]> {
+  if (
+    !forceRefresh &&
+    cachedWaWebVersion &&
+    Date.now() - cachedWaWebVersion.fetchedAt < WA_VERSION_CACHE_TTL_MS
+  ) {
+    return cachedWaWebVersion.version;
+  }
+
+  const candidates: [number, number, number][] = [];
+
+  const [waWebResult, wppResult] = await Promise.allSettled([
+    withTimeout(fetchLatestWaWebVersion({}), 5_000, 'Timeout fetching live WA Web version'),
+    withTimeout(
+      (async () => {
+        const res = await fetch(
+          'https://raw.githubusercontent.com/wppconnect-team/wa-version/main/versions.json',
+          {headers: {Accept: 'application/json'}},
+        );
+        if (!res.ok) return null;
+        const json = (await res.json()) as {
+          currentVersion?: string;
+          versions?: Array<{version?: string}>;
+        };
+        const latestStr =
+          json.currentVersion ||
+          (Array.isArray(json.versions) && json.versions.length > 0
+            ? json.versions[json.versions.length - 1]?.version
+            : null);
+        return parseWaVersionTuple(latestStr);
+      })(),
+      5_000,
+      'Timeout fetching wppconnect WA version list',
+    ),
+  ]);
+
+  if (
+    waWebResult.status === 'fulfilled' &&
+    waWebResult.value.isLatest &&
+    Array.isArray(waWebResult.value.version) &&
+    waWebResult.value.version.length === 3 &&
+    isNewerOrEqualWaVersion(waWebResult.value.version, MIN_WA_WEB_VERSION)
+  ) {
+    candidates.push(waWebResult.value.version);
+  }
+
+  if (
+    wppResult.status === 'fulfilled' &&
+    wppResult.value &&
+    isNewerOrEqualWaVersion(wppResult.value, MIN_WA_WEB_VERSION)
+  ) {
+    candidates.push(wppResult.value);
+  }
+
+  if (candidates.length === 0) {
+    try {
+      const latest = await withTimeout(
+        fetchLatestBaileysVersion(),
+        4_000,
+        'Timeout fetching Baileys version',
+      );
+      if (
+        Array.isArray(latest.version) &&
+        latest.version.length === 3 &&
+        isNewerOrEqualWaVersion(latest.version, MIN_WA_WEB_VERSION)
+      ) {
+        candidates.push(latest.version);
+      }
+    } catch {
+      // Ignore fallback error and use verified minimum floor
+    }
+  }
+
+  let best: [number, number, number] = MIN_WA_WEB_VERSION;
+  for (const candidate of candidates) {
+    if (isNewerOrEqualWaVersion(candidate, best)) {
+      best = candidate;
+    }
+  }
+
+  cachedWaWebVersion = {version: best, fetchedAt: Date.now()};
+  return best;
 }
 
 function getOptionalSessionCipherKey(): Buffer | null {
@@ -597,6 +704,8 @@ export async function importWhatsappDirectSessionBundle(
 export async function startWhatsappDirectConnection(options?: {
   pairingPhone?: string;
   forceFresh?: boolean;
+  forceRefreshVersion?: boolean;
+  useAlternateBrowser?: boolean;
 }): Promise<WhatsappDirectPublicStatus> {
   const pairingDigits = options?.pairingPhone
     ? options.pairingPhone.replace(/\D/g, '')
@@ -617,6 +726,8 @@ export async function startWhatsappDirectConnection(options?: {
   currentPairingCode = null;
   qrGenerationCount = 0;
 
+  const isFreshAttempt = Boolean(options?.forceFresh) || !hasSavedWhatsappAuthCreds();
+
   if (options?.forceFresh) {
     consecutiveReconnectFailures = 0;
     closeSocketSilently();
@@ -635,45 +746,25 @@ export async function startWhatsappDirectConnection(options?: {
   try {
     ensureAuthDir();
     const {state: authState, saveCreds} = await useMultiFileAuthState(AUTH_DIR);
-
-    let version: [number, number, number] | undefined;
-    try {
-      const liveWa = await withTimeout(
-        fetchLatestWaWebVersion({}),
-        5_000,
-        'Timeout fetching live WA Web version',
-      );
-      if (Array.isArray(liveWa.version) && liveWa.version.length === 3) {
-        version = liveWa.version;
-      }
-    } catch {
-      // Fall back to Baileys GitHub version JSON
-    }
-    if (!version) {
-      try {
-        const latest = await withTimeout(
-          fetchLatestBaileysVersion(),
-          5_000,
-          'Timeout fetching Baileys version',
-        );
-        version = latest.version;
-      } catch {
-        // Fallback to Baileys default bundled version
-      }
-    }
+    const version = await resolveLatestWhatsappWebVersion(
+      Boolean(options?.forceRefreshVersion || options?.forceFresh),
+    );
 
     if (myGeneration !== socketGeneration || manualDisconnectFlag) {
+      isStartingSocket = false;
       return getWhatsappDirectStatus();
     }
 
     const sock = makeWASocket({
-      ...(version ? {version} : {}),
+      version,
       auth: {
         creds: authState.creds,
         keys: makeCacheableSignalKeyStore(authState.keys, SILENT_LOGGER),
       },
       logger: SILENT_LOGGER,
-      browser: Browsers.ubuntu('Mega Achados 027'),
+      browser: options?.useAlternateBrowser
+        ? Browsers.macOS('Chrome')
+        : Browsers.ubuntu('Chrome'),
       syncFullHistory: false,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
@@ -911,16 +1002,25 @@ export async function startWhatsappDirectConnection(options?: {
         signalReady();
 
         const isRestartRequired = statusCode === DisconnectReason.restartRequired;
+        const isClientRejected405 = statusCode === 405;
+        if (isClientRejected405) {
+          cachedWaWebVersion = null;
+        }
         consecutiveReconnectFailures += 1;
 
         const maxAttempts = isRestartRequired
           ? MAX_RESTART_REQUIRED_RETRIES
-          : statusCode === DisconnectReason.connectionReplaced
+          : isClientRejected405
             ? 1
-            : MAX_AUTO_RECONNECT_ATTEMPTS;
+            : statusCode === DisconnectReason.connectionReplaced
+              ? 1
+              : MAX_AUTO_RECONNECT_ATTEMPTS;
 
         const canRetry =
-          (isRestartRequired || wasConnected || hasSavedWhatsappAuthCreds()) &&
+          (isRestartRequired ||
+            isClientRejected405 ||
+            wasConnected ||
+            hasSavedWhatsappAuthCreds()) &&
           consecutiveReconnectFailures <= maxAttempts;
 
         if (canRetry) {
@@ -928,10 +1028,17 @@ export async function startWhatsappDirectConnection(options?: {
           notifyStatusChange();
           const backoffMs = isRestartRequired
             ? 1500
-            : Math.min(6000, consecutiveReconnectFailures * 2000);
+            : isClientRejected405
+              ? 1200
+              : Math.min(6000, consecutiveReconnectFailures * 2000);
           reconnectTimer = setTimeout(() => {
             reconnectTimer = null;
-            void startWhatsappDirectConnection();
+            void startWhatsappDirectConnection({
+              pairingPhone: pairingDigits || undefined,
+              forceFresh: false,
+              forceRefreshVersion: isClientRejected405,
+              useAlternateBrowser: isClientRejected405 && !options?.useAlternateBrowser,
+            });
           }, backoffMs);
         } else {
           consecutiveReconnectFailures = 0;
@@ -950,7 +1057,9 @@ export async function startWhatsappDirectConnection(options?: {
               ? 'Sessão substituída por outra conexão do WhatsApp. Clique em "Gerar QR Code Agora" para reconectar.'
               : statusCode === DisconnectReason.timedOut
                 ? 'Tempo limite ao conectar ao WhatsApp. Clique em "Gerar QR Code Agora" novamente.'
-                : `Não foi possível reconectar a sessão salva após reiniciar o servidor${statusCode ? ` (código ${statusCode})` : ''}. Clique em "Gerar QR Code Agora" para vincular novamente.`;
+                : isFreshAttempt
+                  ? `O servidor do WhatsApp recusou a geração do QR Code${statusCode ? ` (código ${statusCode}, v${version.join('.')})` : ''}. Aguarde alguns segundos e clique em "Gerar QR Code Agora" novamente.`
+                  : `Não foi possível reconectar a sessão salva após reiniciar o servidor${statusCode ? ` (código ${statusCode})` : ''}. Clique em "Gerar QR Code Agora" para vincular novamente.`;
           notifyStatusChange();
         }
       }

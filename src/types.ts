@@ -137,6 +137,10 @@ export interface WhatsappMirrorLogEntry {
 export interface BotConfig {
   enabled: boolean;
   scanIntervalSec: number;
+  botScheduleMode?: '24h' | 'custom';
+  botScheduleStart?: string;
+  botScheduleEnd?: string;
+  botScheduleDays?: number[];
   whatsappPhone: string;
   whatsappGroupName: string;
   whatsappGroupInviteUrl?: string;

@@ -57,6 +57,67 @@ const SAMPLE_TELEGRAM_BOT_PAYLOAD = `[
   }
 ]`;
 
+const WEEKDAY_OPTIONS: Array<{value: number; short: string; label: string}> = [
+  {value: 0, short: 'Dom', label: 'Domingo'},
+  {value: 1, short: 'Seg', label: 'Segunda'},
+  {value: 2, short: 'Ter', label: 'Terça'},
+  {value: 3, short: 'Qua', label: 'Quarta'},
+  {value: 4, short: 'Qui', label: 'Quinta'},
+  {value: 5, short: 'Sex', label: 'Sexta'},
+  {value: 6, short: 'Sáb', label: 'Sábado'},
+];
+
+const WEEKDAY_SHORT_MAP: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+function isBotActiveInBrasiliaWindow(
+  mode: '24h' | 'custom',
+  start: string,
+  end: string,
+  days: number[],
+): boolean {
+  if (mode !== 'custom') return true;
+  const activeDays = days.length > 0 ? days : [0, 1, 2, 3, 4, 5, 6];
+  const parseMin = (hhmm: string) => {
+    const [h, m] = hhmm.split(':').map(Number);
+    return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
+  };
+  const startMin = parseMin(start || '08:00');
+  const endMin = parseMin(end || '22:00');
+  let dayOfWeek = new Date().getDay();
+  let minutesOfDay = new Date().getHours() * 60 + new Date().getMinutes();
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Sao_Paulo',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date());
+    const wd = parts.find((p) => p.type === 'weekday')?.value || '';
+    const hRaw = Number(parts.find((p) => p.type === 'hour')?.value || 0);
+    const mRaw = Number(parts.find((p) => p.type === 'minute')?.value || 0);
+    if (WEEKDAY_SHORT_MAP[wd] !== undefined) dayOfWeek = WEEKDAY_SHORT_MAP[wd];
+    minutesOfDay = (hRaw === 24 ? 0 : hRaw) * 60 + mRaw;
+  } catch {
+    // Fallback to browser local time
+  }
+  if (startMin === endMin) return activeDays.includes(dayOfWeek);
+  if (startMin < endMin) {
+    return activeDays.includes(dayOfWeek) && minutesOfDay >= startMin && minutesOfDay < endMin;
+  }
+  if (minutesOfDay >= startMin) return activeDays.includes(dayOfWeek);
+  if (minutesOfDay < endMin) return activeDays.includes((dayOfWeek + 6) % 7);
+  return false;
+}
+
 export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   botConfig,
   whatsappQueueStatus,
@@ -100,6 +161,48 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   const [pushMinDiscount, setPushMinDiscount] = useState(String(botConfig.pushMinDiscount));
   const [quietStart, setQuietStart] = useState(botConfig.quietHoursStart);
   const [quietEnd, setQuietEnd] = useState(botConfig.quietHoursEnd);
+  const [scheduleMode, setScheduleMode] = useState<'24h' | 'custom'>(
+    botConfig.botScheduleMode === 'custom' ? 'custom' : '24h',
+  );
+  const [scheduleStart, setScheduleStart] = useState(botConfig.botScheduleStart || '08:00');
+  const [scheduleEnd, setScheduleEnd] = useState(botConfig.botScheduleEnd || '22:00');
+  const [scheduleDays, setScheduleDays] = useState<number[]>(
+    Array.isArray(botConfig.botScheduleDays) && botConfig.botScheduleDays.length > 0
+      ? botConfig.botScheduleDays
+      : [0, 1, 2, 3, 4, 5, 6],
+  );
+
+  useEffect(() => {
+    setScheduleMode(botConfig.botScheduleMode === 'custom' ? 'custom' : '24h');
+    if (botConfig.botScheduleStart) setScheduleStart(botConfig.botScheduleStart);
+    if (botConfig.botScheduleEnd) setScheduleEnd(botConfig.botScheduleEnd);
+    if (Array.isArray(botConfig.botScheduleDays) && botConfig.botScheduleDays.length > 0) {
+      setScheduleDays(botConfig.botScheduleDays);
+    }
+  }, [
+    botConfig.botScheduleMode,
+    botConfig.botScheduleStart,
+    botConfig.botScheduleEnd,
+    botConfig.botScheduleDays,
+  ]);
+
+  const toggleScheduleDay = (day: number) => {
+    setScheduleDays((prev) => {
+      if (prev.includes(day)) {
+        // Keep at least 1 day selected
+        if (prev.length <= 1) return prev;
+        return prev.filter((d) => d !== day);
+      }
+      return [...prev, day].sort((a, b) => a - b);
+    });
+  };
+
+  const isWithinScheduleNow = isBotActiveInBrasiliaWindow(
+    scheduleMode,
+    scheduleStart,
+    scheduleEnd,
+    scheduleDays,
+  );
 
   const [savingConfig, setSavingConfig] = useState(false);
   const [savedBanner, setSavedBanner] = useState(false);
@@ -128,6 +231,10 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
         pushMinDiscount: Number(pushMinDiscount) || 8,
         quietHoursStart: quietStart,
         quietHoursEnd: quietEnd,
+        botScheduleMode: scheduleMode,
+        botScheduleStart: scheduleStart || '08:00',
+        botScheduleEnd: scheduleEnd || '22:00',
+        botScheduleDays: scheduleDays.length > 0 ? scheduleDays : [0, 1, 2, 3, 4, 5, 6],
       });
       setSavedBanner(true);
       window.setTimeout(() => setSavedBanner(false), 2400);
@@ -398,18 +505,160 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
           </label>
         </section>
 
-        {/* Real-Time Push Notifications Config */}
-        <section className="xl:col-span-5 rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 p-5 sm:p-6 flex flex-col justify-between gap-4">
-          <div className="space-y-4">
-            <div>
-              <h2 className="text-base font-semibold text-zinc-950 dark:text-white flex items-center gap-2">
-                <Bell className="w-4 h-4 text-amber-600 dark:text-yellow-400" />
-                Notificações Push em Tempo Real
-              </h2>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-                Receba alertas nativos no celular ou navegador mesmo em segundo plano.
+        {/* Schedule & Real-Time Push Notifications Config */}
+        <section className="xl:col-span-5 rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 p-5 sm:p-6 flex flex-col justify-between gap-5">
+          <div className="space-y-5">
+            {/* Bot Operating Schedule (24h default or custom hours) */}
+            <div className="space-y-3 pb-4 border-b border-zinc-100 dark:border-zinc-800">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-semibold text-zinc-950 dark:text-white flex items-center gap-2">
+                    <Clock className="w-4 h-4 text-amber-600 dark:text-yellow-400" />
+                    Horário de Funcionamento do Bot
+                  </h2>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                    Escolha se o robô busca e dispara ofertas 24h por dia ou apenas na janela que você definir (Horário de Brasília).
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setScheduleMode('24h')}
+                  className={`p-3 rounded-xl border text-left transition-colors ${
+                    scheduleMode === '24h'
+                      ? 'border-emerald-600 dark:border-yellow-400 bg-emerald-50/70 dark:bg-yellow-400/10'
+                      : 'border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] hover:border-zinc-300 dark:hover:border-zinc-600'
+                  }`}
+                >
+                  <p className="text-xs font-bold text-zinc-950 dark:text-white">
+                    24h por dia (Padrão)
+                  </p>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5 leading-snug">
+                    Roda todos os dias sem interrupção.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setScheduleMode('custom')}
+                  className={`p-3 rounded-xl border text-left transition-colors ${
+                    scheduleMode === 'custom'
+                      ? 'border-emerald-600 dark:border-yellow-400 bg-emerald-50/70 dark:bg-yellow-400/10'
+                      : 'border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] hover:border-zinc-300 dark:hover:border-zinc-600'
+                  }`}
+                >
+                  <p className="text-xs font-bold text-zinc-950 dark:text-white">
+                    Horários personalizados
+                  </p>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5 leading-snug">
+                    Define horário e dias ativos.
+                  </p>
+                </button>
+              </div>
+
+              {scheduleMode === 'custom' && (
+                <div className="p-3.5 rounded-xl bg-zinc-50 dark:bg-[#0B0C10] border border-zinc-200 dark:border-zinc-800 space-y-3">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                        Ligar o bot às
+                      </label>
+                      <input
+                        type="time"
+                        value={scheduleStart}
+                        onChange={(e) => setScheduleStart(e.target.value)}
+                        className="w-full min-h-[38px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#13141A] text-sm font-mono-num text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                        Pausar o bot às
+                      </label>
+                      <input
+                        type="time"
+                        value={scheduleEnd}
+                        onChange={(e) => setScheduleEnd(e.target.value)}
+                        className="w-full min-h-[38px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#13141A] text-sm font-mono-num text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-zinc-700 dark:text-zinc-300">
+                        Dias da semana ativos
+                      </span>
+                      <div className="flex items-center gap-2 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setScheduleDays([0, 1, 2, 3, 4, 5, 6])}
+                          className="text-amber-700 dark:text-yellow-400 hover:underline font-medium"
+                        >
+                          Todos
+                        </button>
+                        <span className="text-zinc-400">·</span>
+                        <button
+                          type="button"
+                          onClick={() => setScheduleDays([1, 2, 3, 4, 5])}
+                          className="text-amber-700 dark:text-yellow-400 hover:underline font-medium"
+                        >
+                          Seg–Sex
+                        </button>
+                        <span className="text-zinc-400">·</span>
+                        <button
+                          type="button"
+                          onClick={() => setScheduleDays([0, 6])}
+                          className="text-amber-700 dark:text-yellow-400 hover:underline font-medium"
+                        >
+                          Fim de semana
+                        </button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-7 gap-1.5">
+                      {WEEKDAY_OPTIONS.map((day) => {
+                        const active = scheduleDays.includes(day.value);
+                        return (
+                          <button
+                            key={day.value}
+                            type="button"
+                            title={day.label}
+                            onClick={() => toggleScheduleDay(day.value)}
+                            className={`min-h-[34px] rounded-lg text-[11px] font-semibold border transition-colors ${
+                              active
+                                ? 'bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 border-zinc-950 dark:border-yellow-400'
+                                : 'bg-white dark:bg-[#13141A] text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-700 hover:border-zinc-400'
+                            }`}
+                          >
+                            {day.short}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <p className="text-[11px] font-medium text-zinc-600 dark:text-zinc-400">
+                {scheduleMode === '24h'
+                  ? 'Status: Ativo 24h por dia, todos os dias.'
+                  : isWithinScheduleNow
+                    ? `Status agora: Dentro do horário programado (${scheduleStart} às ${scheduleEnd} · Brasília).`
+                    : `Status agora: Em pausa aguardando o próximo horário (${scheduleStart} às ${scheduleEnd} · Brasília).`}
               </p>
             </div>
+
+            <div className="space-y-4">
+              <div>
+                <h2 className="text-base font-semibold text-zinc-950 dark:text-white flex items-center gap-2">
+                  <Bell className="w-4 h-4 text-amber-600 dark:text-yellow-400" />
+                  Notificações Push em Tempo Real
+                </h2>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  Receba alertas nativos no celular ou navegador mesmo em segundo plano.
+                </p>
+              </div>
 
             <div className="p-4 rounded-xl bg-zinc-50 dark:bg-[#0B0C10] border border-zinc-200 dark:border-zinc-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
@@ -500,6 +749,7 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                   className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-sm font-mono-num text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
                 />
               </div>
+            </div>
             </div>
           </div>
 
