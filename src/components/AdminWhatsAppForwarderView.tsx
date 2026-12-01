@@ -40,6 +40,7 @@ import {
 } from '../utils/phone.ts';
 import {AdminWhatsAppDirectQrPanel} from './AdminWhatsAppDirectQrPanel.tsx';
 import {AdminWhatsAppGroupMirrorPanel} from './AdminWhatsAppGroupMirrorPanel.tsx';
+import {AdminWhatsAppChannelMirrorPanel} from './AdminWhatsAppChannelMirrorPanel.tsx';
 import {WhatsAppWebhookTutorialPanel} from './WhatsAppWebhookTutorialPanel.tsx';
 
 interface AdminWhatsAppForwarderViewProps {
@@ -559,6 +560,15 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
       {/* Promo Group Mirror / Cloner with Automatic Affiliate Link Conversion */}
       <AdminWhatsAppGroupMirrorPanel
         config={botConfig.whatsappGroupMirror}
+        targetGroupJid={groupJid}
+        targetGroupName={currentGroupName}
+        whatsappConnected={directQrConnected}
+        mirrorLog={whatsappMirrorLog}
+      />
+
+      {/* Promo Channel Mirror / Cloner with Automatic Affiliate Link Conversion */}
+      <AdminWhatsAppChannelMirrorPanel
+        config={botConfig.whatsappChannelMirror}
         targetGroupJid={groupJid}
         targetGroupName={currentGroupName}
         whatsappConnected={directQrConnected}

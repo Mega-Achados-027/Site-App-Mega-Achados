@@ -111,6 +111,23 @@ export interface WhatsappGroupMirrorConfig {
   preserveImage: boolean;
 }
 
+export interface WhatsappChannelMirrorSource {
+  jid: string;
+  name: string;
+  inviteCode?: string;
+  subscribers?: number;
+  verified?: boolean;
+}
+
+export interface WhatsappChannelMirrorConfig {
+  enabled: boolean;
+  sourceChannels: WhatsappChannelMirrorSource[];
+  onlyWithConvertedAffiliateLink: boolean;
+  replaceCompetitorInvites: boolean;
+  appendFooter: boolean;
+  preserveImage: boolean;
+}
+
 export interface WhatsappMirrorConvertedLink {
   storeId: string;
   storeName: string;
@@ -122,6 +139,7 @@ export interface WhatsappMirrorConvertedLink {
 
 export interface WhatsappMirrorLogEntry {
   id: string;
+  sourceType?: 'group' | 'channel' | 'manual';
   sourceGroupJid: string;
   sourceGroupName: string;
   targetGroupName: string;
@@ -153,6 +171,7 @@ export interface BotConfig {
   whatsappWebhookUrl: string;
   whatsappTemplate: string;
   whatsappGroupMirror?: WhatsappGroupMirrorConfig;
+  whatsappChannelMirror?: WhatsappChannelMirrorConfig;
   pushEnabled: boolean;
   pushMinDiscount: number;
   quietHoursStart: string;

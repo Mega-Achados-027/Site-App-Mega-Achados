@@ -148,6 +148,11 @@ export const AdminWhatsAppGroupMirrorPanel: React.FC<AdminWhatsAppGroupMirrorPan
     });
   }, [availableGroups, targetGroupJid, groupSearch]);
 
+  const groupMirrorLog = useMemo(
+    () => mirrorLog.filter((entry) => entry.sourceType !== 'channel'),
+    [mirrorLog],
+  );
+
   if (!isAdmin) return null;
 
   const toggleSourceGroup = (group: {id: string; subject: string}) => {
@@ -675,10 +680,10 @@ export const AdminWhatsAppGroupMirrorPanel: React.FC<AdminWhatsAppGroupMirrorPan
               Histórico de Promoções Clonadas & Convertidas
             </h3>
             <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-              {mirrorLog.length} registro(s) recente(s) recebidos dos grupos monitorados
+              {groupMirrorLog.length} registro(s) recente(s) recebidos dos grupos monitorados
             </p>
           </div>
-          {mirrorLog.length > 0 && (
+          {groupMirrorLog.length > 0 && (
             <button
               type="button"
               disabled={clearingLog}
@@ -691,14 +696,14 @@ export const AdminWhatsAppGroupMirrorPanel: React.FC<AdminWhatsAppGroupMirrorPan
           )}
         </div>
 
-        {mirrorLog.length === 0 ? (
+        {groupMirrorLog.length === 0 ? (
           <div className="py-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
             Nenhuma promoção clonada ainda. Assim que uma oferta com link de loja chegar em um dos
             grupos selecionados acima, ela aparecerá aqui com seu link de afiliado já convertido.
           </div>
         ) : (
           <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80 max-h-72 overflow-y-auto">
-            {mirrorLog.slice(0, 20).map((entry) => {
+            {groupMirrorLog.slice(0, 20).map((entry) => {
               const storesText =
                 Array.from(new Set(entry.convertedLinks.map((l) => l.storeName))).join(', ') ||
                 'Sem loja';

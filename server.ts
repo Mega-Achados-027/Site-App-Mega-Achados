@@ -32,6 +32,8 @@ import type {
   StoreOffer,
   StoreProductCoupon,
   TravelScope,
+  WhatsappChannelMirrorConfig,
+  WhatsappChannelMirrorSource,
   WhatsappGroupMirrorConfig,
   WhatsappGroupMirrorSource,
   WhatsappMirrorConvertedLink,
@@ -70,12 +72,18 @@ import {
   getWhatsappDirectStatus,
   importWhatsappDirectSessionBundle,
   isWhatsappDirectConnected,
+  listWhatsappDirectChannels,
   listWhatsappDirectGroups,
+  pollWhatsappDirectChannels,
+  resolveWhatsappDirectChannel,
   sendWhatsappDirectToGroup,
   sendWhatsappDirectToPhone,
+  setWhatsappDirectIncomingChannelMessageListener,
   setWhatsappDirectIncomingGroupMessageListener,
   setWhatsappDirectStatusListener,
   startWhatsappDirectConnection,
+  subscribeWhatsappDirectChannels,
+  type IncomingWhatsappChannelMessage,
   type IncomingWhatsappGroupMessage,
 } from './server-utils/whatsappDirect.ts';
 
@@ -1118,6 +1126,14 @@ function createInitialState(): AppStateSnapshot {
       appendFooter: true,
       preserveImage: true,
     },
+    whatsappChannelMirror: {
+      enabled: false,
+      sourceChannels: [],
+      onlyWithConvertedAffiliateLink: true,
+      replaceCompetitorInvites: true,
+      appendFooter: true,
+      preserveImage: true,
+    },
     pushEnabled: true,
     pushMinDiscount: 8,
     quietHoursStart: '23:00',
@@ -1425,6 +1441,9 @@ function loadState(): AppStateSnapshot {
             rawBotConfig.whatsappGroupMirror,
             rawBotConfig.whatsappGroupJid || '',
           ),
+          whatsappChannelMirror: sanitizeWhatsappChannelMirrorConfig(
+            rawBotConfig.whatsappChannelMirror,
+          ),
           botScheduleMode: rawBotConfig.botScheduleMode === 'custom' ? 'custom' : '24h',
           botScheduleStart: sanitizeBotScheduleTime(rawBotConfig.botScheduleStart, '08:00'),
           botScheduleEnd: sanitizeBotScheduleTime(rawBotConfig.botScheduleEnd, '22:00'),
@@ -1609,6 +1628,65 @@ function sanitizeWhatsappGroupMirrorConfig(
   return {
     enabled: Boolean(obj.enabled),
     sourceGroups,
+    onlyWithConvertedAffiliateLink:
+      typeof obj.onlyWithConvertedAffiliateLink === 'boolean'
+        ? obj.onlyWithConvertedAffiliateLink
+        : true,
+    replaceCompetitorInvites:
+      typeof obj.replaceCompetitorInvites === 'boolean' ? obj.replaceCompetitorInvites : true,
+    appendFooter: typeof obj.appendFooter === 'boolean' ? obj.appendFooter : true,
+    preserveImage: typeof obj.preserveImage === 'boolean' ? obj.preserveImage : true,
+  };
+}
+
+// --- WhatsApp Promo Channel Mirror Config Sanitizer ---
+
+const DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG: WhatsappChannelMirrorConfig = {
+  enabled: false,
+  sourceChannels: [],
+  onlyWithConvertedAffiliateLink: true,
+  replaceCompetitorInvites: true,
+  appendFooter: true,
+  preserveImage: true,
+};
+
+function sanitizeWhatsappChannelMirrorConfig(raw: unknown): WhatsappChannelMirrorConfig {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const seen = new Set<string>();
+  const sourceChannels: WhatsappChannelMirrorSource[] = [];
+
+  if (Array.isArray(obj.sourceChannels)) {
+    for (const item of obj.sourceChannels) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const jid = String(rec.jid || '').trim().slice(0, 120);
+      const name = String(rec.name || jid).trim().slice(0, 120);
+      if (!jid || !jid.endsWith('@newsletter')) continue;
+      if (seen.has(jid)) continue;
+      seen.add(jid);
+      const inviteCode =
+        typeof rec.inviteCode === 'string' && rec.inviteCode.trim()
+          ? rec.inviteCode.trim().slice(0, 80)
+          : undefined;
+      const subscribers =
+        typeof rec.subscribers === 'number' && Number.isFinite(rec.subscribers) && rec.subscribers >= 0
+          ? Math.floor(rec.subscribers)
+          : undefined;
+      const verified = typeof rec.verified === 'boolean' ? rec.verified : undefined;
+      sourceChannels.push({
+        jid,
+        name: name || jid,
+        ...(inviteCode ? {inviteCode} : {}),
+        ...(subscribers !== undefined ? {subscribers} : {}),
+        ...(verified !== undefined ? {verified} : {}),
+      });
+      if (sourceChannels.length >= 15) break;
+    }
+  }
+
+  return {
+    enabled: Boolean(obj.enabled),
+    sourceChannels,
     onlyWithConvertedAffiliateLink:
       typeof obj.onlyWithConvertedAffiliateLink === 'boolean'
         ? obj.onlyWithConvertedAffiliateLink
@@ -2568,6 +2646,7 @@ async function dispatchMirroredPromoToWhatsappGroup(opts: {
 }
 
 function enqueueMirroredPromoMessage(opts: {
+  sourceType?: 'group' | 'channel' | 'manual';
   sourceGroupJid: string;
   sourceGroupName: string;
   originalSnippet: string;
@@ -2582,10 +2661,12 @@ function enqueueMirroredPromoMessage(opts: {
   const entryId = `mir-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const storesLabel =
     Array.from(new Set(opts.convertedLinks.map((l) => l.storeName))).join(', ') || 'Promoção';
-  const title = `[Espelho · ${storesLabel}] ${opts.originalSnippet.slice(0, 65)}`;
+  const sourcePrefix = opts.sourceType === 'channel' ? 'Canal' : 'Espelho';
+  const title = `[${sourcePrefix} · ${storesLabel}] ${opts.originalSnippet.slice(0, 65)}`;
 
   const entry: WhatsappMirrorLogEntry = {
     id: entryId,
+    sourceType: opts.sourceType || 'group',
     sourceGroupJid: opts.sourceGroupJid,
     sourceGroupName: opts.sourceGroupName,
     targetGroupName,
@@ -2696,8 +2777,89 @@ async function handleIncomingGroupMessageForMirror(
       .find((l) => l.length > 3) || msg.text.trim();
 
   enqueueMirroredPromoMessage({
+    sourceType: 'group',
     sourceGroupJid: sourceMatch.jid,
     sourceGroupName: sourceMatch.subject || sourceMatch.jid,
+    originalSnippet: firstLine,
+    convertedMessage: conversion.convertedMessage,
+    convertedLinks: conversion.convertedLinks,
+    imageBuffer: downloadedMedia?.buffer || null,
+    imageMimetype: downloadedMedia?.mimetype || null,
+  });
+}
+
+async function handleIncomingChannelMessageForMirror(
+  msg: IncomingWhatsappChannelMessage,
+): Promise<void> {
+  if (!state.botConfig.enabled || !isWithinBotSchedule(state.botConfig)) {
+    return;
+  }
+  const cfg = state.botConfig.whatsappChannelMirror || DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG;
+  if (!cfg.enabled || !Array.isArray(cfg.sourceChannels) || cfg.sourceChannels.length === 0) {
+    return;
+  }
+
+  const sourceMatch = cfg.sourceChannels.find((ch) => ch.jid === msg.channelJid);
+  if (!sourceMatch) return;
+
+  // Prune old dedupe entries & enforce hard size cap
+  const now = Date.now();
+  for (const [key, ts] of mirroredPromoDedupeMap.entries()) {
+    if (now - ts > MIRROR_DEDUPE_TTL_MS) {
+      mirroredPromoDedupeMap.delete(key);
+    }
+  }
+  while (mirroredPromoDedupeMap.size > 2000) {
+    const oldestKey = mirroredPromoDedupeMap.keys().next().value;
+    if (oldestKey === undefined) break;
+    mirroredPromoDedupeMap.delete(oldestKey);
+  }
+
+  const msgDedupeKey = `msgid:${msg.channelJid}:${msg.messageId}`;
+  if (mirroredPromoDedupeMap.has(msgDedupeKey)) return;
+  mirroredPromoDedupeMap.set(msgDedupeKey, now);
+
+  if (cfg.onlyWithConvertedAffiliateLink && !/https?:\/\//i.test(msg.text)) {
+    return;
+  }
+
+  const conversion = await convertGroupPromoMessageWithAffiliates(msg.text, {
+    replaceCompetitorInvites: cfg.replaceCompetitorInvites,
+    appendFooter: cfg.appendFooter,
+  });
+
+  if (cfg.onlyWithConvertedAffiliateLink && conversion.convertedLinks.length === 0) {
+    return;
+  }
+
+  // Deduplicate identical promo across groups and channels within 6h
+  const promoFingerprint =
+    conversion.convertedLinks.length > 0
+      ? `urls:${conversion.convertedLinks
+          .map((l) => l.resolvedUrl.toLowerCase())
+          .sort()
+          .join('|')}`
+      : `txt:${conversion.convertedMessage.slice(0, 120).toLowerCase()}`;
+  if (mirroredPromoDedupeMap.has(promoFingerprint)) {
+    return;
+  }
+  mirroredPromoDedupeMap.set(promoFingerprint, now);
+
+  let downloadedMedia: {buffer: Buffer; mimetype: string} | null = null;
+  if (cfg.preserveImage !== false && msg.hasImage) {
+    downloadedMedia = await msg.downloadImage();
+  }
+
+  const firstLine =
+    msg.text
+      .split('\n')
+      .map((l) => l.trim())
+      .find((l) => l.length > 3) || msg.text.trim();
+
+  enqueueMirroredPromoMessage({
+    sourceType: 'channel',
+    sourceGroupJid: sourceMatch.jid,
+    sourceGroupName: sourceMatch.name || msg.channelName || sourceMatch.jid,
     originalSnippet: firstLine,
     convertedMessage: conversion.convertedMessage,
     convertedLinks: conversion.convertedLinks,
@@ -9845,6 +10007,10 @@ async function startServer() {
                 ? body.whatsappGroupJid
                 : state.botConfig.whatsappGroupJid,
             ),
+      whatsappChannelMirror:
+        body.whatsappChannelMirror !== undefined
+          ? sanitizeWhatsappChannelMirrorConfig(body.whatsappChannelMirror)
+          : sanitizeWhatsappChannelMirrorConfig(state.botConfig.whatsappChannelMirror),
       pushEnabled:
         typeof body.pushEnabled === 'boolean' ? body.pushEnabled : state.botConfig.pushEnabled,
       pushMinDiscount:
@@ -10582,7 +10748,205 @@ async function startServer() {
       res.status(403).json({error: 'Acesso restrito ao administrador.'});
       return;
     }
-    state.whatsappMirrorLog = [];
+    const current = Array.isArray(state.whatsappMirrorLog) ? state.whatsappMirrorLog : [];
+    state.whatsappMirrorLog = current.filter((entry) => entry.sourceType === 'channel');
+    saveState(state);
+    broadcast('whatsappMirrorLog:synced', state.whatsappMirrorLog);
+    res.json({ok: true});
+  });
+
+  // --- Admin WhatsApp Promo Channel Mirror (Canais @newsletter + Affiliate Converter) ---
+
+  app.get('/api/admin/whatsapp-direct/channels', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    const cfg = sanitizeWhatsappChannelMirrorConfig(state.botConfig.whatsappChannelMirror);
+    const channels = await listWhatsappDirectChannels(cfg.sourceChannels);
+    res.json({
+      ok: true,
+      connected: isWhatsappDirectConnected(),
+      channels,
+    });
+  });
+
+  app.post('/api/admin/whatsapp-direct/channels/resolve', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    const input = typeof req.body?.input === 'string' ? req.body.input.trim().slice(0, 300) : '';
+    const follow = req.body?.follow !== false;
+    if (!input) {
+      res.status(400).json({
+        ok: false,
+        error: 'Cole o link de um canal do WhatsApp (https://whatsapp.com/channel/...) para adicionar.',
+      });
+      return;
+    }
+    const resolved = await resolveWhatsappDirectChannel(input, follow);
+    if (!resolved.ok || !resolved.channel) {
+      res.status(400).json({ok: false, error: resolved.error || 'Canal não encontrado.'});
+      return;
+    }
+    res.json({ok: true, channel: resolved.channel});
+  });
+
+  app.get('/api/admin/whatsapp-channel-mirror/status', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    const channelLog = (Array.isArray(state.whatsappMirrorLog) ? state.whatsappMirrorLog : []).filter(
+      (entry) => entry.sourceType === 'channel',
+    );
+    res.json({
+      config: sanitizeWhatsappChannelMirrorConfig(state.botConfig.whatsappChannelMirror),
+      log: channelLog,
+      targetGroupJid: state.botConfig.whatsappGroupJid || '',
+      targetGroupName: state.botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027',
+      mlSessionConnected: isMlSessionConnected(),
+      whatsappConnected: isWhatsappDirectConnected(),
+    });
+  });
+
+  app.put('/api/admin/whatsapp-channel-mirror/config', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    const sanitized = sanitizeWhatsappChannelMirrorConfig(req.body);
+    state.botConfig = {
+      ...state.botConfig,
+      whatsappChannelMirror: sanitized,
+    };
+    saveState(state);
+    broadcast('bot:updated', state.botConfig);
+
+    if (sanitized.enabled && sanitized.sourceChannels.length > 0 && isWhatsappDirectConnected()) {
+      void subscribeWhatsappDirectChannels(sanitized.sourceChannels.map((c) => c.jid));
+    }
+
+    res.json({ok: true, config: sanitized});
+  });
+
+  app.post('/api/admin/whatsapp-channel-mirror/test-convert', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    const text: string = typeof req.body?.text === 'string' ? req.body.text.trim().slice(0, 4000) : '';
+    const enqueueToGroup = Boolean(req.body?.enqueueToGroup);
+    if (!text) {
+      res.status(400).json({ok: false, error: 'Cole o texto de um post de canal com link para converter.'});
+      return;
+    }
+    const cfg = sanitizeWhatsappChannelMirrorConfig(state.botConfig.whatsappChannelMirror);
+    try {
+      const result = await convertGroupPromoMessageWithAffiliates(text, {
+        replaceCompetitorInvites: cfg.replaceCompetitorInvites,
+        appendFooter: cfg.appendFooter,
+      });
+
+      let queuedEntry: WhatsappMirrorLogEntry | null = null;
+      if (enqueueToGroup) {
+        const firstLine =
+          text
+            .split('\n')
+            .map((l: string) => l.trim())
+            .find((l: string) => l.length > 3) || text.slice(0, 80);
+        queuedEntry = enqueueMirroredPromoMessage({
+          sourceType: 'channel',
+          sourceGroupJid: 'manual-channel-converter',
+          sourceGroupName: 'Conversor de Canal (Teste)',
+          originalSnippet: firstLine,
+          convertedMessage: result.convertedMessage,
+          convertedLinks: result.convertedLinks,
+        });
+      }
+
+      res.json({
+        ok: true,
+        ...result,
+        queuedEntry,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error:
+          err instanceof Error
+            ? `Erro ao converter links do canal: ${err.message}`
+            : 'Erro interno ao converter links.',
+      });
+    }
+  });
+
+  app.post('/api/admin/whatsapp-channel-mirror/sync-now', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    if (!isWhatsappDirectConnected()) {
+      res.status(400).json({
+        ok: false,
+        error: 'Conecte seu WhatsApp pelo QR Code acima para sincronizar posts dos canais.',
+      });
+      return;
+    }
+    const cfg = sanitizeWhatsappChannelMirrorConfig(state.botConfig.whatsappChannelMirror);
+    if (!cfg.enabled) {
+      res.status(400).json({
+        ok: false,
+        error: 'Ative o Espelho de Canais no botão acima antes de verificar novos posts.',
+      });
+      return;
+    }
+    if (cfg.sourceChannels.length === 0) {
+      res.status(400).json({
+        ok: false,
+        error: 'Selecione ou adicione pelo menos 1 canal do WhatsApp antes de verificar novos posts.',
+      });
+      return;
+    }
+
+    const jids = cfg.sourceChannels.map((c) => c.jid);
+    const lookbackMinutes = Math.max(5, Math.min(180, Number(req.body?.lookbackMinutes) || 30));
+    const sinceSec = Math.floor((Date.now() - lookbackMinutes * 60 * 1000) / 1000);
+    const beforeLogIds = new Set(
+      (Array.isArray(state.whatsappMirrorLog) ? state.whatsappMirrorLog : []).map((e) => e.id),
+    );
+
+    try {
+      await subscribeWhatsappDirectChannels(jids);
+      const result = await pollWhatsappDirectChannels(jids, sinceSec);
+      const queued = (
+        Array.isArray(state.whatsappMirrorLog) ? state.whatsappMirrorLog : []
+      ).filter((e) => e.sourceType === 'channel' && !beforeLogIds.has(e.id)).length;
+      res.json({
+        ok: true,
+        checked: result.checked,
+        emitted: result.emitted,
+        queued,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error:
+          err instanceof Error
+            ? `Falha ao verificar posts dos canais: ${err.message}`
+            : 'Falha ao verificar posts dos canais.',
+      });
+    }
+  });
+
+  app.delete('/api/admin/whatsapp-channel-mirror/log', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    const current = Array.isArray(state.whatsappMirrorLog) ? state.whatsappMirrorLog : [];
+    state.whatsappMirrorLog = current.filter((entry) => entry.sourceType !== 'channel');
     saveState(state);
     broadcast('whatsappMirrorLog:synced', state.whatsappMirrorLog);
     res.json({ok: true});
@@ -12329,6 +12693,12 @@ async function startServer() {
         void forwardDealsToWhatsappGroup(recentUnforwarded);
       }
     }
+    if (justConnected) {
+      const chCfg = state.botConfig.whatsappChannelMirror || DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG;
+      if (chCfg.enabled && chCfg.sourceChannels.length > 0) {
+        void subscribeWhatsappDirectChannels(chCfg.sourceChannels.map((c) => c.jid));
+      }
+    }
   });
 
   // Listen to incoming real-time messages from monitored promo groups and mirror with user's own affiliate links
@@ -12336,8 +12706,17 @@ async function startServer() {
     return handleIncomingGroupMessageForMirror(incomingMsg);
   });
 
+  // Listen to incoming real-time posts from monitored WhatsApp Channels (@newsletter)
+  setWhatsappDirectIncomingChannelMessageListener((incomingChannelMsg) => {
+    return handleIncomingChannelMessageForMirror(incomingChannelMsg);
+  });
+
   // Restore saved direct WhatsApp QR session on startup if previously linked by admin
   void autoRestoreWhatsappDirectSession();
+
+  let lastChannelSubscribeMs = 0;
+  let lastChannelPollMs = 0;
+  let isPollingChannels = false;
 
   setInterval(() => {
     // 1. Always enforce 3-hour deal TTL & active discount verification
@@ -12348,6 +12727,31 @@ async function startServer() {
     // 1b. Resume any queued WhatsApp dispatches as soon as we enter the active schedule window
     if (botActiveNow && whatsappGroupQueue.length > 0 && !isWhatsappQueueWorkerRunning) {
       void runWhatsappGroupQueueWorker();
+    }
+
+    // 1c. Keep WhatsApp Channel (@newsletter) live subscriptions renewed & run periodic fallback poll
+    const channelMirrorCfg =
+      state.botConfig.whatsappChannelMirror || DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG;
+    if (
+      botActiveNow &&
+      channelMirrorCfg.enabled &&
+      channelMirrorCfg.sourceChannels.length > 0 &&
+      isWhatsappDirectConnected()
+    ) {
+      const channelJids = channelMirrorCfg.sourceChannels.map((c) => c.jid);
+      const nowMs = Date.now();
+      if (nowMs - lastChannelSubscribeMs >= 4 * 60 * 1000) {
+        lastChannelSubscribeMs = nowMs;
+        void subscribeWhatsappDirectChannels(channelJids);
+      }
+      if (!isPollingChannels && nowMs - lastChannelPollMs >= 45 * 1000) {
+        isPollingChannels = true;
+        const sinceSec = Math.floor((nowMs - 5 * 60 * 1000) / 1000);
+        lastChannelPollMs = nowMs;
+        void pollWhatsappDirectChannels(channelJids, sinceSec).finally(() => {
+          isPollingChannels = false;
+        });
+      }
     }
 
     // 2. Automatically publish new real deals every 5 minutes (and forward every new offer to WhatsApp!)

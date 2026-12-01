@@ -11,13 +11,17 @@ import {
   downloadMediaMessage,
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
+  getBinaryNodeChild,
+  getBinaryNodeChildren,
   isJidBroadcast,
   makeCacheableSignalKeyStore,
   makeWASocket,
+  proto,
   useMultiFileAuthState,
+  type BinaryNode,
   type CacheStore,
   type GroupMetadata,
-  type proto,
+  type NewsletterMetadata,
   type WASocket,
 } from '@whiskeysockets/baileys';
 
@@ -34,6 +38,14 @@ export interface WhatsappDirectGroup {
   size: number;
   announce?: boolean;
   isCommunityAnnounce?: boolean;
+}
+
+export interface WhatsappDirectChannel {
+  id: string;
+  name: string;
+  inviteCode?: string;
+  subscribers?: number;
+  verified?: boolean;
 }
 
 export interface WhatsappDirectPublicStatus {
@@ -60,6 +72,16 @@ export interface IncomingWhatsappGroupMessage {
   messageId: string;
   groupJid: string;
   senderJid?: string;
+  text: string;
+  timestampMs: number;
+  hasImage: boolean;
+  downloadImage: () => Promise<{buffer: Buffer; mimetype: string} | null>;
+}
+
+export interface IncomingWhatsappChannelMessage {
+  messageId: string;
+  channelJid: string;
+  channelName?: string;
   text: string;
   timestampMs: number;
   hasImage: boolean;
@@ -108,6 +130,7 @@ class SimpleMemoryCacheStore implements CacheStore {
 const msgRetryCounterCache = new SimpleMemoryCacheStore();
 const userDevicesCache = new SimpleMemoryCacheStore();
 const groupMetadataCache = new Map<string, {data: GroupMetadata; updatedAt: number}>();
+const discoveredChannelsMap = new Map<string, WhatsappDirectChannel>();
 const sentMessageStore = new Map<string, proto.IMessage>();
 
 let activeSock: WASocket | null = null;
@@ -137,6 +160,9 @@ let cachedWaWebVersion: {version: [number, number, number]; fetchedAt: number} |
 let onStatusChangeCallback: ((status: WhatsappDirectPublicStatus) => void) | null = null;
 let onIncomingGroupMessageCallback:
   | ((msg: IncomingWhatsappGroupMessage) => void | Promise<void>)
+  | null = null;
+let onIncomingChannelMessageCallback:
+  | ((msg: IncomingWhatsappChannelMessage) => void | Promise<void>)
   | null = null;
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> {
@@ -364,6 +390,89 @@ export function setWhatsappDirectIncomingGroupMessageListener(
   onIncomingGroupMessageCallback = cb;
 }
 
+export function setWhatsappDirectIncomingChannelMessageListener(
+  cb: (msg: IncomingWhatsappChannelMessage) => void | Promise<void>,
+) {
+  onIncomingChannelMessageCallback = cb;
+}
+
+function recordDiscoveredChannel(candidate: Partial<WhatsappDirectChannel> & {id: string}) {
+  const jid = String(candidate.id || '').trim();
+  if (!jid || !jid.endsWith('@newsletter')) return;
+  const existing = discoveredChannelsMap.get(jid);
+  const nextName =
+    (typeof candidate.name === 'string' && candidate.name.trim() && candidate.name.trim() !== jid
+      ? candidate.name.trim()
+      : existing?.name) || jid;
+  discoveredChannelsMap.set(jid, {
+    id: jid,
+    name: nextName.slice(0, 120),
+    inviteCode: candidate.inviteCode || existing?.inviteCode,
+    subscribers:
+      typeof candidate.subscribers === 'number' && Number.isFinite(candidate.subscribers)
+        ? candidate.subscribers
+        : existing?.subscribers,
+    verified:
+      typeof candidate.verified === 'boolean' ? candidate.verified : existing?.verified,
+  });
+}
+
+function normalizeNewsletterMetadata(
+  raw: NewsletterMetadata | Record<string, unknown> | null | undefined,
+  fallbackJid?: string,
+): WhatsappDirectChannel | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  const thread = (
+    rec.thread_metadata && typeof rec.thread_metadata === 'object'
+      ? rec.thread_metadata
+      : null
+  ) as Record<string, unknown> | null;
+
+  const rawId = String(rec.id || fallbackJid || '').trim();
+  if (!rawId || !rawId.endsWith('@newsletter')) return null;
+
+  const threadNameObj =
+    thread?.name && typeof thread.name === 'object'
+      ? (thread.name as Record<string, unknown>)
+      : null;
+  const name = String(
+    (typeof rec.name === 'string' && rec.name.trim()) ||
+      (typeof threadNameObj?.text === 'string' && threadNameObj.text.trim()) ||
+      (typeof thread?.name === 'string' && thread.name.trim()) ||
+      rawId,
+  )
+    .trim()
+    .slice(0, 120);
+
+  const inviteRaw =
+    (typeof rec.invite === 'string' && rec.invite.trim()) ||
+    (typeof thread?.invite === 'string' && thread.invite.trim()) ||
+    undefined;
+
+  const subsRaw =
+    rec.subscribers ?? thread?.subscribers_count ?? (thread as {subscribers?: unknown} | null)?.subscribers;
+  const parsedSubs =
+    typeof subsRaw === 'number'
+      ? subsRaw
+      : typeof subsRaw === 'string' && /^\d+$/.test(subsRaw.trim())
+        ? Number(subsRaw.trim())
+        : undefined;
+
+  const verRaw = String(rec.verification || thread?.verification || '').toUpperCase();
+  const verified = verRaw === 'VERIFIED' ? true : verRaw ? false : undefined;
+
+  const channel: WhatsappDirectChannel = {
+    id: rawId,
+    name: name || rawId,
+    inviteCode: inviteRaw,
+    subscribers: parsedSubs !== undefined && Number.isFinite(parsedSubs) ? parsedSubs : undefined,
+    verified,
+  };
+  recordDiscoveredChannel(channel);
+  return channel;
+}
+
 function unwrapIncomingMessageContent(
   raw: proto.IMessage | null | undefined,
 ): proto.IMessage | null {
@@ -483,6 +592,8 @@ function closeSocketSilently() {
       activeSock.ev.removeAllListeners('creds.update');
       activeSock.ev.removeAllListeners('groups.update');
       activeSock.ev.removeAllListeners('group-participants.update');
+      activeSock.ev.removeAllListeners('chats.upsert');
+      activeSock.ev.removeAllListeners('messaging-history.set');
       activeSock.ev.removeAllListeners('messages.upsert');
       activeSock.end(undefined);
     } catch {
@@ -830,18 +941,52 @@ export async function startWhatsappDirectConnection(options?: {
       }
     });
 
+    sock.ev.on('chats.upsert', (chats) => {
+      if (activeSock !== sock || !Array.isArray(chats)) return;
+      for (const chat of chats) {
+        const jid = String(chat?.id || '').trim();
+        if (jid.endsWith('@newsletter')) {
+          recordDiscoveredChannel({
+            id: jid,
+            name: String(chat?.name || jid),
+          });
+        }
+      }
+    });
+
+    sock.ev.on('messaging-history.set', ({chats}) => {
+      if (activeSock !== sock || !Array.isArray(chats)) return;
+      for (const chat of chats) {
+        const jid = String(chat?.id || '').trim();
+        if (jid.endsWith('@newsletter')) {
+          recordDiscoveredChannel({
+            id: jid,
+            name: String(chat?.name || jid),
+          });
+        }
+      }
+    });
+
     sock.ev.on('messages.upsert', ({messages, type}) => {
       if (activeSock !== sock) return;
-      if (type !== 'notify') return;
-      const listener = onIncomingGroupMessageCallback;
-      if (!listener) return;
+      if (type !== 'notify' && type !== 'append') return;
 
       for (const webMsg of messages) {
         try {
           const remoteJid = String(webMsg.key?.remoteJid || '').trim();
           const messageId = String(webMsg.key?.id || '').trim();
-          if (!remoteJid.endsWith('@g.us') || !messageId) continue;
-          if (webMsg.key?.fromMe) continue;
+          if (!remoteJid || !messageId) continue;
+
+          const isGroupMsg = remoteJid.endsWith('@g.us');
+          const isChannelMsg = remoteJid.endsWith('@newsletter');
+          if (!isGroupMsg && !isChannelMsg) continue;
+          // Groups only process live 'notify' events; channels emit plaintext updates via 'append' in Baileys
+          if (isGroupMsg && type !== 'notify') continue;
+          if (isGroupMsg && webMsg.key?.fromMe) continue;
+
+          if (isChannelMsg) {
+            recordDiscoveredChannel({id: remoteJid});
+          }
 
           const rawTs = Number(webMsg.messageTimestamp || 0);
           const timestampMs = rawTs > 0 ? (rawTs > 1e12 ? rawTs : rawTs * 1000) : Date.now();
@@ -853,42 +998,63 @@ export async function startWhatsappDirectConnection(options?: {
           if (!text) continue;
 
           const hasImage = Boolean(unwrapped?.imageMessage);
-          const payload: IncomingWhatsappGroupMessage = {
-            messageId,
-            groupJid: remoteJid,
-            senderJid: webMsg.key?.participant || undefined,
-            text,
-            timestampMs,
-            hasImage,
-            downloadImage: async () => {
-              if (!hasImage) return null;
-              try {
-                const rawBuf = (await withTimeout(
-                  downloadMediaMessage(
-                    webMsg,
-                    'buffer',
-                    {},
-                    {
-                      logger: SILENT_LOGGER,
-                      reuploadRequest: sock.updateMediaMessage,
-                    },
-                  ),
-                  12_000,
-                  'Timeout ao baixar imagem da mensagem do grupo.',
-                )) as Buffer;
-                if (!Buffer.isBuffer(rawBuf) || rawBuf.length < 300 || rawBuf.length > MAX_IMAGE_BYTES) {
-                  return null;
-                }
-                const declaredMime = String(unwrapped?.imageMessage?.mimetype || '');
-                const detectedMime = detectImageMimeFromBuffer(rawBuf, declaredMime) || 'image/jpeg';
-                return {buffer: rawBuf, mimetype: detectedMime};
-              } catch {
+          const downloadImage = async (): Promise<{buffer: Buffer; mimetype: string} | null> => {
+            if (!hasImage) return null;
+            try {
+              const rawBuf = (await withTimeout(
+                downloadMediaMessage(
+                  webMsg,
+                  'buffer',
+                  {},
+                  {
+                    logger: SILENT_LOGGER,
+                    reuploadRequest: sock.updateMediaMessage,
+                  },
+                ),
+                12_000,
+                isChannelMsg
+                  ? 'Timeout ao baixar imagem da mensagem do canal.'
+                  : 'Timeout ao baixar imagem da mensagem do grupo.',
+              )) as Buffer;
+              if (!Buffer.isBuffer(rawBuf) || rawBuf.length < 300 || rawBuf.length > MAX_IMAGE_BYTES) {
                 return null;
               }
-            },
+              const declaredMime = String(unwrapped?.imageMessage?.mimetype || '');
+              const detectedMime = detectImageMimeFromBuffer(rawBuf, declaredMime) || 'image/jpeg';
+              return {buffer: rawBuf, mimetype: detectedMime};
+            } catch {
+              return null;
+            }
           };
 
-          void Promise.resolve(listener(payload)).catch(() => {});
+          if (isGroupMsg) {
+            const listener = onIncomingGroupMessageCallback;
+            if (!listener) continue;
+            const payload: IncomingWhatsappGroupMessage = {
+              messageId,
+              groupJid: remoteJid,
+              senderJid: webMsg.key?.participant || undefined,
+              text,
+              timestampMs,
+              hasImage,
+              downloadImage,
+            };
+            void Promise.resolve(listener(payload)).catch(() => {});
+          } else if (isChannelMsg) {
+            const channelListener = onIncomingChannelMessageCallback;
+            if (!channelListener) continue;
+            const knownChannel = discoveredChannelsMap.get(remoteJid);
+            const payload: IncomingWhatsappChannelMessage = {
+              messageId,
+              channelJid: remoteJid,
+              channelName: knownChannel?.name,
+              text,
+              timestampMs,
+              hasImage,
+              downloadImage,
+            };
+            void Promise.resolve(channelListener(payload)).catch(() => {});
+          }
         } catch {
           // Ignore malformed individual incoming message
         }
@@ -1150,6 +1316,7 @@ export async function disconnectWhatsappDirect(): Promise<WhatsappDirectPublicSt
   }
   clearAuthDir();
   groupMetadataCache.clear();
+  discoveredChannelsMap.clear();
   msgRetryCounterCache.flushAll();
   userDevicesCache.flushAll();
   sentMessageStore.clear();
@@ -1216,6 +1383,287 @@ export async function listWhatsappDirectGroups(): Promise<WhatsappDirectGroup[]>
   } catch {
     return cachedGroups;
   }
+}
+
+export function extractChannelInviteCode(
+  rawInput: string,
+): {type: 'jid' | 'invite'; key: string} | null {
+  const trimmed = String(rawInput || '').trim();
+  if (!trimmed || trimmed.length > 300) return null;
+
+  if (/^[0-9A-Za-z._-]+@newsletter$/i.test(trimmed)) {
+    return {type: 'jid', key: trimmed};
+  }
+
+  const urlMatch = trimmed.match(/whatsapp\.com\/channel\/([A-Za-z0-9_-]{8,64})/i);
+  if (urlMatch && urlMatch[1]) {
+    return {type: 'invite', key: urlMatch[1]};
+  }
+
+  // Allow pasting bare invite code (e.g. 0029Va...)
+  if (/^[A-Za-z0-9_-]{12,64}$/.test(trimmed)) {
+    return {type: 'invite', key: trimmed};
+  }
+
+  return null;
+}
+
+export async function resolveWhatsappDirectChannel(
+  rawInput: string,
+  followChannel = true,
+): Promise<{ok: boolean; channel?: WhatsappDirectChannel; error?: string}> {
+  if (!isWhatsappDirectConnected() || !activeSock) {
+    return {
+      ok: false,
+      error: 'Conecte o WhatsApp pelo QR Code acima antes de adicionar ou resolver canais.',
+    };
+  }
+
+  const parsed = extractChannelInviteCode(rawInput);
+  if (!parsed) {
+    return {
+      ok: false,
+      error:
+        'Link ou código de canal inválido. Cole um link como https://whatsapp.com/channel/0029Va... ou um JID @newsletter.',
+    };
+  }
+
+  try {
+    const rawMeta = await withTimeout(
+      activeSock.newsletterMetadata(parsed.type, parsed.key),
+      12_000,
+      'Tempo esgotado ao buscar informações do canal no WhatsApp.',
+    );
+    const channel = normalizeNewsletterMetadata(
+      rawMeta,
+      parsed.type === 'jid' ? parsed.key : undefined,
+    );
+    if (!channel) {
+      return {
+        ok: false,
+        error: 'Não foi possível localizar esse canal do WhatsApp. Verifique se o link está correto e público.',
+      };
+    }
+
+    if (parsed.type === 'invite' && !channel.inviteCode) {
+      channel.inviteCode = parsed.key;
+      recordDiscoveredChannel(channel);
+    }
+
+    if (followChannel) {
+      try {
+        await withTimeout(activeSock.newsletterFollow(channel.id), 8_000, 'Follow timeout');
+      } catch {
+        // Non-fatal if already following or restricted
+      }
+      try {
+        await withTimeout(
+          activeSock.subscribeNewsletterUpdates(channel.id),
+          8_000,
+          'Subscribe timeout',
+        );
+      } catch {
+        // Non-fatal; fallback polling still covers this channel
+      }
+    }
+
+    return {ok: true, channel};
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? `Falha ao localizar canal no WhatsApp: ${err.message}`
+          : 'Falha ao localizar canal no WhatsApp.',
+    };
+  }
+}
+
+export async function listWhatsappDirectChannels(
+  knownChannels: Array<{
+    jid: string;
+    name?: string;
+    inviteCode?: string;
+    subscribers?: number;
+    verified?: boolean;
+  }> = [],
+): Promise<WhatsappDirectChannel[]> {
+  for (const item of knownChannels) {
+    if (item?.jid && item.jid.endsWith('@newsletter')) {
+      recordDiscoveredChannel({
+        id: item.jid,
+        name: item.name,
+        inviteCode: item.inviteCode,
+        subscribers: item.subscribers,
+        verified: item.verified,
+      });
+    }
+  }
+
+  const sock = activeSock;
+  if (isWhatsappDirectConnected() && sock) {
+    const toEnrich = Array.from(discoveredChannelsMap.values())
+      .filter((ch) => ch.name === ch.id || ch.subscribers === undefined)
+      .slice(0, 10);
+
+    await Promise.allSettled(
+      toEnrich.map(async (ch) => {
+        try {
+          const meta = await withTimeout(
+            sock.newsletterMetadata('jid', ch.id),
+            7_000,
+            'Channel metadata timeout',
+          );
+          normalizeNewsletterMetadata(meta, ch.id);
+        } catch {
+          // Keep existing cached entry
+        }
+      }),
+    );
+  }
+
+  return Array.from(discoveredChannelsMap.values()).sort((a, b) =>
+    a.name.localeCompare(b.name, 'pt-BR'),
+  );
+}
+
+export async function subscribeWhatsappDirectChannels(jids: string[]): Promise<number> {
+  const sock = activeSock;
+  if (!isWhatsappDirectConnected() || !sock) return 0;
+
+  const uniqueJids = Array.from(
+    new Set(jids.map((j) => String(j || '').trim()).filter((j) => j.endsWith('@newsletter'))),
+  ).slice(0, 15);
+
+  let subscribedCount = 0;
+  for (const jid of uniqueJids) {
+    try {
+      await withTimeout(sock.subscribeNewsletterUpdates(jid), 8_000, 'Subscribe timeout');
+      subscribedCount += 1;
+    } catch {
+      // Non-fatal; polling covers channels where live subscribe fails
+    }
+  }
+  return subscribedCount;
+}
+
+function extractNewsletterMessageNodes(node: BinaryNode | undefined | null): BinaryNode[] {
+  if (!node) return [];
+  const messagesContainer =
+    getBinaryNodeChild(node, 'messages') || getBinaryNodeChild(node, 'message_updates');
+  if (messagesContainer) {
+    return getBinaryNodeChildren(messagesContainer, 'message');
+  }
+  return getBinaryNodeChildren(node, 'message');
+}
+
+export async function pollWhatsappDirectChannels(
+  jids: string[],
+  sinceSec: number,
+): Promise<{checked: number; emitted: number}> {
+  const sock = activeSock;
+  const listener = onIncomingChannelMessageCallback;
+  if (!isWhatsappDirectConnected() || !sock || !listener) {
+    return {checked: 0, emitted: 0};
+  }
+
+  const uniqueJids = Array.from(
+    new Set(jids.map((j) => String(j || '').trim()).filter((j) => j.endsWith('@newsletter'))),
+  ).slice(0, 15);
+
+  let checked = 0;
+  let emitted = 0;
+  const safeSinceSec = Math.max(0, Math.floor(sinceSec));
+
+  for (const jid of uniqueJids) {
+    checked += 1;
+    try {
+      const responseNode = await withTimeout(
+        sock.newsletterFetchMessages(jid, 6, safeSinceSec, 0),
+        10_000,
+        'Timeout ao buscar posts recentes do canal.',
+      );
+      const messageNodes = extractNewsletterMessageNodes(responseNode);
+      const knownChannel = discoveredChannelsMap.get(jid);
+
+      for (const msgNode of messageNodes) {
+        try {
+          const plaintextNode = getBinaryNodeChild(msgNode, 'plaintext');
+          const rawBytes = plaintextNode?.content;
+          if (!(rawBytes instanceof Uint8Array) || rawBytes.length === 0) continue;
+
+          const decodedMessage = proto.Message.decode(rawBytes);
+          const unwrapped = unwrapIncomingMessageContent(decodedMessage);
+          const text = extractTextFromIncomingMessage(unwrapped);
+          if (!text) continue;
+
+          const messageId = String(
+            msgNode.attrs?.server_id || msgNode.attrs?.id || '',
+          ).trim();
+          if (!messageId) continue;
+
+          const rawTs = Number(msgNode.attrs?.t || 0);
+          const timestampMs = rawTs > 0 ? (rawTs > 1e12 ? rawTs : rawTs * 1000) : Date.now();
+          if (safeSinceSec > 0 && timestampMs < safeSinceSec * 1000) continue;
+
+          const hasImage = Boolean(unwrapped?.imageMessage);
+          const syntheticWebMsg = proto.WebMessageInfo.fromObject({
+            key: {
+              remoteJid: jid,
+              id: messageId,
+              fromMe: false,
+            },
+            message: decodedMessage,
+            messageTimestamp: Math.floor(timestampMs / 1000),
+          });
+
+          const payload: IncomingWhatsappChannelMessage = {
+            messageId,
+            channelJid: jid,
+            channelName: knownChannel?.name,
+            text,
+            timestampMs,
+            hasImage,
+            downloadImage: async () => {
+              if (!hasImage) return null;
+              try {
+                const rawBuf = (await withTimeout(
+                  downloadMediaMessage(
+                    syntheticWebMsg,
+                    'buffer',
+                    {},
+                    {
+                      logger: SILENT_LOGGER,
+                      reuploadRequest: sock.updateMediaMessage,
+                    },
+                  ),
+                  12_000,
+                  'Timeout ao baixar imagem do post do canal.',
+                )) as Buffer;
+                if (!Buffer.isBuffer(rawBuf) || rawBuf.length < 300 || rawBuf.length > MAX_IMAGE_BYTES) {
+                  return null;
+                }
+                const declaredMime = String(unwrapped?.imageMessage?.mimetype || '');
+                const detectedMime = detectImageMimeFromBuffer(rawBuf, declaredMime) || 'image/jpeg';
+                return {buffer: rawBuf, mimetype: detectedMime};
+              } catch {
+                return null;
+              }
+            },
+          };
+
+          emitted += 1;
+          await Promise.resolve(listener(payload));
+        } catch {
+          // Ignore individual undecodable newsletter item
+        }
+      }
+    } catch {
+      // Non-fatal: continue polling remaining channels
+    }
+  }
+
+  return {checked, emitted};
 }
 
 function isPrivateOrBlockedHost(hostname: string): boolean {
