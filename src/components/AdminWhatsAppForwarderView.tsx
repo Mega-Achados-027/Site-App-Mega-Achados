@@ -317,11 +317,11 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
       const queuedCount = typeof data.queuedCount === 'number' ? data.queuedCount : data.totalCount;
       if (data.mode === 'direct_qr') {
         setGroupActionFeedback(
-          `${queuedCount} oferta(s) ativa(s) adicionada(s) na fila anti-banimento do WhatsApp (envio automático com delay aleatório de 60s a 180s).`,
+          `${queuedCount} oferta(s) ativa(s) adicionada(s) na fila anti-banimento do WhatsApp (envio automático com delay aleatório de 30s a 100s).`,
         );
       } else if (data.mode === 'webhook') {
         setGroupActionFeedback(
-          `${queuedCount} oferta(s) ativa(s) adicionada(s) na fila anti-banimento via Webhook (delay aleatório de 60s a 180s).`,
+          `${queuedCount} oferta(s) ativa(s) adicionada(s) na fila anti-banimento via Webhook (delay aleatório de 30s a 100s).`,
         );
       } else {
         setGroupActionFeedback(
@@ -502,7 +502,7 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
                 ? `Delay sorteado: ${whatsappQueueStatus.nextDelaySec}s${queueRemainingSec !== null ? ` (${queueRemainingSec}s)` : ''}`
                 : pendingGroupCount > 0
                   ? `${pendingGroupCount} pronta(s) no histórico`
-                  : 'Fila vazia · delay 60s–180s'}
+                  : 'Fila vazia · delay 30s–100s'}
           </p>
         </div>
 
@@ -828,7 +828,7 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
                     ? `Delay sorteado para o próximo disparo: ${whatsappQueueStatus.nextDelaySec}s${queueRemainingSec !== null ? ` · enviando em ${queueRemainingSec}s` : ''}`
                     : whatsappQueueStatus?.lastSentTitle
                       ? `Último envio concluído: ${whatsappQueueStatus.lastSentTitle}`
-                      : `Proteção ativa: intervalo aleatório de ${whatsappQueueStatus?.minDelaySec ?? 60}s a ${whatsappQueueStatus?.maxDelaySec ?? 180}s entre disparos (sem filas duplicadas).`}
+                      : `Proteção ativa: intervalo aleatório de ${whatsappQueueStatus?.minDelaySec ?? 30}s a ${whatsappQueueStatus?.maxDelaySec ?? 100}s entre disparos (sem filas duplicadas).`}
               </p>
             </div>
             <span className="text-[11px] font-mono-num font-semibold px-2.5 py-1 rounded-lg bg-white dark:bg-[#0B0C10] border border-zinc-200 dark:border-zinc-800 text-amber-700 dark:text-yellow-400 shrink-0 self-start sm:self-center">
@@ -836,7 +836,7 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
                 ? `Delay: ${whatsappQueueStatus.nextDelaySec}s`
                 : whatsappQueueStatus?.isProcessing
                   ? 'Enviando...'
-                  : '60s–180s'}
+                  : `${whatsappQueueStatus?.minDelaySec ?? 30}s–${whatsappQueueStatus?.maxDelaySec ?? 100}s`}
             </span>
           </div>
 

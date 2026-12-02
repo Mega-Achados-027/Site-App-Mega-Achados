@@ -72,6 +72,7 @@ import {
   autoRestoreWhatsappDirectSession,
   disconnectWhatsappDirect,
   exportWhatsappDirectSessionBundle,
+  fetchSafeWhatsappImage,
   getWhatsappDirectStatus,
   gracefulShutdownWhatsappDirect,
   importWhatsappDirectSessionBundle,
@@ -2016,7 +2017,7 @@ function sanitizeWhatsappChannelMirrorConfig(raw: unknown): WhatsappChannelMirro
   };
 }
 
-// --- Anti-Ban Randomized WhatsApp Group Dispatch Queue (60s–180s with Single-Worker Lock) ---
+// --- Anti-Ban Randomized WhatsApp Group Dispatch Queue (30s–100s with Single-Worker Lock) ---
 
 type WhatsappQueuedGroupItem =
   | {
@@ -2035,8 +2036,8 @@ type WhatsappQueuedGroupItem =
       imageMimetype?: string | null;
     };
 
-const WHATSAPP_QUEUE_MIN_DELAY_SEC = 60;
-const WHATSAPP_QUEUE_MAX_DELAY_SEC = 180;
+const WHATSAPP_QUEUE_MIN_DELAY_SEC = 30;
+const WHATSAPP_QUEUE_MAX_DELAY_SEC = 100;
 
 const whatsappGroupQueue: WhatsappQueuedGroupItem[] = [];
 const whatsappGroupQueueIds = new Set<string>();
@@ -2310,7 +2311,7 @@ async function runWhatsappGroupQueueWorker(): Promise<void> {
         console.warn('[WhatsApp Queue] Falha ao disparar item da fila:', err);
       }
 
-      // If more deals remain in the queue (including any added by a 5-min scan while we were busy), wait a random 60-180s delay
+      // If more deals remain in the queue (including any added by a 5-min scan while we were busy), wait a random 30-100s delay
       if (whatsappGroupQueue.length > 0) {
         const delaySec = rollWhatsappQueueDelaySec();
         whatsappQueueStatus = {
@@ -2558,6 +2559,20 @@ function stripCompetitorAffiliateParams(rawUrl: string, store: StoreConfig): str
       'forceInApp',
       'af_siteid',
       'af_sub_siteid',
+      'af_click_lookback',
+      'gads_t_sig',
+      'uls_trackid',
+      'sp_atk',
+      'xptdk',
+      'mmp_pid',
+      'aff_short_key',
+      'smtt',
+      'evcode',
+      'publish_id',
+      'sub_id',
+      'sub_id1',
+      'sub_id2',
+      'sub_id3',
       'utm_source',
       'utm_medium',
       'utm_campaign',
@@ -2584,6 +2599,16 @@ function stripCompetitorAffiliateParams(rawUrl: string, store: StoreConfig): str
       const asinMatch = parsed.pathname.match(/\/(?:dp|gp\/product|gp\/aw\/d|product)\/([A-Z0-9]{10})(?:[\/?#]|$)/i);
       if (asinMatch?.[1]) {
         return `https://www.amazon.com.br/dp/${asinMatch[1].toUpperCase()}`;
+      }
+    }
+    // Canonicalize Shopee product URLs cleanly (remove all huge gads_t_sig / ad tracking params!)
+    if (host.includes('shopee.')) {
+      const isProductPath =
+        /-i\.\d+\.\d+/i.test(parsed.pathname) || /\/product\/\d+\/\d+/i.test(parsed.pathname);
+      if (isProductPath) {
+        parsed.search = '';
+        parsed.hash = '';
+        return parsed.toString();
       }
     }
     // Canonicalize Mercado Livre /p/MLB... or /MLB-... cleanly
@@ -2630,7 +2655,10 @@ async function unwrapPromoShortlinkUrl(rawUrl: string): Promise<string> {
       const isDirectKabum = host.includes('kabum.com.br') && /\/produto\/\d+/i.test(parsed.pathname);
       const isDirectMagalu =
         host.includes('magazineluiza.com.br') && /\/p\/[a-z0-9]+/i.test(parsed.pathname);
-      if (isDirectAmazon || isDirectMl || isDirectKabum || isDirectMagalu) {
+      const isDirectShopee =
+        host.includes('shopee.') &&
+        (/-i\.\d+\.\d+/i.test(parsed.pathname) || /\/product\/\d+\/\d+/i.test(parsed.pathname));
+      if (isDirectAmazon || isDirectMl || isDirectKabum || isDirectMagalu || isDirectShopee) {
         return currentUrl;
       }
 
@@ -2766,10 +2794,161 @@ function isCompetitorInviteOrChannelUrl(urlStr: string): boolean {
     if (host === 'chat.whatsapp.com') return true;
     if (host === 'whatsapp.com' && parsed.pathname.toLowerCase().startsWith('/channel/')) return true;
     if (host === 't.me' || host === 'telegram.me') return true;
+    if (
+      host === 'instagram.com' ||
+      host === 'tiktok.com' ||
+      host === 'linktr.ee' ||
+      host === 'bio.link' ||
+      host === 'beacons.ai' ||
+      host === 'youtube.com' ||
+      host === 'youtu.be' ||
+      host === 'x.com' ||
+      host === 'twitter.com'
+    ) {
+      return true;
+    }
+    if (host === 'wa.me') {
+      const ownDigits = String(state.botConfig.whatsappPhone || '').replace(/\D/g, '');
+      const linkDigits = parsed.pathname.replace(/\D/g, '');
+      if (!ownDigits || !linkDigits || !linkDigits.endsWith(ownDigits.slice(-8))) {
+        return true;
+      }
+    }
     return false;
   } catch {
     return false;
   }
+}
+
+const GENERIC_SOURCE_NAME_WORDS = new Set([
+  'grupo',
+  'canal',
+  'ofertas',
+  'oferta',
+  'promocoes',
+  'promocao',
+  'promos',
+  'promo',
+  'descontos',
+  'desconto',
+  'achados',
+  'achadinhos',
+  'cupons',
+  'cupom',
+  'brasil',
+  'oficial',
+  'vip',
+  'gratis',
+  'melhores',
+  'diarias',
+  'loja',
+  'lojas',
+  'mega',
+  'tech',
+  'gamer',
+  'para',
+  'com',
+]);
+
+function normalizeTextForBrandCheck(input: string): string {
+  return input
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+function stripCompetitorBrandingLines(text: string, sourceName?: string): string {
+  const sourceKeywords = sourceName
+    ? normalizeTextForBrandCheck(sourceName)
+        .replace(/[^a-z0-9\s]+/g, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 4 && !GENERIC_SOURCE_NAME_WORDS.has(w))
+    : [];
+
+  const isProtectedOfferLine = (line: string): boolean => {
+    const trimmed = line.trim();
+    if (!trimmed) return false;
+    // Never remove lines that carry the product link, price, or coupon code
+    if (/https?:\/\//i.test(trimmed)) return true;
+    if (/\b(?:r\$|de:\s*~?\d|por:\s*\*?\d|cupom|c[óo]digo)\b/i.test(trimmed)) return true;
+    return false;
+  };
+
+  const isCompetitorPropagandaLine = (line: string): boolean => {
+    const trimmed = line.trim();
+    if (!trimmed || isProtectedOfferLine(trimmed)) return false;
+
+    const norm = normalizeTextForBrandCheck(trimmed);
+
+    // 1. Mentions any distinctive word from the source competitor group/channel name
+    if (sourceKeywords.length > 0 && !norm.includes('mega achados') && !norm.includes('027')) {
+      for (const kw of sourceKeywords) {
+        if (new RegExp(`\\b${kw}\\b`, 'i').test(norm)) {
+          return true;
+        }
+      }
+    }
+
+    // 2. Social handles (@canal, @loja, @fulano)
+    if (/(?:^|\s)@[a-z0-9._]{3,30}\b/i.test(trimmed)) {
+      return true;
+    }
+
+    // 3. Explicit competitor slogans, group/channel shoutouts, follow prompts, credits
+    if (
+      /\b(so\s+traz\s+promo|trazendo\s+promo|traz\s+as\s+melhores|so\s+aqui\s+no|siga\s+(?:o|a|nosso|nossa|a\s+gente)|segue\s+(?:o|a|la|nosso)|entre\s+(?:no|na|em)\s+(?:nosso|nossa|grupo|canal)|acesse\s+(?:nosso|o)\s+(?:grupo|canal|site)|participe\s+(?:do|da)\s+(?:grupo|canal)|link\s+na\s+bio|mais\s+(?:ofertas|promos|promocoes)\s+(?:no|na|em)|compartilhe\s+(?:nosso|o)\s+(?:grupo|canal)|convide\s+seus\s+amigos|creditos?:|postado\s+por|enviado\s+por|achados\s+do\s+|promos?\s+do\s+|ofertas\s+do\s+|canal\s+do\s+|grupo\s+do\s+|garimpo\s+do\s+|o\s+branquinho)\b/i.test(
+        norm,
+      )
+    ) {
+      return true;
+    }
+
+    // 4. Orphan invite/social label left behind after stripping competitor URL
+    if (
+      /^(?:👉|👇|📲|🔥|🚨|💬|📢|⚡|✅)?\s*(?:entre|acesse|participe|link|nosso\s+grupo|nosso\s+canal|grupo\s+vip|canal\s+vip|instagram|telegram|tiktok|youtube)\b[^a-z0-9]*$/i.test(
+        norm,
+      ) ||
+      /^(?:👉|👇|📲|🔥|🚨)?\s*(?:entre|acesse|participe|link)\s+(?:no|do|nosso)\s+(?:grupo|canal)\b/i.test(
+        norm,
+      )
+    ) {
+      return true;
+    }
+
+    return false;
+  };
+
+  let lines = text.split('\n').filter((line) => !isCompetitorPropagandaLine(line));
+
+  // 5. Inspect leading hype-only banner line (e.g. ALL CAPS shoutout before the real product title)
+  const firstNonEmptyIdx = lines.findIndex((l) => l.trim().length > 0);
+  if (firstNonEmptyIdx !== -1) {
+    const firstLine = lines[firstNonEmptyIdx].trim();
+    const remainingNonEmpty = lines
+      .slice(firstNonEmptyIdx + 1)
+      .filter((l) => l.trim().length > 0);
+    // Only consider stripping the first line if there are still >= 2 meaningful lines after it (e.g. product title + price/link)
+    if (remainingNonEmpty.length >= 2 && !isProtectedOfferLine(firstLine)) {
+      const normFirst = normalizeTextForBrandCheck(firstLine);
+      const lettersOnly = firstLine.replace(/[^a-zA-ZÀ-ÿ]/g, '');
+      const upperRatio =
+        lettersOnly.length >= 8
+          ? firstLine.replace(/[^A-ZÀ-Ý]/g, '').length / lettersOnly.length
+          : 0;
+      const looksLikeCompetitorHypeIntro =
+        /\b(promo\s+boa|so\s+traz|corre|olha\s+isso|olha\s+o\s+que|chegou\s+promo|bom\s+dia|boa\s+tarde|boa\s+noite|galera|pessoal|meu\s+povo|familia|aproveita\s+que|correee|bugou\s+tudo)\b/i.test(
+          normFirst,
+        ) &&
+        !/\b(gb|tb|ram|ssd|hz|w|v|pol|cm|mm|kg|ml|ddr\d|am\d|rtx|gtx|ryzen|intel|core|iphone|samsung|xiaomi|lg|sony|jbl|philips|mondial|arno|electrolux|brastemp|consul|placa|monitor|notebook|celular|tv|fone|teclado|mouse|cadeira|mesa|tenis|air\s*fryer)\b/i.test(
+          normFirst,
+        );
+      if (looksLikeCompetitorHypeIntro || (upperRatio >= 0.85 && firstLine.length <= 65 && /\b(promo|oferta|corre|chama|avisa|traz)\b/i.test(normFirst))) {
+        lines.splice(firstNonEmptyIdx, 1);
+      }
+    }
+  }
+
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 async function convertGroupPromoMessageWithAffiliates(
@@ -2777,6 +2956,7 @@ async function convertGroupPromoMessageWithAffiliates(
   options?: {
     replaceCompetitorInvites?: boolean;
     appendFooter?: boolean;
+    sourceName?: string;
   },
 ): Promise<{
   convertedMessage: string;
@@ -2830,26 +3010,12 @@ async function convertGroupPromoMessageWithAffiliates(
     rewritten = rewritten.split(orig).join(nextVal);
   }
 
-  // Clean up orphan lines left behind if a competitor invite link was stripped
-  rewritten = rewritten
-    .split('\n')
-    .filter((line) => {
-      const trimmed = line.trim();
-      if (!replaceCompetitorInvites) return true;
-      // Drop lines that only say "Entre no grupo:" with no URL remaining
-      if (
-        !trimmed.includes('http') &&
-        /^(?:👉|👇|📲|🔥|🚨)?\s*(?:entre|acesse|participe|link)\s+(?:no|do|nosso)\s+(?:grupo|canal)\b/i.test(
-          trimmed,
-        )
-      ) {
-        return false;
-      }
-      return true;
-    })
-    .join('\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  // Strip competitor branding, shoutout banners, social handles, and orphan invite lines
+  if (replaceCompetitorInvites) {
+    rewritten = stripCompetitorBrandingLines(rewritten, options?.sourceName);
+  } else {
+    rewritten = rewritten.replace(/\n{3,}/g, '\n\n').trim();
+  }
 
   if (
     appendFooter &&
@@ -2864,6 +3030,81 @@ async function convertGroupPromoMessageWithAffiliates(
     convertedLinks,
     unmatchedUrls,
   };
+}
+
+async function resolveFallbackProductImageForMirror(
+  convertedLinks: WhatsappMirrorConvertedLink[],
+  cleanedMessage: string,
+): Promise<{buffer: Buffer; mimetype: string} | null> {
+  const primaryLink = convertedLinks[0];
+  let productQuery = '';
+
+  // 1. Try direct metadata extraction from the resolved product URL (works for Amazon, KaBuM, Magalu, and sometimes Shopee)
+  if (primaryLink?.resolvedUrl) {
+    try {
+      const meta = await extractProductMetadataFromAnyUrl(primaryLink.resolvedUrl);
+      if (meta.imageUrl) {
+        const directImg = await fetchSafeWhatsappImage(meta.imageUrl);
+        if (directImg) return directImg;
+      }
+      if (meta.searchQuery && meta.searchQuery.length >= 4 && !/^produto de /i.test(meta.searchQuery)) {
+        productQuery = meta.searchQuery;
+      }
+    } catch {
+      // Fall through to message-title lookup
+    }
+  }
+
+  // 2. Extract product title directly from the mirrored message if URL slug didn't yield one
+  if (!productQuery) {
+    const titleLine = cleanedMessage
+      .split('\n')
+      .map((l) => l.replace(/[*_~`]/g, '').trim())
+      .find(
+        (l) =>
+          l.length >= 8 &&
+          !/https?:\/\//i.test(l) &&
+          !/^(?:de:|por:|cupom|use o cupom|compre aqui|garanta|aproveite|r\$)/i.test(l) &&
+          !/megaachados027/i.test(l),
+      );
+    if (titleLine) {
+      productQuery = titleLine.replace(/[^\p{L}\p{N}\s\-./]+/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 90);
+    }
+  }
+
+  if (!productQuery || productQuery.length < 4) return null;
+
+  // 3. Fast check against existing announcedDeals / monitored products in memory first
+  const qTokens = normalizeSearchTokens(productQuery);
+  if (qTokens.length >= 2) {
+    const dealMatch = state.announcedDeals.find(
+      (d) => d.imageUrl && scoreTitleMatch(qTokens, d.productName) >= 0.65,
+    );
+    if (dealMatch?.imageUrl) {
+      const img = await fetchSafeWhatsappImage(dealMatch.imageUrl);
+      if (img) return img;
+    }
+  }
+
+  // 4. Live cross-store lookup to obtain a real product photo (crucial for Shopee posts that arrive without image!)
+  try {
+    const searchRes = await searchProductAcrossConfiguredStores(productQuery);
+    const candidateImageUrls: string[] = [];
+    if (searchRes.productImageUrl) candidateImageUrls.push(searchRes.productImageUrl);
+    for (const offer of searchRes.results) {
+      if (offer.imageUrl && !candidateImageUrls.includes(offer.imageUrl)) {
+        candidateImageUrls.push(offer.imageUrl);
+      }
+    }
+    for (const imgUrl of candidateImageUrls.slice(0, 4)) {
+      const fetched = await fetchSafeWhatsappImage(imgUrl);
+      if (fetched) return fetched;
+    }
+  } catch {
+    // Non-fatal: send text-only if all image sources fail
+  }
+
+  return null;
 }
 
 function updateWhatsappMirrorLogEntry(
@@ -3064,6 +3305,7 @@ async function handleIncomingGroupMessageForMirror(
   const conversion = await convertGroupPromoMessageWithAffiliates(msg.text, {
     replaceCompetitorInvites: cfg.replaceCompetitorInvites,
     appendFooter: cfg.appendFooter,
+    sourceName: sourceMatch.subject || sourceMatch.jid,
   });
 
   if (cfg.onlyWithConvertedAffiliateLink && conversion.convertedLinks.length === 0) {
@@ -3084,12 +3326,20 @@ async function handleIncomingGroupMessageForMirror(
   mirroredPromoDedupeMap.set(promoFingerprint, now);
 
   let downloadedMedia: {buffer: Buffer; mimetype: string} | null = null;
-  if (cfg.preserveImage !== false && msg.hasImage) {
-    downloadedMedia = await msg.downloadImage();
+  if (cfg.preserveImage !== false) {
+    if (msg.hasImage) {
+      downloadedMedia = await msg.downloadImage();
+    }
+    if (!downloadedMedia && conversion.convertedLinks.length > 0) {
+      downloadedMedia = await resolveFallbackProductImageForMirror(
+        conversion.convertedLinks,
+        conversion.convertedMessage,
+      );
+    }
   }
 
   const firstLine =
-    msg.text
+    conversion.convertedMessage
       .split('\n')
       .map((l) => l.trim())
       .find((l) => l.length > 3) || msg.text.trim();
@@ -3144,6 +3394,7 @@ async function handleIncomingChannelMessageForMirror(
   const conversion = await convertGroupPromoMessageWithAffiliates(msg.text, {
     replaceCompetitorInvites: cfg.replaceCompetitorInvites,
     appendFooter: cfg.appendFooter,
+    sourceName: sourceMatch.name || msg.channelName || sourceMatch.jid,
   });
 
   if (cfg.onlyWithConvertedAffiliateLink && conversion.convertedLinks.length === 0) {
@@ -3164,12 +3415,20 @@ async function handleIncomingChannelMessageForMirror(
   mirroredPromoDedupeMap.set(promoFingerprint, now);
 
   let downloadedMedia: {buffer: Buffer; mimetype: string} | null = null;
-  if (cfg.preserveImage !== false && msg.hasImage) {
-    downloadedMedia = await msg.downloadImage();
+  if (cfg.preserveImage !== false) {
+    if (msg.hasImage) {
+      downloadedMedia = await msg.downloadImage();
+    }
+    if (!downloadedMedia && conversion.convertedLinks.length > 0) {
+      downloadedMedia = await resolveFallbackProductImageForMirror(
+        conversion.convertedLinks,
+        conversion.convertedMessage,
+      );
+    }
   }
 
   const firstLine =
-    msg.text
+    conversion.convertedMessage
       .split('\n')
       .map((l) => l.trim())
       .find((l) => l.length > 3) || msg.text.trim();

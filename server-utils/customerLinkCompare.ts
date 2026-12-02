@@ -274,6 +274,22 @@ function buildCompactSearchQuery(title: string): string {
   return words.slice(0, 11).join(' ').slice(0, 100);
 }
 
+function formatSlugToReadableTitle(slug: string): string {
+  const minorWords = new Set(['de', 'da', 'do', 'das', 'dos', 'e', 'em', 'para', 'com', 'sem', 'por', 'a', 'o', 'no', 'na']);
+  return slug
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((word, idx) => {
+      const lower = word.toLowerCase();
+      if (/^\d+(gb|tb|mb|cm|mm|kg|ml|l|w|v|hz|pol|m)$/i.test(word)) {
+        return word.toUpperCase();
+      }
+      if (idx > 0 && minorWords.has(lower)) return lower;
+      return lower.charAt(0).toUpperCase() + lower.slice(1);
+    })
+    .join(' ');
+}
+
 function extractTitleFromUrlSlug(urlObj: URL): string {
   const segments = urlObj.pathname
     .split('/')
@@ -297,12 +313,48 @@ function extractTitleFromUrlSlug(urlObj: URL): string {
   const best = segments[0]
     .replace(/\.(html?|php|aspx)$/i, '')
     .replace(/-i\.\d+\.\d+$/i, '')
+    .replace(/-?_JM$/i, '')
     .replace(/^MLB-?\d+-/i, '')
     .replace(/[-_+]+/g, ' ')
     .replace(/\b[A-Z0-9]{10,}\b/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  return best.slice(0, 110);
+  return formatSlugToReadableTitle(best).slice(0, 120);
+}
+
+const BOT_WALL_TITLE_RE =
+  /^(access denied|just a moment|attention required|robot check|captcha|cloudflare|ddos|403|404|503|error|erro|seguran[çc]a|verifica[çc][ãa]o(\s+de\s+seguran[çc]a)?|verifique|identifica[çc][ãa]o|login|entrar|fa[çc]a\s+login|acesse\s+sua\s+conta|ol[áa]!|confirme|bloqueado|p[áa]gina\s+n[ãa]o\s+encontrada|amazon(\.com\.br)?|mercado\s*livre(\s+brasil)?|shopee(\s+brasil)?|magalu|magazine\s+luiza|kabum!?|casas\s+bahia|aliexpress|americanas|submarino)$/i;
+
+const BOT_WALL_PHRASE_RE =
+  /(verifica[çc][ãa]o\s+de\s+seguran[çc]a|n[ãa]o\s+sou\s+um\s+rob[ôo]|para\s+continuar,?\s+digite|access\s+denied|just\s+a\s+moment|robot\s+check|attention\s+required|please\s+verify\s+you\s+are\s+a\s+human|fa[çc]a\s+login\s+para\s+continuar)/i;
+
+function normalizeOverlapTokens(text: string): string[] {
+  const stop = new Set([
+    'de', 'da', 'do', 'das', 'dos', 'para', 'com', 'sem', 'em', 'por', 'na', 'no', 'e', 'a', 'o',
+  ]);
+  return text
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !stop.has(w));
+}
+
+function hasAnySlugOverlap(candidateTitle: string, slugTitle: string): boolean {
+  const slugTokens = normalizeOverlapTokens(slugTitle);
+  if (slugTokens.length < 2) return true;
+  const titleTokens = new Set(normalizeOverlapTokens(candidateTitle));
+  if (titleTokens.size === 0) return false;
+  for (const st of slugTokens) {
+    if (titleTokens.has(st)) return true;
+    for (const tt of titleTokens) {
+      if (tt.length >= 4 && st.length >= 4 && (tt.startsWith(st) || st.startsWith(tt))) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function extractMetaContent(html: string, attrName: string, attrValue: string): string {
@@ -442,6 +494,11 @@ export async function extractProductMetadataFromAnyUrl(
   const finalParsed = new URL(finalUrl);
   const sourceDomain = finalParsed.hostname.toLowerCase().replace(/^www\./, '');
   const sourceStoreName = formatStoreNameFromDomain(sourceDomain);
+  // Extract descriptive slug from both initial pasted URL and final URL (handles redirects to login/security walls!)
+  const initialSlugTitle = extractTitleFromUrlSlug(initialSafe);
+  const finalSlugTitle = extractTitleFromUrlSlug(finalParsed);
+  const slugTitle =
+    finalSlugTitle.length >= initialSlugTitle.length ? finalSlugTitle : initialSlugTitle;
 
   let title = '';
   let imageUrl: string | undefined;
@@ -465,35 +522,42 @@ export async function extractProductMetadataFromAnyUrl(
       if (titleTag) title = cleanProductTitle(titleTag);
     }
 
-    // Ignore generic bot-wall titles (e.g. "Access Denied", "Just a moment", "Robot Check")
-    if (
-      /^(access denied|just a moment|attention required|robot check|captcha|403|404|p[áa]gina n[ãa]o encontrada|amazon\.com\.br|mercado livre|shopee|magalu|kabum)$/i.test(
-        title.trim(),
-      )
-    ) {
+    // Reject generic bot-wall / security / login titles (e.g. Mercado Livre "Segurança", "Access Denied", "Just a moment")
+    const isBotWallTitle =
+      !title ||
+      BOT_WALL_TITLE_RE.test(title.trim()) ||
+      BOT_WALL_PHRASE_RE.test(title.trim());
+
+    // Also reject HTML metadata when a rich URL slug exists and the fetched HTML title has ZERO word overlap with it
+    const htmlRedirectedToUnrelatedPage =
+      slugTitle.length >= 10 && title.length > 0 && !hasAnySlugOverlap(title, slugTitle);
+
+    if (isBotWallTitle || htmlRedirectedToUnrelatedPage) {
       title = '';
-    }
-
-    if (!imageUrl) {
-      const ogImg =
-        extractMetaContent(html, 'property', 'og:image') ||
-        extractMetaContent(html, 'name', 'twitter:image');
-      if (ogImg && /^https?:\/\//i.test(ogImg)) {
-        imageUrl = ogImg;
+      imageUrl = undefined;
+      extractedPrice = null;
+    } else {
+      if (!imageUrl) {
+        const ogImg =
+          extractMetaContent(html, 'property', 'og:image') ||
+          extractMetaContent(html, 'name', 'twitter:image');
+        if (ogImg && /^https?:\/\//i.test(ogImg)) {
+          imageUrl = ogImg;
+        }
       }
-    }
 
-    if (extractedPrice === null) {
-      const metaPrice =
-        extractMetaContent(html, 'property', 'product:price:amount') ||
-        extractMetaContent(html, 'property', 'og:price:amount') ||
-        extractMetaContent(html, 'name', 'twitter:data1');
-      extractedPrice = parseNumericPrice(metaPrice);
+      if (extractedPrice === null) {
+        const metaPrice =
+          extractMetaContent(html, 'property', 'product:price:amount') ||
+          extractMetaContent(html, 'property', 'og:price:amount') ||
+          extractMetaContent(html, 'name', 'twitter:data1');
+        extractedPrice = parseNumericPrice(metaPrice);
+      }
     }
   }
 
   if (!title || title.length < 4) {
-    title = extractTitleFromUrlSlug(finalParsed);
+    title = slugTitle;
   }
 
   const finalTitle = title || `Produto de ${sourceStoreName}`;

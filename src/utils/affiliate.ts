@@ -211,6 +211,43 @@ export function buildAffiliateUrl(rawUrl: string, store?: StoreConfig | null): s
       return parsed.toString();
     }
 
+    const isShopee = store.id === 'shopee' || host.includes('shopee.');
+    if (isShopee) {
+      // Strip dirty competitor/ad tracking query params (gads_t_sig, uls_trackid, sp_atk, etc.)
+      const isProductPage =
+        /-i\.\d+\.\d+/i.test(parsed.pathname) || /\/product\/\d+\/\d+/i.test(parsed.pathname);
+      if (isProductPage) {
+        parsed.search = '';
+        parsed.hash = '';
+      } else {
+        for (const key of [
+          'gads_t_sig',
+          'uls_trackid',
+          'sp_atk',
+          'xptdk',
+          'mmp_pid',
+          'af_siteid',
+          'af_sub_siteid',
+          'af_click_lookback',
+          'utm_source',
+          'utm_medium',
+          'utm_campaign',
+          'utm_content',
+          'utm_term',
+          'sub_id',
+          'sub_id1',
+          'sub_id2',
+          'sub_id3',
+          'aff_short_key',
+          'smtt',
+          'evcode',
+          'publish_id',
+        ]) {
+          parsed.searchParams.delete(key);
+        }
+      }
+    }
+
     // Default: query parameter injection (supports multi-param strings like "matt_tool=123&matt_word=abc")
     if (tag.includes('=')) {
       const extraParams = new URLSearchParams(tag.replace(/^\?/, ''));

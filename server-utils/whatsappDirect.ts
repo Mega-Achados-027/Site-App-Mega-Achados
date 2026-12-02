@@ -1172,34 +1172,21 @@ export async function startWhatsappDirectConnection(options?: {
           const text = extractTextFromIncomingMessage(unwrapped);
           if (!text) continue;
 
-          const hasImage = Boolean(unwrapped?.imageMessage);
+          const hasImage = Boolean(
+            unwrapped?.imageMessage ||
+              (unwrapped?.extendedTextMessage?.jpegThumbnail &&
+                Buffer.from(unwrapped.extendedTextMessage.jpegThumbnail as Uint8Array).length >= 300),
+          );
           const downloadImage = async (): Promise<{buffer: Buffer; mimetype: string} | null> => {
             if (!hasImage) return null;
-            try {
-              const rawBuf = (await withTimeout(
-                downloadMediaMessage(
-                  webMsg,
-                  'buffer',
-                  {},
-                  {
-                    logger: SILENT_LOGGER,
-                    reuploadRequest: sock.updateMediaMessage,
-                  },
-                ),
-                12_000,
-                isChannelMsg
-                  ? 'Timeout ao baixar imagem da mensagem do canal.'
-                  : 'Timeout ao baixar imagem da mensagem do grupo.',
-              )) as Buffer;
-              if (!Buffer.isBuffer(rawBuf) || rawBuf.length < 300 || rawBuf.length > MAX_IMAGE_BYTES) {
-                return null;
-              }
-              const declaredMime = String(unwrapped?.imageMessage?.mimetype || '');
-              const detectedMime = detectImageMimeFromBuffer(rawBuf, declaredMime) || 'image/jpeg';
-              return {buffer: rawBuf, mimetype: detectedMime};
-            } catch {
-              return null;
-            }
+            return downloadIncomingWhatsappImage(
+              webMsg,
+              unwrapped,
+              sock,
+              isChannelMsg
+                ? 'Timeout ao baixar imagem da mensagem do canal.'
+                : 'Timeout ao baixar imagem da mensagem do grupo.',
+            );
           };
 
           if (isGroupMsg) {
@@ -1793,7 +1780,11 @@ export async function pollWhatsappDirectChannels(
           const timestampMs = rawTs > 0 ? (rawTs > 1e12 ? rawTs : rawTs * 1000) : Date.now();
           if (safeSinceSec > 0 && timestampMs < safeSinceSec * 1000) continue;
 
-          const hasImage = Boolean(unwrapped?.imageMessage);
+          const hasImage = Boolean(
+            unwrapped?.imageMessage ||
+              (unwrapped?.extendedTextMessage?.jpegThumbnail &&
+                Buffer.from(unwrapped.extendedTextMessage.jpegThumbnail as Uint8Array).length >= 300),
+          );
           const syntheticWebMsg = proto.WebMessageInfo.fromObject({
             key: {
               remoteJid: jid,
@@ -1813,29 +1804,12 @@ export async function pollWhatsappDirectChannels(
             hasImage,
             downloadImage: async () => {
               if (!hasImage) return null;
-              try {
-                const rawBuf = (await withTimeout(
-                  downloadMediaMessage(
-                    syntheticWebMsg,
-                    'buffer',
-                    {},
-                    {
-                      logger: SILENT_LOGGER,
-                      reuploadRequest: sock.updateMediaMessage,
-                    },
-                  ),
-                  12_000,
-                  'Timeout ao baixar imagem do post do canal.',
-                )) as Buffer;
-                if (!Buffer.isBuffer(rawBuf) || rawBuf.length < 300 || rawBuf.length > MAX_IMAGE_BYTES) {
-                  return null;
-                }
-                const declaredMime = String(unwrapped?.imageMessage?.mimetype || '');
-                const detectedMime = detectImageMimeFromBuffer(rawBuf, declaredMime) || 'image/jpeg';
-                return {buffer: rawBuf, mimetype: detectedMime};
-              } catch {
-                return null;
-              }
+              return downloadIncomingWhatsappImage(
+                syntheticWebMsg,
+                unwrapped,
+                sock,
+                'Timeout ao baixar imagem do post do canal.',
+              );
             },
           };
 
@@ -1912,7 +1886,76 @@ function detectImageMimeFromBuffer(buf: Buffer, headerType: string): string | nu
   return null;
 }
 
-async function fetchSafeWhatsappImage(
+async function downloadIncomingWhatsappImage(
+  webMsg: proto.IWebMessageInfo,
+  unwrapped: proto.IMessage | null | undefined,
+  sock: ReturnType<typeof makeWASocket>,
+  timeoutLabel: string,
+): Promise<{buffer: Buffer; mimetype: string} | null> {
+  const imgMsg = unwrapped?.imageMessage;
+
+  // 1. Standard Baileys decrypted media download (works for encrypted group images & encrypted channels)
+  if (imgMsg) {
+    try {
+      const rawBuf = (await withTimeout(
+        downloadMediaMessage(
+          webMsg as Parameters<typeof downloadMediaMessage>[0],
+          'buffer',
+          {},
+          {
+            logger: SILENT_LOGGER,
+            reuploadRequest: sock.updateMediaMessage,
+          },
+        ),
+        12_000,
+        timeoutLabel,
+      )) as Buffer;
+      if (Buffer.isBuffer(rawBuf) && rawBuf.length >= 300 && rawBuf.length <= MAX_IMAGE_BYTES) {
+        const declaredMime = String(imgMsg.mimetype || '');
+        const detectedMime = detectImageMimeFromBuffer(rawBuf, declaredMime) || 'image/jpeg';
+        return {buffer: rawBuf, mimetype: detectedMime};
+      }
+    } catch {
+      // Fall through to plaintext newsletter directPath / URL fallback
+    }
+
+    // 2. WhatsApp Channels (@newsletter) frequently deliver unencrypted media via directPath/url without mediaKey!
+    const directCandidates: string[] = [];
+    if (typeof imgMsg.url === 'string' && /^https?:\/\//i.test(imgMsg.url)) {
+      directCandidates.push(imgMsg.url);
+    }
+    if (typeof imgMsg.directPath === 'string' && imgMsg.directPath.startsWith('/')) {
+      directCandidates.push(`https://mmg.whatsapp.net${imgMsg.directPath}`);
+    }
+    for (const candidateUrl of directCandidates) {
+      const fetched = await fetchSafeWhatsappImage(candidateUrl);
+      if (fetched) return fetched;
+    }
+
+    // 3. Fallback to embedded jpegThumbnail on imageMessage if substantial enough
+    if (imgMsg.jpegThumbnail) {
+      const thumbBuf = Buffer.from(imgMsg.jpegThumbnail as Uint8Array);
+      if (thumbBuf.length >= 1_500 && thumbBuf.length <= MAX_IMAGE_BYTES) {
+        const mime = detectImageMimeFromBuffer(thumbBuf, 'image/jpeg') || 'image/jpeg';
+        return {buffer: thumbBuf, mimetype: mime};
+      }
+    }
+  }
+
+  // 4. Fallback for link-preview messages (extendedTextMessage.jpegThumbnail, common on Shopee links!)
+  const extThumb = unwrapped?.extendedTextMessage?.jpegThumbnail;
+  if (extThumb) {
+    const thumbBuf = Buffer.from(extThumb as Uint8Array);
+    if (thumbBuf.length >= 2_000 && thumbBuf.length <= MAX_IMAGE_BYTES) {
+      const mime = detectImageMimeFromBuffer(thumbBuf, 'image/jpeg') || 'image/jpeg';
+      return {buffer: thumbBuf, mimetype: mime};
+    }
+  }
+
+  return null;
+}
+
+export async function fetchSafeWhatsappImage(
   rawImageUrl?: string | null,
 ): Promise<{buffer: Buffer; mimetype: string} | null> {
   const input = String(rawImageUrl || '').trim();
@@ -1936,10 +1979,16 @@ async function fetchSafeWhatsappImage(
     }
   }
 
-  // Build candidate URLs (for Mercado Livre .webp images, try .jpg first so WhatsApp renders crisp JPEG!)
+  // Build candidate URLs (ML .webp -> .jpg, Shopee susercontent resize/tn -> full-res JPEG)
   const candidateUrls: string[] = [];
   if (/mlstatic\.com\/.+\.webp(\?|$)/i.test(input)) {
     candidateUrls.push(input.replace(/\.webp(\?|$)/i, '.jpg$1'));
+  }
+  if (/susercontent\.com|cf\.shopee\./i.test(input)) {
+    const strippedResize = input.replace(/@resize_[^/?#]+$/i, '').replace(/_tn(\.[a-z]+)?$/i, '');
+    if (strippedResize !== input) {
+      candidateUrls.push(strippedResize);
+    }
   }
   candidateUrls.push(input);
 
@@ -1950,6 +1999,14 @@ async function fetchSafeWhatsappImage(
       if (parsed.username || parsed.password) continue;
       if (isPrivateOrBlockedHost(parsed.hostname)) continue;
 
+      const hostLower = parsed.hostname.toLowerCase();
+      const extraHeaders: Record<string, string> = {};
+      if (hostLower.includes('susercontent.com') || hostLower.includes('shopee.')) {
+        extraHeaders.Referer = 'https://shopee.com.br/';
+      } else if (hostLower.includes('promobit.com.br')) {
+        extraHeaders.Referer = 'https://www.promobit.com.br/';
+      }
+
       const resp = await fetch(parsed.toString(), {
         method: 'GET',
         redirect: 'follow',
@@ -1958,6 +2015,7 @@ async function fetchSafeWhatsappImage(
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
           Accept: 'image/jpeg,image/png,image/webp;q=0.8,*/*;q=0.5',
+          ...extraHeaders,
         },
       });
       if (!resp.ok) continue;

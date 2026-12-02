@@ -578,7 +578,7 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs font-semibold text-zinc-950 dark:text-white flex items-center gap-1.5">
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                <span>Fila Anti-Banimento WhatsApp ({whatsappQueueStatus?.minDelaySec ?? 60}s–{whatsappQueueStatus?.maxDelaySec ?? 180}s)</span>
+                <span>Fila Anti-Banimento WhatsApp ({whatsappQueueStatus?.minDelaySec ?? 30}s–{whatsappQueueStatus?.maxDelaySec ?? 100}s)</span>
               </p>
               <span className="text-[11px] font-mono-num font-semibold text-amber-700 dark:text-yellow-400">
                 {whatsappQueueStatus?.pendingCount ?? 0} aguardando envio

@@ -542,7 +542,7 @@ export const AdminWhatsAppChannelMirrorPanel: React.FC<AdminWhatsAppChannelMirro
                 {targetGroupName || 'Grupo Oficial'}
               </strong>
               {' · '}
-              <span>Fila anti-banimento 60s–180s</span>
+              <span>Fila anti-banimento 30s–100s</span>
             </span>
             {whatsappConnected && (
               <button
