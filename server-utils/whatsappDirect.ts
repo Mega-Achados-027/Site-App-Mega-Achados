@@ -678,7 +678,7 @@ function guardBaileysSocketAgainstDecodeCrash(sock: WASocket): void {
     if (activeSock !== sock) return;
     const msg = err instanceof Error ? err.message : String(err || 'ws-error');
     if (
-      /unsupported state|unable to authenticate|aesDecryptGCM|noise|bad mac/i.test(msg)
+      /unsupported state|unable to authenticate|aesDecryptGCM|noise/i.test(msg)
     ) {
       recoverWhatsappDirectAfterSocketError(msg);
     }
@@ -717,15 +717,110 @@ function guardBaileysSocketAgainstDecodeCrash(sock: WASocket): void {
   }
 }
 
+// Signal double-ratchet session/sender-key files advance on every message and go stale in static backups
+// (causing libsignal "Error: Bad MAC" right after a Render restart). Omitting them lets WhatsApp cleanly
+// negotiate fresh prekey sessions automatically while preserving creds.json + pre-keys + app-state keys.
+function isEphemeralSignalRatchetFile(filename: string): boolean {
+  return (
+    filename.startsWith('session-') ||
+    filename.startsWith('sender-key-') ||
+    filename.startsWith('sender-key-memory-')
+  );
+}
+
+let libsignalFilterInstalled = false;
+const badMacHitTracker = new Map<string, {count: number; lastAt: number}>();
+
+function pruneCorruptedSessionFileByAddress(addressId: string): void {
+  const cleanDigits = addressId.replace(/[^0-9]/g, '');
+  if (cleanDigits.length < 7) return;
+  try {
+    if (!fs.existsSync(AUTH_DIR)) return;
+    const entries = fs.readdirSync(AUTH_DIR);
+    for (const name of entries) {
+      if (name.startsWith('session-') && name.includes(cleanDigits)) {
+        const target = path.resolve(AUTH_DIR, name);
+        if (target.startsWith(AUTH_DIR + path.sep)) {
+          fs.rmSync(target, {force: true});
+        }
+      }
+    }
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
+function installLibsignalNoiseFilterAndSelfHealer(): void {
+  if (libsignalFilterInstalled) return;
+  libsignalFilterInstalled = true;
+
+  const origError = console.error.bind(console);
+  const origInfo = console.info.bind(console);
+  const origLog = console.log.bind(console);
+  const origWarn = console.warn.bind(console);
+
+  const isLibsignalSessionChatter = (args: unknown[]): boolean => {
+    const first = typeof args[0] === 'string' ? args[0] : '';
+    if (!first) return false;
+    return (
+      first.startsWith('Closing session:') ||
+      first.startsWith('Closing open session in favor of incoming prekey bundle') ||
+      first.startsWith('Removing old closed session:') ||
+      first.startsWith('Migrating session to:') ||
+      first.startsWith('Decrypted message with closed session') ||
+      first.startsWith('Failed to decrypt message with any known session') ||
+      first.startsWith('Session error:')
+    );
+  };
+
+  console.error = (...args: unknown[]) => {
+    const first = typeof args[0] === 'string' ? args[0] : '';
+    if (first.startsWith('Session error:') || first.startsWith('Failed to decrypt message with any known session')) {
+      const combined = args.map((a) => (typeof a === 'string' ? a : String(a || ''))).join(' ');
+      if (/Bad MAC|Invalid PreKey|No matching sessions/i.test(combined)) {
+        const addrMatch = combined.match(/\b(\d{8,20})\.\d+\b/);
+        if (addrMatch?.[1]) {
+          const addr = addrMatch[1];
+          const now = Date.now();
+          const prev = badMacHitTracker.get(addr);
+          const nextCount = prev && now - prev.lastAt < 120_000 ? prev.count + 1 : 1;
+          badMacHitTracker.set(addr, {count: nextCount, lastAt: now});
+          if (nextCount >= 2) {
+            pruneCorruptedSessionFileByAddress(addr);
+            badMacHitTracker.delete(addr);
+          }
+        }
+        return;
+      }
+    }
+    origError(...args);
+  };
+
+  console.info = (...args: unknown[]) => {
+    if (isLibsignalSessionChatter(args)) return;
+    origInfo(...args);
+  };
+
+  console.log = (...args: unknown[]) => {
+    if (isLibsignalSessionChatter(args)) return;
+    origLog(...args);
+  };
+
+  console.warn = (...args: unknown[]) => {
+    if (isLibsignalSessionChatter(args)) return;
+    origWarn(...args);
+  };
+}
+
+installLibsignalNoiseFilterAndSelfHealer();
+
 function getAuthFilePriority(filename: string): number {
   if (filename === 'creds.json') return 0;
-  if (filename.startsWith('app-state-sync-key-')) return 1;
-  if (filename.startsWith('app-state-sync-version-')) return 2;
-  if (filename.startsWith('sender-key-')) return 3;
-  if (filename.startsWith('session-')) return 4;
-  if (filename.startsWith('lid-mapping-')) return 5;
-  if (filename.startsWith('pre-key-')) return 6;
-  return 7;
+  if (filename.startsWith('pre-key-')) return 1;
+  if (filename.startsWith('app-state-sync-key-')) return 2;
+  if (filename.startsWith('lid-mapping-')) return 3;
+  if (filename.startsWith('app-state-sync-version-')) return 4;
+  return 5;
 }
 
 export function exportWhatsappDirectSessionBundle(
@@ -758,7 +853,12 @@ export function exportWhatsappDirectSessionBundle(
 
     const entries = fs
       .readdirSync(AUTH_DIR, {withFileTypes: true})
-      .filter((entry) => entry.isFile() && SAFE_AUTH_FILENAME_RE.test(entry.name))
+      .filter(
+        (entry) =>
+          entry.isFile() &&
+          SAFE_AUTH_FILENAME_RE.test(entry.name) &&
+          !isEphemeralSignalRatchetFile(entry.name),
+      )
       .map((entry) => {
         const resolved = path.resolve(AUTH_DIR, entry.name);
         const stat = fs.statSync(resolved);
@@ -812,13 +912,13 @@ export function exportWhatsappDirectSessionBundle(
     }
 
     if (bundle.length > MAX_BACKUP_BUNDLE_CHARS) {
-      // Fallback: pack only creds.json + app-state-sync-key + sender-key files to stay strictly under Firestore 1MB cap
+      // Fallback: pack only creds.json + pre-keys + app-state-sync-key + lid-mapping to stay strictly under 1MB cap
       const essentialFiles: Record<string, string> = {'creds.json': files['creds.json']};
       for (const [name, content] of Object.entries(files)) {
         if (
           name !== 'creds.json' &&
-          (name.startsWith('app-state-sync-key-') ||
-            name.startsWith('sender-key-') ||
+          (name.startsWith('pre-key-') ||
+            name.startsWith('app-state-sync-key-') ||
             name.startsWith('lid-mapping-'))
         ) {
           essentialFiles[name] = content;
@@ -960,6 +1060,8 @@ export async function importWhatsappDirectSessionBundle(
 
     for (const [name, content] of Object.entries(parsed.files)) {
       if (!SAFE_AUTH_FILENAME_RE.test(name) || typeof content !== 'string') continue;
+      // Never write stale Signal ratchet sessions/sender-keys from an older static backup — avoids Bad MAC on restart!
+      if (isEphemeralSignalRatchetFile(name)) continue;
       const targetPath = path.resolve(AUTH_DIR, name);
       if (!targetPath.startsWith(AUTH_DIR + path.sep)) continue;
       fs.writeFileSync(targetPath, content, {encoding: 'utf8', mode: 0o600});
