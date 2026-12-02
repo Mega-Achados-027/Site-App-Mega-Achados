@@ -7,6 +7,7 @@ import {
   ExternalLink,
   Eye,
   Globe,
+  Link2,
   LogIn,
   MessageCircle,
   Moon,
@@ -60,11 +61,13 @@ import {MemberDealsView} from './components/MemberDealsView.tsx';
 import {CouponsView} from './components/CouponsView.tsx';
 import {AuthModal} from './components/AuthModal.tsx';
 import {AdminWhatsAppForwarderView} from './components/AdminWhatsAppForwarderView.tsx';
+import {CustomerLinkCompareView} from './components/CustomerLinkCompareView.tsx';
 
 const BRAND_LOGO = '/assets/aistudio/ChatGPT_Image_17_de_set._de_2026__08_48_50_36447620.png';
 
 const TAB_META: Record<ActiveTab, {title: string; shortLabel: string}> = {
   deals: {title: 'Promoções de Produtos', shortLabel: 'Produtos'},
+  'link-compare': {title: 'Comparar Link & Alerta WhatsApp', shortLabel: 'Comparar Link'},
   coupons: {title: 'Cupons das Lojas Configuradas', shortLabel: 'Cupons'},
   radar: {title: 'Radar de Preços', shortLabel: 'Radar'},
   compare: {title: 'Comparar Varejistas', shortLabel: 'Comparar'},
@@ -109,7 +112,9 @@ export default function App() {
     if (isAdmin && !viewAsMember) {
       setActiveTab((prev) => (prev === 'deals' ? 'radar' : prev));
     } else {
-      setActiveTab((prev) => (prev === 'travel' || prev === 'coupons' ? prev : 'deals'));
+      setActiveTab((prev) =>
+        prev === 'travel' || prev === 'coupons' || prev === 'link-compare' ? prev : 'deals',
+      );
     }
   }, [isAdmin, viewAsMember]);
 
@@ -473,6 +478,7 @@ export default function App() {
   const desktopNavItems: Array<{id: ActiveTab; label: string; icon: React.ReactNode; count?: number}> = [
     {id: 'radar', label: 'Radar de Preços', icon: <Radar className="w-4 h-4" />},
     {id: 'compare', label: 'Comparar Lojas', icon: <Scale className="w-4 h-4" />},
+    {id: 'link-compare', label: 'Comparar Link', icon: <Link2 className="w-4 h-4" />},
     {id: 'coupons', label: 'Cupons das Lojas', icon: <Ticket className="w-4 h-4" />, count: coupons.length},
     {id: 'travel', label: 'Viagens & Voos', icon: <Plane className="w-4 h-4" />},
     {
@@ -515,10 +521,16 @@ export default function App() {
     return raw.split(' ')[0];
   }, [profile?.displayName, user?.displayName, user?.email, user?.phoneNumber]);
 
-  // --- RESTRICTED PUBLIC & MEMBER STOREFRONT (PRODUCT DEALS + STORE COUPONS + TRAVEL DEALS + LOGIN/SIGNUP) ---
+  // --- RESTRICTED PUBLIC & MEMBER STOREFRONT (PRODUCT DEALS + LINK COMPARE + STORE COUPONS + TRAVEL DEALS + LOGIN/SIGNUP) ---
   if (isMemberExperience) {
-    const memberTab: 'deals' | 'coupons' | 'travel' =
-      activeTab === 'travel' ? 'travel' : activeTab === 'coupons' ? 'coupons' : 'deals';
+    const memberTab: 'deals' | 'link-compare' | 'coupons' | 'travel' =
+      activeTab === 'travel'
+        ? 'travel'
+        : activeTab === 'coupons'
+          ? 'coupons'
+          : activeTab === 'link-compare'
+            ? 'link-compare'
+            : 'deals';
 
     return (
       <div className="min-h-screen flex flex-col bg-zinc-50 dark:bg-[#07070A] text-zinc-950 dark:text-zinc-100">
@@ -541,7 +553,7 @@ export default function App() {
               </span>
             </button>
 
-            {/* Primary Navigation (Desktop): Produtos | Cupons | Voos Nacionais | Voos Internacionais */}
+            {/* Primary Navigation (Desktop): Produtos | Comparar Link | Cupons | Voos Nacionais | Voos Internacionais */}
             <nav
               aria-label="Seções de promoções"
               className="hidden md:inline-flex items-center gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-[#13141A] border border-zinc-200/80 dark:border-zinc-800"
@@ -557,6 +569,18 @@ export default function App() {
               >
                 <Tag className="w-3.5 h-3.5" />
                 <span>Produtos</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('link-compare')}
+                className={`min-h-[38px] px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                  memberTab === 'link-compare'
+                    ? 'bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950'
+                    : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white'
+                }`}
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                <span>Comparar Link</span>
               </button>
               <button
                 type="button"
@@ -722,6 +746,12 @@ export default function App() {
                   onRequireAuth={(mode = 'login') => setAuthModalMode(mode)}
                 />
               )}
+              {memberTab === 'link-compare' && (
+                <CustomerLinkCompareView
+                  stores={stores}
+                  onRequireAuth={(mode = 'login') => setAuthModalMode(mode)}
+                />
+              )}
               {memberTab === 'coupons' && (
                 <CouponsView
                   coupons={coupons}
@@ -744,12 +774,12 @@ export default function App() {
           )}
         </main>
 
-        {/* Compact Mobile Bottom Navigation (Produtos | Cupons | Nacionais | Internacionais | Conta) */}
+        {/* Compact Mobile Bottom Navigation (Produtos | Link | Cupons | Nacionais | Exteriores | Conta) */}
         <nav
           aria-label="Navegação móvel de promoções"
           className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-[#0D0E12]/95 backdrop-blur-md border-t border-zinc-200 dark:border-zinc-800 pb-safe"
         >
-          <div className="grid grid-cols-5 items-center h-14">
+          <div className="grid grid-cols-6 items-center h-14">
             <button
               type="button"
               onClick={() => setActiveTab('deals')}
@@ -761,6 +791,19 @@ export default function App() {
             >
               <Tag className="w-5 h-5" />
               <span className="text-[10px] font-medium">Produtos</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('link-compare')}
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                memberTab === 'link-compare'
+                  ? 'text-red-600 dark:text-yellow-400'
+                  : 'text-zinc-500 dark:text-zinc-400'
+              }`}
+            >
+              <Link2 className="w-5 h-5" />
+              <span className="text-[10px] font-medium">Link</span>
             </button>
 
             <button
@@ -1315,6 +1358,14 @@ export default function App() {
                   botConfig={botConfig}
                   initialProductId={selectedProduct?.id}
                   onShareProduct={(product, storeId) => setShareTarget({product, storeId})}
+                />
+              )}
+
+              {/* TAB 2B: COMPARADOR UNIVERSAL DE LINK + ALERTA PRIVADO WHATSAPP */}
+              {activeTab === 'link-compare' && (
+                <CustomerLinkCompareView
+                  stores={stores}
+                  onRequireAuth={(mode = 'login') => setAuthModalMode(mode)}
                 />
               )}
 

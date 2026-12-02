@@ -509,8 +509,67 @@ export interface WhatsappForwarderDispatchResult {
   }>;
 }
 
+export interface StorePriceHistoryPoint {
+  date: string;
+  label: string;
+  price: number;
+  isLive?: boolean;
+}
+
+export interface LinkCompareStoreOffer extends CrossStoreProductOffer {
+  history: StorePriceHistoryPoint[];
+  lowestHistoricalPrice: number | null;
+  averageHistoricalPrice: number | null;
+  highestHistoricalPrice: number | null;
+  pricePositionLabel?: string;
+  isEstimatedHistory: boolean;
+}
+
+export interface CustomerLinkCompareResult {
+  inputRaw: string;
+  isUrlInput: boolean;
+  sourceDomain?: string;
+  sourceStoreName?: string;
+  resolvedTitle: string;
+  resolvedQuery: string;
+  resolvedImageUrl?: string;
+  sourceExtractedPrice?: number | null;
+  searchedAt: string;
+  bestStoreName?: string;
+  lowestPrice?: number | null;
+  highestPrice?: number | null;
+  potentialSavings?: number | null;
+  storesWithPriceCount: number;
+  totalConfiguredStores: number;
+  results: LinkCompareStoreOffer[];
+}
+
+export interface CustomerPriceWatch {
+  id: string;
+  ownerUid: string;
+  ownerName: string;
+  phoneNumber: string;
+  productName: string;
+  searchQuery: string;
+  sourceUrl?: string;
+  imageUrl?: string;
+  targetMaxPrice: number;
+  currentBestPrice: number | null;
+  currentBestStoreId?: string;
+  currentBestStoreName?: string;
+  currentBestAffiliateUrl?: string;
+  status: 'watching' | 'notified' | 'paused';
+  createdAt: string;
+  updatedAt: string;
+  lastCheckedAt?: string;
+  lastNotifiedAt?: string;
+  lastNotifiedPrice?: number;
+  lastNotifyDetail?: string;
+}
+
 export type ActiveTab =
   | 'deals'
+  | 'link-compare'
   | 'coupons'
   | 'radar'
   | 'compare'
@@ -520,5 +579,3 @@ export type ActiveTab =
   | 'stores'
   | 'automation'
   | 'forwarder';
-
-

@@ -15,6 +15,8 @@ import type {
   BotConfig,
   CouponSyncMeta,
   CrossStoreProductOffer,
+  CustomerLinkCompareResult,
+  CustomerPriceWatch,
   DealFeedMeta,
   FlightComparisonResult,
   FlightFareOffer,
@@ -22,6 +24,7 @@ import type {
   FlightLegDetail,
   FlightPriceHistoryPoint,
   GroupForwardEntry,
+  LinkCompareStoreOffer,
   LiveProductStoreSearchResult,
   MonitoredProduct,
   MonthlySavingsEntry,
@@ -89,6 +92,15 @@ import {
   type IncomingWhatsappGroupMessage,
 } from './server-utils/whatsappDirect.ts';
 
+import {
+  buildStoreHistoricalSeries,
+  extractProductMetadataFromAnyUrl,
+  flushCustomerWatchesSync,
+  loadCustomerWatchesDb,
+  normalizeProductSnapshotKey,
+  saveCustomerWatchesDb,
+} from './server-utils/customerLinkCompare.ts';
+
 function buildAffiliateUrl(rawUrl: string, store?: StoreConfig | null): string {
   if (store?.id === 'mercadolivre' && rawUrl) {
     const cachedShort = getCachedMlShortUrl(rawUrl);
@@ -101,6 +113,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const SERVER_BOOT_ID = crypto.randomUUID();
+const customerWatchesDb = loadCustomerWatchesDb();
 let whatsappRestoreInFlight: Promise<{
   ok: boolean;
   alreadyActive?: boolean;
@@ -9951,6 +9964,673 @@ async function startServer() {
     }
   }
 
+  const verifiedFirebaseUserCache = new Map<
+    string,
+    {uid: string; email: string; displayName: string; emailVerified: boolean; expiresAt: number}
+  >();
+
+  async function verifyAuthenticatedCustomer(
+    req: express.Request,
+  ): Promise<{uid: string; displayName: string; email?: string; isAdmin: boolean} | null> {
+    // 1. Local email/phone account session
+    const localAccount = getAuthenticatedLocalAccount(req, true);
+    if (localAccount) {
+      return {
+        uid: localAccount.uid,
+        displayName: localAccount.displayName || 'Cliente',
+        email: localAccount.email || undefined,
+        isAdmin: Boolean(
+          localAccount.email && localAccount.email.toLowerCase() === ADMIN_BOOTSTRAP_EMAIL,
+        ),
+      };
+    }
+
+    // 2. Firebase ID token verified via Identity Toolkit server-side lookup
+    const authHeader = req.headers.authorization || '';
+    if (!authHeader.startsWith('Bearer ') || !firebaseWebApiKey) {
+      return null;
+    }
+    const idToken = authHeader.slice(7).trim();
+    if (!idToken || idToken.length < 40 || idToken.length > 4096) {
+      return null;
+    }
+
+    const tokenHash = crypto.createHash('sha256').update(idToken).digest('hex');
+    const cached = verifiedFirebaseUserCache.get(tokenHash);
+    if (cached && cached.expiresAt > Date.now()) {
+      return {
+        uid: cached.uid,
+        displayName: cached.displayName,
+        email: cached.email || undefined,
+        isAdmin: cached.emailVerified && cached.email === ADMIN_BOOTSTRAP_EMAIL,
+      };
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    try {
+      const lookupRes = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseWebApiKey)}`,
+        {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({idToken}),
+        },
+      );
+      if (!lookupRes.ok) return null;
+      const lookupJson = (await lookupRes.json()) as {
+        users?: Array<{
+          localId?: string;
+          email?: string;
+          displayName?: string;
+          emailVerified?: boolean;
+        }>;
+      };
+      const firstUser = lookupJson.users?.[0];
+      const uid = String(firstUser?.localId || '').trim();
+      if (!uid) return null;
+      const email = String(firstUser?.email || '').trim().toLowerCase();
+      const displayName =
+        String(firstUser?.displayName || '').trim() ||
+        (email ? email.split('@')[0] : 'Cliente');
+      const emailVerified = Boolean(firstUser?.emailVerified);
+      verifiedFirebaseUserCache.set(tokenHash, {
+        uid,
+        email,
+        displayName,
+        emailVerified,
+        expiresAt: Date.now() + 2 * 60 * 1000,
+      });
+      if (verifiedFirebaseUserCache.size > 300) {
+        const oldest = verifiedFirebaseUserCache.keys().next().value;
+        if (oldest) verifiedFirebaseUserCache.delete(oldest);
+      }
+      return {
+        uid,
+        displayName,
+        email: email || undefined,
+        isAdmin: emailVerified && email === ADMIN_BOOTSTRAP_EMAIL,
+      };
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async function runCustomerLinkComparison(rawInput: string): Promise<CustomerLinkCompareResult> {
+    const trimmed = rawInput.trim().slice(0, 1200);
+    const isUrlInput = /^https?:\/\//i.test(trimmed);
+    let sourceDomain: string | undefined;
+    let sourceStoreName: string | undefined;
+    let resolvedTitle = trimmed.slice(0, 140);
+    let resolvedQuery = trimmed.slice(0, 100);
+    let resolvedImageUrl: string | undefined;
+    let sourceExtractedPrice: number | null = null;
+    let finalResolvedUrl = isUrlInput ? trimmed : undefined;
+
+    if (isUrlInput) {
+      const meta = await extractProductMetadataFromAnyUrl(trimmed);
+      finalResolvedUrl = meta.finalUrl;
+      sourceDomain = meta.sourceDomain;
+      sourceStoreName = meta.sourceStoreName;
+      resolvedTitle = meta.title;
+      resolvedQuery = meta.searchQuery;
+      resolvedImageUrl = meta.imageUrl;
+      sourceExtractedPrice = meta.extractedPrice;
+    }
+
+    const searchRes = await searchProductAcrossConfiguredStores(resolvedQuery);
+    const nowIso = searchRes.searchedAt || new Date().toISOString();
+    const activeStores = state.stores.filter((s) => s.active);
+
+    // If the pasted URL belongs to one of the site's configured stores, ensure that store carries the direct pasted link & extracted price if missing
+    if (isUrlInput && finalResolvedUrl && sourceDomain) {
+      const matchedStore = matchConfiguredStore(activeStores, sourceDomain, sourceStoreName || sourceDomain);
+      if (matchedStore) {
+        const existingOffer = searchRes.results.find((r) => r.storeId === matchedStore.id);
+        if (existingOffer) {
+          const canonical = canonicalizeDirectStoreProductUrl(finalResolvedUrl, matchedStore, resolvedTitle);
+          if (canonical) {
+            existingOffer.rawUrl = canonical;
+            existingOffer.affiliateUrl = buildAffiliateUrl(canonical, matchedStore);
+          }
+          if ((!existingOffer.foundLivePrice || !existingOffer.price) && sourceExtractedPrice && sourceExtractedPrice > 1) {
+            existingOffer.foundLivePrice = true;
+            existingOffer.price = sourceExtractedPrice;
+            existingOffer.productTitle = resolvedTitle;
+            existingOffer.sourceLabel = `Link analisado (${matchedStore.name})`;
+          }
+          if (!existingOffer.imageUrl && resolvedImageUrl) {
+            existingOffer.imageUrl = resolvedImageUrl;
+          }
+        }
+      }
+    }
+
+    // Re-sort after any pasted-store enrichment (cheapest live price first)
+    searchRes.results.sort((a, b) => {
+      if (a.foundLivePrice && !b.foundLivePrice) return -1;
+      if (!a.foundLivePrice && b.foundLivePrice) return 1;
+      if (a.foundLivePrice && b.foundLivePrice && a.price !== null && b.price !== null) {
+        return a.price - b.price;
+      }
+      return b.coupons.length - a.coupons.length || a.storeName.localeCompare(b.storeName, 'pt-BR');
+    });
+
+    const livePrices = searchRes.results
+      .filter((r) => r.foundLivePrice && r.price !== null && r.price > 0)
+      .map((r) => r.price as number)
+      .sort((a, b) => a - b);
+
+    const lowestPrice = livePrices.length > 0 ? livePrices[0] : null;
+    const highestPrice = livePrices.length > 0 ? livePrices[livePrices.length - 1] : null;
+    const medianPrice =
+      livePrices.length > 0 ? livePrices[Math.floor(livePrices.length / 2)] : null;
+    const potentialSavings =
+      lowestPrice !== null && highestPrice !== null && highestPrice > lowestPrice
+        ? Math.round((highestPrice - lowestPrice) * 100) / 100
+        : null;
+
+    const productKey = normalizeProductSnapshotKey(resolvedQuery || resolvedTitle);
+    const qTokens = normalizeSearchTokens(resolvedQuery || resolvedTitle);
+    const matchingMonitoredProducts = state.products.filter((mp) => {
+      if (!mp.history || mp.history.length === 0) return false;
+      const score = scoreTitleMatch(qTokens, `${mp.name} ${mp.brand}`);
+      return score >= (qTokens.length >= 2 ? 0.55 : 0.9);
+    });
+
+    const enrichedResults: LinkCompareStoreOffer[] = searchRes.results.map((offer) => {
+      const hist = buildStoreHistoricalSeries({
+        db: customerWatchesDb,
+        productKey,
+        offer,
+        crossStoreMedianPrice: medianPrice,
+        crossStoreHighPrice: highestPrice,
+        matchingMonitoredProducts,
+        nowIso,
+      });
+      return {
+        ...offer,
+        imageUrl: offer.imageUrl || resolvedImageUrl || searchRes.productImageUrl,
+        ...hist,
+      };
+    });
+
+    const bestOffer = enrichedResults.find((r) => r.foundLivePrice && r.price !== null);
+    const finalImage =
+      resolvedImageUrl || searchRes.productImageUrl || bestOffer?.imageUrl || undefined;
+
+    return {
+      inputRaw: trimmed,
+      isUrlInput,
+      sourceDomain,
+      sourceStoreName,
+      resolvedTitle:
+        resolvedTitle && resolvedTitle.length >= 4
+          ? resolvedTitle
+          : bestOffer?.productTitle || resolvedQuery,
+      resolvedQuery,
+      resolvedImageUrl: finalImage,
+      sourceExtractedPrice,
+      searchedAt: nowIso,
+      bestStoreName: bestOffer?.storeName,
+      lowestPrice,
+      highestPrice,
+      potentialSavings,
+      storesWithPriceCount: livePrices.length,
+      totalConfiguredStores: activeStores.length,
+      results: enrichedResults,
+    };
+  }
+
+  async function dispatchPrivatePriceWatchWhatsapp(
+    watch: CustomerPriceWatch,
+    hit: {
+      price: number;
+      storeName: string;
+      affiliateUrl: string;
+      imageUrl?: string;
+      couponCode?: string;
+    },
+  ): Promise<{ok: boolean; detail: string}> {
+    const formatPriceBr = (v: number) =>
+      `R$ ${v.toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
+    const diffBelowTarget = Math.max(0, Math.round((watch.targetMaxPrice - hit.price) * 100) / 100);
+    const lines = [
+      `🎯 *ALERTA DE PREÇO ATINGIDO · Mega Achados 027*`,
+      ``,
+      `📦 *${watch.productName}*`,
+      `🏪 Loja: *${hit.storeName}*`,
+      `💰 Preço agora: *${formatPriceBr(hit.price)}*`,
+      `🎯 Seu valor máximo: *${formatPriceBr(watch.targetMaxPrice)}*${
+        diffBelowTarget >= 1 ? ` (${formatPriceBr(diffBelowTarget)} abaixo do seu alvo!)` : ''
+      }`,
+      ...(hit.couponCode ? [`🎟️ Cupom disponível: *${hit.couponCode}*`] : []),
+      ``,
+      `🛒 Aproveite antes que acabe:`,
+      hit.affiliateUrl,
+    ];
+    const message = lines.join('\n');
+
+    if (isWhatsappDirectConnected()) {
+      const sendRes = await sendWhatsappDirectToPhone(watch.phoneNumber, message, {
+        imageUrl: hit.imageUrl || watch.imageUrl,
+      });
+      if (sendRes.ok) {
+        return {ok: true, detail: sendRes.detail || 'Notificação enviada no WhatsApp privado.'};
+      }
+      return {ok: false, detail: sendRes.detail || 'Falha ao enviar no WhatsApp privado.'};
+    }
+
+    const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
+    if (parsedWebhook) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      try {
+        const resp = await fetch(parsedWebhook.toString(), {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          signal: controller.signal,
+          body: JSON.stringify({
+            event: 'customer_price_watch_hit',
+            phone: watch.phoneNumber,
+            to: watch.phoneNumber,
+            message,
+            text: message,
+            watchId: watch.id,
+            productName: watch.productName,
+            storeName: hit.storeName,
+            price: hit.price,
+            targetMaxPrice: watch.targetMaxPrice,
+            affiliateUrl: hit.affiliateUrl,
+            imageUrl: hit.imageUrl || watch.imageUrl,
+          }),
+        });
+        return {
+          ok: resp.ok,
+          detail: resp.ok
+            ? 'Notificação enviada via Webhook no WhatsApp privado.'
+            : `Webhook retornou HTTP ${resp.status}.`,
+        };
+      } catch {
+        return {
+          ok: false,
+          detail: 'Falha ao enviar via Webhook de WhatsApp.',
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    return {
+      ok: false,
+      detail: 'WhatsApp do servidor desconectado no momento — o alerta ficou salvo e tentará novamente.',
+    };
+  }
+
+  async function checkSingleCustomerPriceWatch(
+    watch: CustomerPriceWatch,
+    forceNotifyIfHit = false,
+  ): Promise<{
+    triggered: boolean;
+    notified: boolean;
+    detail: string;
+    bestPrice: number | null;
+    bestStoreName?: string;
+  }> {
+    const nowIso = new Date().toISOString();
+    const compared = await runCustomerLinkComparison(watch.searchQuery || watch.productName);
+    const best = compared.results.find((r) => r.foundLivePrice && r.price !== null && r.price > 0);
+
+    watch.lastCheckedAt = nowIso;
+    watch.updatedAt = nowIso;
+
+    if (!best || best.price === null) {
+      saveCustomerWatchesDb(customerWatchesDb);
+      return {
+        triggered: false,
+        notified: false,
+        detail: 'Nenhum preço ativo encontrado nesta verificação.',
+        bestPrice: watch.currentBestPrice,
+        bestStoreName: watch.currentBestStoreName,
+      };
+    }
+
+    watch.currentBestPrice = best.price;
+    watch.currentBestStoreId = best.storeId;
+    watch.currentBestStoreName = best.storeName;
+    watch.currentBestAffiliateUrl = best.affiliateUrl;
+    if (!watch.imageUrl && (best.imageUrl || compared.resolvedImageUrl)) {
+      watch.imageUrl = best.imageUrl || compared.resolvedImageUrl;
+    }
+
+    if (best.price <= watch.targetMaxPrice) {
+      const lastNotifiedMs = watch.lastNotifiedAt ? new Date(watch.lastNotifiedAt).getTime() : 0;
+      const withinCooldown =
+        !forceNotifyIfHit &&
+        lastNotifiedMs > 0 &&
+        Date.now() - lastNotifiedMs < 12 * 60 * 60 * 1000 &&
+        watch.lastNotifiedPrice !== undefined &&
+        best.price >= watch.lastNotifiedPrice * 0.98;
+
+      if (withinCooldown) {
+        saveCustomerWatchesDb(customerWatchesDb);
+        return {
+          triggered: true,
+          notified: false,
+          detail: `Já atingiu seu alvo (${best.storeName}) e você foi avisado recentemente no WhatsApp.`,
+          bestPrice: best.price,
+          bestStoreName: best.storeName,
+        };
+      }
+
+      const sendRes = await dispatchPrivatePriceWatchWhatsapp(watch, {
+        price: best.price,
+        storeName: best.storeName,
+        affiliateUrl: best.affiliateUrl,
+        imageUrl: best.imageUrl || compared.resolvedImageUrl,
+        couponCode: best.coupons?.[0]?.code,
+      });
+
+      if (sendRes.ok) {
+        watch.status = 'notified';
+        watch.lastNotifiedAt = nowIso;
+        watch.lastNotifiedPrice = best.price;
+        watch.lastNotifyDetail = sendRes.detail;
+      } else {
+        watch.lastNotifyDetail = sendRes.detail;
+      }
+      saveCustomerWatchesDb(customerWatchesDb);
+      return {
+        triggered: true,
+        notified: sendRes.ok,
+        detail: sendRes.detail,
+        bestPrice: best.price,
+        bestStoreName: best.storeName,
+      };
+    }
+
+    saveCustomerWatchesDb(customerWatchesDb);
+    return {
+      triggered: false,
+      notified: false,
+      detail: `Menor preço atual: R$ ${best.price.toFixed(2).replace('.', ',')} na ${best.storeName} (acima do seu alvo).`,
+      bestPrice: best.price,
+      bestStoreName: best.storeName,
+    };
+  }
+
+  let isScanningCustomerWatches = false;
+  let lastCustomerWatchScanMs = 0;
+
+  async function scanActiveCustomerPriceWatches(): Promise<void> {
+    if (isScanningCustomerWatches) return;
+    const activeWatches = customerWatchesDb.watches
+      .filter((w) => w.status === 'watching')
+      .sort(
+        (a, b) =>
+          (a.lastCheckedAt ? new Date(a.lastCheckedAt).getTime() : 0) -
+          (b.lastCheckedAt ? new Date(b.lastCheckedAt).getTime() : 0),
+      )
+      .slice(0, 4);
+
+    if (activeWatches.length === 0) return;
+    isScanningCustomerWatches = true;
+    try {
+      for (const watch of activeWatches) {
+        try {
+          await checkSingleCustomerPriceWatch(watch, false);
+        } catch {
+          // Continue checking remaining customer watches
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    } finally {
+      isScanningCustomerWatches = false;
+    }
+  }
+
+  // --- Customer Universal Link Compare + Per-Store Price History + Private WhatsApp Price Alerts ---
+
+  app.post('/api/customer/compare-link', async (req, res) => {
+    const rawInput = typeof req.body?.input === 'string' ? req.body.input.trim() : '';
+    if (rawInput.length < 3 || rawInput.length > 1200) {
+      res.status(400).json({
+        error: 'Cole o link completo de um produto (ou digite o nome do produto com pelo menos 3 caracteres).',
+      });
+      return;
+    }
+    try {
+      const result = await runCustomerLinkComparison(rawInput);
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (/não permitido|não é permitida|domínio|protocolo|privado|inválid/i.test(msg)) {
+        res.status(400).json({error: msg});
+        return;
+      }
+      console.warn('Customer link compare error:', err);
+      res.status(502).json({
+        error: 'Não foi possível analisar este link nas lojas agora. Tente novamente em instantes.',
+      });
+    }
+  });
+
+  app.get('/api/customer/price-watches', async (req, res) => {
+    const caller = await verifyAuthenticatedCustomer(req);
+    if (!caller) {
+      res.status(401).json({error: 'Entre na sua conta para ver seus alertas de preço no WhatsApp.'});
+      return;
+    }
+    const ownWatches = customerWatchesDb.watches
+      .filter((w) => w.ownerUid === caller.uid)
+      .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+    res.json({watches: ownWatches});
+  });
+
+  app.post('/api/customer/price-watches', async (req, res) => {
+    const caller = await verifyAuthenticatedCustomer(req);
+    if (!caller) {
+      res.status(401).json({error: 'Entre na sua conta para criar um alerta de preço no WhatsApp.'});
+      return;
+    }
+    const body = req.body || {};
+    const productName = String(body.productName || '').trim().slice(0, 160);
+    const searchQuery = String(body.searchQuery || productName).trim().slice(0, 120);
+    const targetMaxPrice = Math.round(Number(body.targetMaxPrice) * 100) / 100;
+    const normalizedPhone = normalizePhoneE164(String(body.phoneNumber || ''));
+
+    if (productName.length < 2 || searchQuery.length < 2) {
+      res.status(400).json({error: 'Nome do produto inválido para monitoramento.'});
+      return;
+    }
+    if (!Number.isFinite(targetMaxPrice) || targetMaxPrice < 1 || targetMaxPrice > 500_000) {
+      res.status(400).json({error: 'Informe um valor máximo válido (entre R$ 1 e R$ 500.000).'});
+      return;
+    }
+    if (!normalizedPhone) {
+      res.status(400).json({
+        error: 'Informe um número de WhatsApp válido com DDD (ex: (27) 99999-9999).',
+      });
+      return;
+    }
+
+    const existingOwnerWatches = customerWatchesDb.watches.filter((w) => w.ownerUid === caller.uid);
+    if (existingOwnerWatches.length >= 30) {
+      res.status(400).json({
+        error: 'Limite de 30 alertas de preço simultâneos atingido. Remova um alerta antigo para adicionar outro.',
+      });
+      return;
+    }
+
+    const rawSourceUrl = String(body.sourceUrl || '').trim().slice(0, 1200);
+    const safeSourceUrl = /^https?:\/\//i.test(rawSourceUrl) ? rawSourceUrl : undefined;
+    const rawImageUrl = String(body.imageUrl || '').trim().slice(0, 1200);
+    const safeImageUrl =
+      /^https?:\/\//i.test(rawImageUrl) || rawImageUrl.startsWith('/') ? rawImageUrl : undefined;
+    const rawBestPrice = Number(body.currentBestPrice);
+    const currentBestPrice =
+      Number.isFinite(rawBestPrice) && rawBestPrice > 0 ? Math.round(rawBestPrice * 100) / 100 : null;
+    const currentBestStoreId = String(body.currentBestStoreId || '').trim().slice(0, 60) || undefined;
+    const currentBestStoreName = String(body.currentBestStoreName || '').trim().slice(0, 80) || undefined;
+    const rawBestAffiliateUrl = String(body.currentBestAffiliateUrl || '').trim().slice(0, 1200);
+    const currentBestAffiliateUrl = /^https?:\/\//i.test(rawBestAffiliateUrl)
+      ? rawBestAffiliateUrl
+      : undefined;
+    const couponCode = String(body.couponCode || '').trim().slice(0, 32) || undefined;
+
+    const nowIso = new Date().toISOString();
+    const watch: CustomerPriceWatch = {
+      id: `watch-${crypto.randomUUID().slice(0, 12)}`,
+      ownerUid: caller.uid,
+      ownerName: caller.displayName,
+      phoneNumber: normalizedPhone,
+      productName,
+      searchQuery,
+      sourceUrl: safeSourceUrl,
+      imageUrl: safeImageUrl,
+      targetMaxPrice,
+      currentBestPrice,
+      currentBestStoreId,
+      currentBestStoreName,
+      currentBestAffiliateUrl,
+      status: 'watching',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      lastCheckedAt: currentBestPrice !== null ? nowIso : undefined,
+    };
+
+    let instantNotified = false;
+    let instantDetail = 'Alerta ativado! Assim que chegar no seu valor ou menor, avisaremos no seu WhatsApp privado.';
+
+    if (
+      currentBestPrice !== null &&
+      currentBestPrice <= targetMaxPrice &&
+      currentBestStoreName &&
+      currentBestAffiliateUrl
+    ) {
+      const sendRes = await dispatchPrivatePriceWatchWhatsapp(watch, {
+        price: currentBestPrice,
+        storeName: currentBestStoreName,
+        affiliateUrl: currentBestAffiliateUrl,
+        imageUrl: safeImageUrl,
+        couponCode,
+      });
+      if (sendRes.ok) {
+        instantNotified = true;
+        watch.status = 'notified';
+        watch.lastNotifiedAt = nowIso;
+        watch.lastNotifiedPrice = currentBestPrice;
+        watch.lastNotifyDetail = sendRes.detail;
+        instantDetail =
+          'O produto já está no seu valor máximo! Enviamos agora mesmo o alerta com o link no seu WhatsApp privado.';
+      } else {
+        watch.lastNotifyDetail = sendRes.detail;
+        instantDetail = `Alerta salvo! O produto já está abaixo do seu alvo, mas ${sendRes.detail}`;
+      }
+    }
+
+    customerWatchesDb.watches.unshift(watch);
+    saveCustomerWatchesDb(customerWatchesDb);
+
+    res.status(201).json({
+      ok: true,
+      watch,
+      instantNotified,
+      detail: instantDetail,
+    });
+  });
+
+  app.patch('/api/customer/price-watches/:id', async (req, res) => {
+    const caller = await verifyAuthenticatedCustomer(req);
+    if (!caller) {
+      res.status(401).json({error: 'Entre na sua conta para atualizar seus alertas.'});
+      return;
+    }
+    const watchId = String(req.params.id || '').trim();
+    const watch = customerWatchesDb.watches.find(
+      (w) => w.id === watchId && w.ownerUid === caller.uid,
+    );
+    if (!watch) {
+      res.status(404).json({error: 'Alerta de preço não encontrado.'});
+      return;
+    }
+
+    const body = req.body || {};
+    if (body.targetMaxPrice !== undefined) {
+      const nextTarget = Math.round(Number(body.targetMaxPrice) * 100) / 100;
+      if (!Number.isFinite(nextTarget) || nextTarget < 1 || nextTarget > 500_000) {
+        res.status(400).json({error: 'Valor máximo alvo inválido.'});
+        return;
+      }
+      watch.targetMaxPrice = nextTarget;
+      if (watch.status === 'notified') {
+        watch.status = 'watching';
+      }
+    }
+    if (body.phoneNumber !== undefined) {
+      const normalizedPhone = normalizePhoneE164(String(body.phoneNumber || ''));
+      if (!normalizedPhone) {
+        res.status(400).json({error: 'Número de WhatsApp inválido.'});
+        return;
+      }
+      watch.phoneNumber = normalizedPhone;
+    }
+    if (body.status === 'watching' || body.status === 'paused') {
+      watch.status = body.status;
+    }
+
+    watch.updatedAt = new Date().toISOString();
+    saveCustomerWatchesDb(customerWatchesDb);
+    res.json({ok: true, watch});
+  });
+
+  app.delete('/api/customer/price-watches/:id', async (req, res) => {
+    const caller = await verifyAuthenticatedCustomer(req);
+    if (!caller) {
+      res.status(401).json({error: 'Entre na sua conta para remover alertas.'});
+      return;
+    }
+    const watchId = String(req.params.id || '').trim();
+    const idx = customerWatchesDb.watches.findIndex(
+      (w) => w.id === watchId && w.ownerUid === caller.uid,
+    );
+    if (idx < 0) {
+      res.status(404).json({error: 'Alerta de preço não encontrado.'});
+      return;
+    }
+    customerWatchesDb.watches.splice(idx, 1);
+    saveCustomerWatchesDb(customerWatchesDb);
+    res.json({ok: true, id: watchId});
+  });
+
+  app.post('/api/customer/price-watches/:id/check-now', async (req, res) => {
+    const caller = await verifyAuthenticatedCustomer(req);
+    if (!caller) {
+      res.status(401).json({error: 'Entre na sua conta para verificar seus alertas.'});
+      return;
+    }
+    const watchId = String(req.params.id || '').trim();
+    const watch = customerWatchesDb.watches.find(
+      (w) => w.id === watchId && w.ownerUid === caller.uid,
+    );
+    if (!watch) {
+      res.status(404).json({error: 'Alerta de preço não encontrado.'});
+      return;
+    }
+    try {
+      const checkRes = await checkSingleCustomerPriceWatch(watch, true);
+      res.json({ok: true, watch, ...checkRes});
+    } catch {
+      res.status(502).json({
+        ok: false,
+        error: 'Não foi possível verificar o preço agora. Tente novamente em alguns instantes.',
+      });
+    }
+  });
+
   async function upgradeActiveMlDealsToOfficialShortLinks(): Promise<{
     convertedCount: number;
     totalChecked: number;
@@ -13202,7 +13882,13 @@ async function startServer() {
       }
     }
 
-    // 5. Background price monitoring for Radar alerts
+    // 5. Background price monitoring for customer private WhatsApp target-price watches (every 15 min)
+    if (!isScanningCustomerWatches && Date.now() - lastCustomerWatchScanMs >= 15 * 60 * 1000) {
+      lastCustomerWatchScanMs = Date.now();
+      void scanActiveCustomerPriceWatches();
+    }
+
+    // 6. Background price monitoring for Radar alerts
     if (!botActiveNow) return;
     const intervalMs = Math.max(8, state.botConfig.scanIntervalSec) * 1000;
     if (Date.now() - lastAutoScanMs >= intervalMs) {
@@ -13269,6 +13955,7 @@ process.on('unhandledRejection', (reason) => {
 
 process.on('beforeExit', () => {
   flushStateSync();
+  flushCustomerWatchesSync();
 });
 
 let isShuttingDown = false;
@@ -13279,6 +13966,7 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     // Close WhatsApp WebSocket cleanly (NO logout, NO cred wipe) so the new Render container takes over seamlessly
     gracefulShutdownWhatsappDirect();
     flushStateSync();
+    flushCustomerWatchesSync();
     setTimeout(() => {
       process.exit(0);
     }, 150).unref();
