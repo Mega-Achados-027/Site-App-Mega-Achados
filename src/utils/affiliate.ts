@@ -5,15 +5,45 @@ const ML_TRACKING_PARAMS = [
   'matt_tool',
   'matt_source',
   'matt_campaign',
+  'matt_campaign_id',
   'matt_ad_group',
+  'matt_ad_group_id',
   'matt_ad',
   'matt_match_type',
   'matt_network',
   'matt_device',
   'matt_creative',
   'matt_keyword',
+  'matt_ad_position',
+  'matt_ad_type',
+  'matt_merchant_id',
+  'matt_product_id',
+  'matt_product_partition_id',
+  'matt_target_id',
   'forceInApp',
   'ref',
+  'reco_item_pos',
+  'reco_backend',
+  'reco_backend_type',
+  'reco_client',
+  'reco_id',
+  'c_id',
+  'c_uid',
+  'polycard_client',
+  'tracking_id',
+  'deal_print_id',
+  'promotion_type',
+  'is_advertising',
+  'ad_domain',
+  'ad_position',
+  'ad_click_id',
+  'utm_source',
+  'utm_medium',
+  'utm_campaign',
+  'utm_content',
+  'utm_term',
+  'fbclid',
+  'gclid',
 ];
 
 const SHORT_AFFILIATE_HOSTS = new Set([
@@ -93,18 +123,31 @@ export function buildAffiliateUrl(rawUrl: string, store?: StoreConfig | null): s
       host.includes('amazon.');
 
     if (isAmazon) {
-      // Strip any third-party Amazon affiliate/comparator parameters before injecting our own tag
-      for (const key of [
-        'tag',
-        'ascsubtag',
-        'linkCode',
-        'camp',
-        'creative',
-        'creativeASIN',
-        'ref',
-        'ref_',
-      ]) {
-        parsed.searchParams.delete(key);
+      // Canonicalize direct Amazon ASIN URLs cleanly to /dp/ASIN
+      const asinMatch = parsed.pathname.match(
+        /\/(?:dp|gp\/product|gp\/aw\/d|product|exec\/obidos\/ASIN)\/([A-Z0-9]{10})(?:[\/?#]|$)/i,
+      );
+      if (asinMatch?.[1]) {
+        parsed.pathname = `/dp/${asinMatch[1].toUpperCase()}`;
+        parsed.search = '';
+        parsed.hash = '';
+      } else {
+        // Strip /ref=... from pathname on non-ASIN Amazon pages
+        parsed.pathname = parsed.pathname.replace(/\/ref=[^/?#]+/gi, '');
+        // Strip any third-party Amazon affiliate/comparator parameters before injecting our own tag
+        const keysToDelete: string[] = [];
+        parsed.searchParams.forEach((_v, key) => {
+          if (
+            /^(tag|ascsubtag|asc_contentid|asc_campaign|asc_refurl|linkCode|linkId|camp|creative|creativeASIN|ref|ref_|pf_rd_.*|pd_rd_.*|spLa|dib|dib_tag|qid|sr|sprefix|crid|social_share|starsLeft|skipTwisterOG|utm_.*|fbclid|gclid)$/i.test(
+              key,
+            )
+          ) {
+            keysToDelete.push(key);
+          }
+        });
+        for (const key of keysToDelete) {
+          parsed.searchParams.delete(key);
+        }
       }
 
       let cleanAmazonTag = tag;
@@ -213,10 +256,20 @@ export function buildAffiliateUrl(rawUrl: string, store?: StoreConfig | null): s
 
     const isShopee = store.id === 'shopee' || host.includes('shopee.');
     if (isShopee) {
-      // Strip dirty competitor/ad tracking query params (gads_t_sig, uls_trackid, sp_atk, etc.)
-      const isProductPage =
-        /-i\.\d+\.\d+/i.test(parsed.pathname) || /\/product\/\d+\/\d+/i.test(parsed.pathname);
-      if (isProductPage) {
+      // Canonicalize Shopee /universal-link/ and /opaanlp/ product links & wipe dirty competitor tracking params
+      const opaanlpMatch = parsed.pathname.match(/\/opaanlp\/(\d+)\/(\d+)/i);
+      const prodMatch = parsed.pathname.match(/\/(?:universal-link\/)?product\/(\d+)\/(\d+)/i);
+      const iDotMatch = parsed.pathname.match(/^\/(?:universal-link\/)?(.+-i\.\d+\.\d+)/i);
+      if (opaanlpMatch) {
+        parsed.pathname = `/product/${opaanlpMatch[1]}/${opaanlpMatch[2]}`;
+        parsed.search = '';
+        parsed.hash = '';
+      } else if (prodMatch) {
+        parsed.pathname = `/product/${prodMatch[1]}/${prodMatch[2]}`;
+        parsed.search = '';
+        parsed.hash = '';
+      } else if (iDotMatch) {
+        parsed.pathname = `/${iDotMatch[1].replace(/^\/+/, '')}`;
         parsed.search = '';
         parsed.hash = '';
       } else {
@@ -229,6 +282,12 @@ export function buildAffiliateUrl(rawUrl: string, store?: StoreConfig | null): s
           'af_siteid',
           'af_sub_siteid',
           'af_click_lookback',
+          'deep_and_web',
+          'exp_group',
+          'origin_link',
+          'is_from_login',
+          'redir',
+          '__mobile__',
           'utm_source',
           'utm_medium',
           'utm_campaign',
@@ -242,6 +301,8 @@ export function buildAffiliateUrl(rawUrl: string, store?: StoreConfig | null): s
           'smtt',
           'evcode',
           'publish_id',
+          'fbclid',
+          'gclid',
         ]) {
           parsed.searchParams.delete(key);
         }

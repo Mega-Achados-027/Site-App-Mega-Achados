@@ -60,10 +60,12 @@ import {
   exportMlSessionBundle,
   generateMlAffiliateLinkWithSession,
   getCachedMlShortUrl,
+  getMlSessionCookieForMlHost,
   getMlSessionStatus,
   importMlSessionBundle,
   isMlSessionConnected,
   isOfficialMlShortUrl,
+  normalizeAndValidateMlProductUrl,
   parseMlSessionInput,
   saveMlSession,
   searchMlDirectProductsWithSession,
@@ -2487,8 +2489,12 @@ function normalizeMagazineVoceToMagalu(rawUrl: string): string {
     if (host === 'magazinevoce.com.br' || host.endsWith('.magazinevoce.com.br')) {
       const segments = parsed.pathname.split('/').filter(Boolean);
       // magazinevoce.com.br/{affiliateStoreSlug}/produto/... -> magazineluiza.com.br/produto/...
-      const restPath = segments.length >= 2 ? `/${segments.slice(1).join('/')}` : '/';
-      return `https://www.magazineluiza.com.br${restPath}`;
+      // Do NOT convert bare competitor storefront root (magazinevoce.com.br/{slug}) into homepage!
+      if (segments.length >= 2) {
+        const restPath = `/${segments.slice(1).join('/')}`;
+        return `https://www.magazineluiza.com.br${restPath}`;
+      }
+      return rawUrl;
     }
     return rawUrl;
   } catch {
@@ -2496,38 +2502,529 @@ function normalizeMagazineVoceToMagalu(rawUrl: string): string {
   }
 }
 
-function extractEmbeddedRedirectTarget(parsed: URL): string | null {
-  const host = parsed.hostname.toLowerCase();
-  const redirectParams = ['ued', 'url', 'u', 'redirect', 'target', 'dest', 'destination', 'link', 'to'];
-  for (const key of redirectParams) {
-    const val = parsed.searchParams.get(key);
-    if (!val) continue;
-    try {
-      const decoded = decodeURIComponent(val).trim();
-      if (/^https?:\/\//i.test(decoded) && parseSafePublicHttpUrl(decoded)) {
-        return decoded;
+function canonicalizeShopeeProductUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (
+      host === 's.shopee.com.br' ||
+      host === 'shp.ee' ||
+      host === 'shope.ee' ||
+      !host.includes('shopee.')
+    ) {
+      return rawUrl;
+    }
+    const cleanHost = host.endsWith('shopee.com.br') ? 'shopee.com.br' : host;
+    const opaanlpMatch = parsed.pathname.match(/^\/opaanlp\/(\d+)\/(\d+)(?:\/|$)/i);
+    if (opaanlpMatch) {
+      return `https://${cleanHost}/product/${opaanlpMatch[1]}/${opaanlpMatch[2]}`;
+    }
+    const productMatch = parsed.pathname.match(
+      /^\/(?:universal-link\/)?product\/(\d+)\/(\d+)(?:\/|$)/i,
+    );
+    if (productMatch) {
+      return `https://${cleanHost}/product/${productMatch[1]}/${productMatch[2]}`;
+    }
+    const slugItemMatch = parsed.pathname.match(
+      /^\/(?:universal-link\/)?([^/]+-i\.\d+\.\d+)(?:\/|$)/i,
+    );
+    if (slugItemMatch) {
+      return `https://${cleanHost}/${slugItemMatch[1]}`;
+    }
+    return rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
+
+function normalizeKnownAffiliatePath(rawUrl: string): string {
+  return canonicalizeShopeeProductUrl(normalizeMagazineVoceToMagalu(rawUrl));
+}
+
+const BLOCKED_COMPETITOR_OR_SHORTENER_HOSTS = new Set([
+  'meli.la',
+  'amzn.to',
+  'a.co',
+  'amzn.eu',
+  'amzn.asia',
+  's.shopee.com.br',
+  'shp.ee',
+  'shope.ee',
+  'mycollection.shop',
+  'collshp.com',
+  'divulgador.magalu.com',
+  'magalu.lu',
+  'magazinevoce.com.br',
+  'awin1.com',
+  'tidd.ly',
+  'lomadee.com',
+  'redir.lomadee.com',
+  'linksynergy.com',
+  'click.linksynergy.com',
+  'rakuten.com',
+  'admitad.com',
+  'bit.ly',
+  'tinyurl.com',
+  'cutt.ly',
+  'abre.ai',
+  'encurtador.com.br',
+  'is.gd',
+  'rb.gy',
+  'shre.ink',
+  'rebrand.ly',
+  'shorturl.at',
+  'oferta.vc',
+  'pelando.com.br',
+  'promobit.com.br',
+  'gatry.com',
+  'l.wl.co',
+  'lnkd.in',
+  't.co',
+  'ow.ly',
+  'goo.gl',
+]);
+
+function isBlockedOrUnwrappedCompetitorUrl(urlStr: string): boolean {
+  try {
+    const parsed = new URL(urlStr);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    const pathLower = parsed.pathname.toLowerCase();
+
+    if (
+      BLOCKED_COMPETITOR_OR_SHORTENER_HOSTS.has(host) ||
+      host.endsWith('.magazinevoce.com.br') ||
+      host.endsWith('.mycollection.shop') ||
+      host.endsWith('.collshp.com')
+    ) {
+      return true;
+    }
+
+    // Mercado Livre competitor social storefronts, /sec/ shortlinks, and auth walls
+    if (host.includes('mercadolivre.') || host.includes('mercadolibre.')) {
+      if (
+        pathLower.startsWith('/social/') ||
+        pathLower === '/social' ||
+        pathLower.startsWith('/sec/') ||
+        pathLower.startsWith('/gz/account-verification') ||
+        pathLower.startsWith('/jms/') ||
+        pathLower.startsWith('/login')
+      ) {
+        return true;
       }
+    }
+
+    // Amazon influencer storefronts, wishlists, sponsored click redirectors, signin/captcha walls
+    if (host.includes('amazon.')) {
+      if (
+        pathLower.startsWith('/shop/') ||
+        pathLower === '/shop' ||
+        pathLower.startsWith('/live/') ||
+        pathLower.startsWith('/hz/wishlist') ||
+        pathLower.startsWith('/gp/slredirect') ||
+        pathLower.startsWith('/sspa/click') ||
+        pathLower.startsWith('/ap/signin') ||
+        pathLower.startsWith('/errors/validatecaptcha')
+      ) {
+        return true;
+      }
+    }
+
+    // Shopee affiliate collections, unresolved universal-links, login/verify walls
+    if (host.includes('shopee.')) {
+      if (
+        pathLower.startsWith('/coll/') ||
+        pathLower.startsWith('/buyer/login') ||
+        pathLower.startsWith('/verify/') ||
+        pathLower.startsWith('/universal-link')
+      ) {
+        return true;
+      }
+    }
+
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function tryExtractMlProductFromRefParam(parsed: URL): string | null {
+  const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+  if (!host.includes('mercadolivre.') && !host.includes('mercadolibre.') && host !== 'meli.la') {
+    return null;
+  }
+
+  // 1. Explicit catalog or item ID query params
+  const catalogId = (
+    parsed.searchParams.get('catalog_product_id') ||
+    parsed.searchParams.get('product_id') ||
+    ''
+  ).trim();
+  if (/^MLB\d{6,14}$/i.test(catalogId)) {
+    return `https://www.mercadolivre.com.br/p/${catalogId.toUpperCase()}`;
+  }
+
+  const itemId = (
+    parsed.searchParams.get('wid') ||
+    parsed.searchParams.get('item_id') ||
+    ''
+  ).trim();
+  const itemDigits = itemId.match(/^MLB-?(\d{7,14})$/i)?.[1];
+  if (itemDigits) {
+    return `https://produto.mercadolivre.com.br/MLB-${itemDigits}`;
+  }
+
+  const pdpFilters = parsed.searchParams.get('pdp_filters') || '';
+  const pdpItemDigits = pdpFilters.match(/item_id:MLB-?(\d{7,14})/i)?.[1];
+  if (pdpItemDigits) {
+    return `https://produto.mercadolivre.com.br/MLB-${pdpItemDigits}`;
+  }
+
+  // 2. Decode ?ref= (Mercado Livre /social/<user>?ref=... often embeds base64/JSON/URL target)
+  const rawRef = (parsed.searchParams.get('ref') || '').trim();
+  if (rawRef && rawRef.length >= 6 && rawRef.length <= 2048) {
+    const decodedCandidates: string[] = [];
+    try {
+      decodedCandidates.push(decodeURIComponent(rawRef));
     } catch {
-      if (/^https?:\/\//i.test(val) && parseSafePublicHttpUrl(val)) {
-        return val;
+      decodedCandidates.push(rawRef);
+    }
+    const baseCandidates = [...decodedCandidates];
+    for (const cand of baseCandidates) {
+      try {
+        const b64 = cand.replace(/-/g, '+').replace(/_/g, '/');
+        const pad = b64.length % 4 === 0 ? b64 : b64 + '='.repeat(4 - (b64.length % 4));
+        const buf = Buffer.from(pad, 'base64').toString('utf8');
+        if (buf && /[\x20-\x7E]{6,}/.test(buf)) {
+          decodedCandidates.push(buf);
+        }
+      } catch {
+        // Not base64
+      }
+    }
+
+    for (const text of decodedCandidates) {
+      const unescaped = text
+        .replace(/\\u002[fF]/g, '/')
+        .replace(/\\\//g, '/')
+        .replace(/\\u0026/g, '&');
+      const directUrlMatch = unescaped.match(
+        /https?:\/\/(?:www\.|produto\.)?mercadolivre\.com\.br\/[^"'\s<>\\]*(?:\/p\/MLB\d+|\/MLB-?\d+)[^"'\s<>\\]*/i,
+      );
+      if (directUrlMatch?.[0]) {
+        const clean = normalizeAndValidateMlProductUrl(directUrlMatch[0]);
+        if (clean) return clean;
+      }
+      const jsonCatalog = unescaped.match(
+        /"(?:catalog_product_id|product_id)"\s*:\s*"(MLB\d{6,14})"/i,
+      );
+      if (jsonCatalog?.[1]) {
+        return `https://www.mercadolivre.com.br/p/${jsonCatalog[1].toUpperCase()}`;
+      }
+      const jsonItem = unescaped.match(
+        /"(?:item_id|wid|id)"\s*:\s*"(MLB-?\d{7,14})"/i,
+      );
+      if (jsonItem?.[1]) {
+        const digits = jsonItem[1].replace(/^MLB-?/i, '');
+        return `https://produto.mercadolivre.com.br/MLB-${digits}`;
       }
     }
   }
-  // Mercado Livre social / sec intermediate links sometimes embed target inside `url` or hash
-  if (host.includes('awin1.com') || host.includes('lomadee.com')) {
-    const ued = parsed.searchParams.get('ued');
-    if (ued && /^https?:\/\//i.test(ued)) return ued;
+
+  return null;
+}
+
+function extractEmbeddedRedirectTarget(parsed: URL): string | null {
+  const mlFromRef = tryExtractMlProductFromRefParam(parsed);
+  if (mlFromRef && mlFromRef !== parsed.toString()) {
+    return mlFromRef;
+  }
+
+  const redirectParams = [
+    'ued',
+    'url',
+    'u',
+    'redirect',
+    'redirect_url',
+    'target',
+    'dest',
+    'destination',
+    'link',
+    'to',
+    'next',
+    'redir',
+    'murl',
+    'ulp',
+    'go',
+    'origin_link',
+  ];
+
+  for (const key of redirectParams) {
+    const val = parsed.searchParams.get(key);
+    if (!val) continue;
+    let decoded = val.trim();
+    for (let i = 0; i < 2; i++) {
+      try {
+        const nextDecoded = decodeURIComponent(decoded).trim();
+        if (nextDecoded === decoded) break;
+        decoded = nextDecoded;
+      } catch {
+        break;
+      }
+    }
+    if (!decoded) continue;
+
+    let candidate: string | null = null;
+    if (/^https?:\/\//i.test(decoded)) {
+      candidate = decoded;
+    } else if (decoded.startsWith('/') && !decoded.startsWith('//')) {
+      // Relative target (e.g. Amazon /gp/slredirect?url=%2Fdp%2FB0... or Shopee /buyer/login?next=%2Fproduct%2F...)
+      try {
+        candidate = new URL(decoded, parsed.origin).toString();
+      } catch {
+        candidate = null;
+      }
+    }
+
+    if (candidate && candidate !== parsed.toString() && parseSafePublicHttpUrl(candidate)) {
+      const normalized = normalizeKnownAffiliatePath(candidate);
+      if (normalized !== parsed.toString()) {
+        return normalized;
+      }
+    }
   }
   return null;
 }
 
+const HINT_TITLE_STOPWORDS = new Set([
+  'para',
+  'com',
+  'sem',
+  'por',
+  'que',
+  'dos',
+  'das',
+  'nos',
+  'nas',
+  'uma',
+  'uns',
+  'umas',
+  'mais',
+  'menos',
+  'novo',
+  'nova',
+  'original',
+  'oficial',
+  'oferta',
+  'promo',
+  'promocao',
+  'desconto',
+  'cupom',
+  'frete',
+  'gratis',
+  'link',
+  'produto',
+  'mercado',
+  'livre',
+  'amazon',
+  'shopee',
+  'magalu',
+  'esperando',
+  'chegar',
+  'aproveite',
+  'corre',
+]);
+
+function tokenizeHintTitle(text?: string): string[] {
+  if (!text) return [];
+  const norm = text
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ');
+  const tokens = norm
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 && !HINT_TITLE_STOPWORDS.has(t));
+  return Array.from(new Set(tokens));
+}
+
+function extractDirectMlProductFromSocialHtmlForMirror(
+  html: string,
+  sourceUrl: string,
+  hintTitle?: string,
+): string | null {
+  const unescaped = html
+    .replace(/\\u002[fF]/g, '/')
+    .replace(/\\\//g, '/')
+    .replace(/\\u0026/g, '&')
+    .replace(/&amp;/g, '&');
+
+  type MlHtmlCandidate = {
+    url: string;
+    id: string;
+    context: string;
+    firstIndex: number;
+  };
+
+  const candidatesById = new Map<string, MlHtmlCandidate>();
+
+  const registerCandidate = (rawUrl: string, matchIndex: number) => {
+    const cleaned = normalizeAndValidateMlProductUrl(rawUrl);
+    if (!cleaned) return;
+    try {
+      const u = new URL(cleaned);
+      u.search = '';
+      u.hash = '';
+      const canonical = u.toString();
+      const idMatch = canonical.match(/(?:\/p\/|\/)(MLB-?\d{6,14})/i);
+      if (!idMatch?.[1]) return;
+      const id = idMatch[1].replace(/-/g, '').toUpperCase();
+      if (candidatesById.has(id)) return;
+      const start = Math.max(0, matchIndex - 380);
+      const end = Math.min(unescaped.length, matchIndex + rawUrl.length + 380);
+      candidatesById.set(id, {
+        url: canonical,
+        id,
+        context: unescaped.slice(start, end),
+        firstIndex: matchIndex,
+      });
+    } catch {
+      // Ignore malformed candidate
+    }
+  };
+
+  const urlRegex =
+    /https?:\/\/(?:www\.|produto\.)?mercadolivre\.com\.br\/[^"'\s<>\\]*(?:\/p\/MLB\d{6,14}|\/MLB-?\d{7,14})[^"'\s<>\\]*/gi;
+  let m: RegExpExecArray | null;
+  while ((m = urlRegex.exec(unescaped)) !== null) {
+    registerCandidate(m[0], m.index);
+    if (candidatesById.size >= 40) break;
+  }
+
+  // Also check structured JSON catalog_product_id if no full URLs were found for it
+  if (candidatesById.size < 20) {
+    const catRegex = /"catalog_product_id"\s*:\s*"(MLB\d{6,14})"/gi;
+    while ((m = catRegex.exec(unescaped)) !== null) {
+      registerCandidate(`https://www.mercadolivre.com.br/p/${m[1].toUpperCase()}`, m.index);
+      if (candidatesById.size >= 40) break;
+    }
+  }
+
+  const candidates = Array.from(candidatesById.values());
+  if (candidates.length === 0) return null;
+
+  let isSecOrRefUrl = false;
+  try {
+    const parsedSource = new URL(sourceUrl);
+    const pLower = parsedSource.pathname.toLowerCase();
+    isSecOrRefUrl =
+      parsedSource.hostname.toLowerCase() === 'meli.la' ||
+      pLower.startsWith('/sec/') ||
+      parsedSource.searchParams.has('ref');
+  } catch {
+    isSecOrRefUrl = false;
+  }
+
+  const hintTokens = tokenizeHintTitle(hintTitle);
+
+  const scoreCandidate = (cand: MlHtmlCandidate): {hits: number; ratio: number} => {
+    if (hintTokens.length === 0) return {hits: 0, ratio: 0};
+    const haystack = `${cand.url} ${cand.context}`
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, ' ');
+    let hits = 0;
+    for (const tok of hintTokens) {
+      if (haystack.includes(tok)) hits++;
+    }
+    return {hits, ratio: hits / hintTokens.length};
+  };
+
+  if (candidates.length === 1) {
+    if (isSecOrRefUrl) {
+      return candidates[0].url;
+    }
+    if (hintTokens.length > 0) {
+      const {hits} = scoreCandidate(candidates[0]);
+      if (hits >= 1) return candidates[0].url;
+      return null;
+    }
+    return null;
+  }
+
+  // Multiple product cards on a /social/<user> page: require strong hintTitle match so we NEVER pick an unrelated product
+  if (hintTokens.length === 0) {
+    return null;
+  }
+
+  const scored = candidates
+    .map((cand) => ({cand, ...scoreCandidate(cand)}))
+    .sort((a, b) => b.hits - a.hits || b.ratio - a.ratio || a.cand.firstIndex - b.cand.firstIndex);
+
+  const best = scored[0];
+  const second = scored[1];
+  const minHitsRequired = Math.min(2, hintTokens.length);
+  if (
+    best &&
+    best.hits >= minHitsRequired &&
+    best.ratio >= 0.4 &&
+    (!second || best.hits > second.hits || best.ratio >= 0.65)
+  ) {
+    return best.cand.url;
+  }
+
+  return null;
+}
+
 function stripCompetitorAffiliateParams(rawUrl: string, store: StoreConfig): string {
-  const normalized = normalizeMagazineVoceToMagalu(rawUrl);
+  const normalized = normalizeKnownAffiliatePath(rawUrl);
   try {
     const parsed = new URL(normalized);
+    const host = parsed.hostname.toLowerCase();
+
+    // Canonicalize Amazon product URLs cleanly (/dp/ASIN, /gp/product/ASIN, /gp/aw/d/ASIN, /exec/obidos/ASIN/ASIN)
+    if (host.includes('amazon.')) {
+      const asinMatch = parsed.pathname.match(
+        /\/(?:dp|gp\/product|gp\/aw\/d|product|exec\/obidos\/ASIN)\/([A-Z0-9]{10})(?:[\/?#]|$)/i,
+      );
+      if (asinMatch?.[1]) {
+        const canonicalHost = host.includes('amazon.com.br') ? 'www.amazon.com.br' : parsed.hostname;
+        return `https://${canonicalHost}/dp/${asinMatch[1].toUpperCase()}`;
+      }
+      // Non-ASIN Amazon page: strip embedded /ref=... from pathname
+      parsed.pathname = parsed.pathname.replace(/\/ref=[^/]+/gi, '') || '/';
+    }
+
+    // Canonicalize Shopee product URLs cleanly (remove all huge gads_t_sig / ad tracking params!)
+    if (host.includes('shopee.')) {
+      const shopeeCanonical = canonicalizeShopeeProductUrl(parsed.toString());
+      if (shopeeCanonical !== parsed.toString()) {
+        return shopeeCanonical;
+      }
+      const isProductPath =
+        /-i\.\d+\.\d+/i.test(parsed.pathname) || /\/product\/\d+\/\d+/i.test(parsed.pathname);
+      if (isProductPath) {
+        parsed.search = '';
+        parsed.hash = '';
+        return parsed.toString();
+      }
+    }
+
+    // Canonicalize direct Mercado Livre product URLs cleanly (strip ALL query params & hash)
+    if (host.includes('mercadolivre.') || host.includes('mercadolibre.')) {
+      if (/\/p\/MLB\d+/i.test(parsed.pathname) || /\/MLB-?\d+/i.test(parsed.pathname)) {
+        parsed.search = '';
+        parsed.hash = '';
+        return parsed.toString();
+      }
+    }
+
     const paramsToStrip = [
       'tag',
       'ascsubtag',
+      'asc_contentid',
+      'asc_campaign',
+      'asc_refurl',
       'linkCode',
       'linkId',
       'camp',
@@ -2539,6 +3036,22 @@ function stripCompetitorAffiliateParams(rawUrl: string, store: StoreConfig): str
       'sr',
       'sprefix',
       'crid',
+      'spLa',
+      'dib',
+      'dib_tag',
+      'social_share',
+      'starsLeft',
+      'skipTwisterOG',
+      'pf_rd_p',
+      'pf_rd_r',
+      'pf_rd_s',
+      'pf_rd_t',
+      'pf_rd_i',
+      'pf_rd_m',
+      'pd_rd_r',
+      'pd_rd_w',
+      'pd_rd_wg',
+      'pd_rd_i',
       'matt_word',
       'matt_tool',
       'matt_source',
@@ -2557,6 +3070,21 @@ function stripCompetitorAffiliateParams(rawUrl: string, store: StoreConfig): str
       'matt_product_partition_id',
       'matt_target_id',
       'forceInApp',
+      'reco_item_pos',
+      'reco_backend',
+      'reco_backend_type',
+      'reco_client',
+      'reco_id',
+      'c_id',
+      'c_uid',
+      'polycard_client',
+      'tracking_id',
+      'deal_print_id',
+      'promotion_type',
+      'is_advertising',
+      'ad_domain',
+      'ad_position',
+      'ad_click_id',
       'af_siteid',
       'af_sub_siteid',
       'af_click_lookback',
@@ -2569,6 +3097,12 @@ function stripCompetitorAffiliateParams(rawUrl: string, store: StoreConfig): str
       'smtt',
       'evcode',
       'publish_id',
+      'deep_and_web',
+      'exp_group',
+      'origin_link',
+      'is_from_login',
+      'redir',
+      '__mobile__',
       'sub_id',
       'sub_id1',
       'sub_id2',
@@ -2590,31 +3124,25 @@ function stripCompetitorAffiliateParams(rawUrl: string, store: StoreConfig): str
     for (const p of paramsToStrip) {
       parsed.searchParams.delete(p);
     }
+    // Also remove any dynamic tracking prefixes (matt_*, pf_rd_*, pd_rd_*, utm_*, asc_*)
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      const k = key.toLowerCase();
+      if (
+        k.startsWith('matt_') ||
+        k.startsWith('pf_rd_') ||
+        k.startsWith('pd_rd_') ||
+        k.startsWith('utm_') ||
+        k.startsWith('asc_') ||
+        k.startsWith('reco_')
+      ) {
+        parsed.searchParams.delete(key);
+      }
+    }
     if (store.affiliateParam) {
       parsed.searchParams.delete(store.affiliateParam);
     }
-    // Canonicalize Amazon /dp/ASIN cleanly
-    const host = parsed.hostname.toLowerCase();
-    if (host.includes('amazon.')) {
-      const asinMatch = parsed.pathname.match(/\/(?:dp|gp\/product|gp\/aw\/d|product)\/([A-Z0-9]{10})(?:[\/?#]|$)/i);
-      if (asinMatch?.[1]) {
-        return `https://www.amazon.com.br/dp/${asinMatch[1].toUpperCase()}`;
-      }
-    }
-    // Canonicalize Shopee product URLs cleanly (remove all huge gads_t_sig / ad tracking params!)
-    if (host.includes('shopee.')) {
-      const isProductPath =
-        /-i\.\d+\.\d+/i.test(parsed.pathname) || /\/product\/\d+\/\d+/i.test(parsed.pathname);
-      if (isProductPath) {
-        parsed.search = '';
-        parsed.hash = '';
-        return parsed.toString();
-      }
-    }
-    // Canonicalize Mercado Livre /p/MLB... or /MLB-... cleanly
     if (host.includes('mercadolivre.') || host.includes('mercadolibre.')) {
       parsed.hash = '';
-      return parsed.toString();
     }
     return parsed.toString();
   } catch {
@@ -2622,16 +3150,16 @@ function stripCompetitorAffiliateParams(rawUrl: string, store: StoreConfig): str
   }
 }
 
-async function unwrapPromoShortlinkUrl(rawUrl: string): Promise<string> {
+async function unwrapPromoShortlinkUrl(rawUrl: string, hintTitle?: string): Promise<string> {
   const initialParsed = parseSafePublicHttpUrl(rawUrl);
   if (!initialParsed) return rawUrl;
 
-  // Immediate check for embedded redirect params (Awin ued=, etc.)
+  // Immediate check for embedded redirect params (Awin ued=, Shopee ?next=, ML ?ref=, etc.)
   const embedded = extractEmbeddedRedirectTarget(initialParsed);
-  let currentUrl = normalizeMagazineVoceToMagalu(embedded || initialParsed.toString());
+  let currentUrl = normalizeKnownAffiliatePath(embedded || initialParsed.toString());
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 7_500);
+  const timer = setTimeout(() => controller.abort(), 9_000);
 
   try {
     for (let hop = 0; hop < 8; hop++) {
@@ -2640,38 +3168,51 @@ async function unwrapPromoShortlinkUrl(rawUrl: string): Promise<string> {
 
       const innerEmbedded = extractEmbeddedRedirectTarget(parsed);
       if (innerEmbedded && innerEmbedded !== currentUrl) {
-        currentUrl = normalizeMagazineVoceToMagalu(innerEmbedded);
+        currentUrl = normalizeKnownAffiliatePath(innerEmbedded);
         continue;
       }
 
       const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+      const pathLower = parsed.pathname.toLowerCase();
       // Already landed on a direct canonical store product page? Stop hopping!
       const isDirectAmazon =
         host.includes('amazon.') &&
-        /\/(?:dp|gp\/product|gp\/aw\/d)\/[A-Z0-9]{10}/i.test(parsed.pathname);
+        /\/(?:dp|gp\/product|gp\/aw\/d|exec\/obidos\/ASIN)\/[A-Z0-9]{10}/i.test(parsed.pathname);
       const isDirectMl =
         (host === 'mercadolivre.com.br' || host === 'produto.mercadolivre.com.br') &&
+        !pathLower.startsWith('/social/') &&
         (/\/p\/MLB\d+/i.test(parsed.pathname) || /\/MLB-?\d+/i.test(parsed.pathname));
       const isDirectKabum = host.includes('kabum.com.br') && /\/produto\/\d+/i.test(parsed.pathname);
       const isDirectMagalu =
         host.includes('magazineluiza.com.br') && /\/p\/[a-z0-9]+/i.test(parsed.pathname);
       const isDirectShopee =
         host.includes('shopee.') &&
+        host !== 's.shopee.com.br' &&
+        !pathLower.startsWith('/universal-link') &&
         (/-i\.\d+\.\d+/i.test(parsed.pathname) || /\/product\/\d+\/\d+/i.test(parsed.pathname));
       if (isDirectAmazon || isDirectMl || isDirectKabum || isDirectMagalu || isDirectShopee) {
         return currentUrl;
+      }
+
+      const headers: Record<string, string> = {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'pt-BR,pt;q=0.9',
+      };
+
+      // Only send ML session cookie to official Mercado Livre hosts (helps unwrap /social/ and /sec/ past datacenter walls)
+      const mlAuth = getMlSessionCookieForMlHost(parsed.hostname);
+      if (mlAuth) {
+        headers.Cookie = mlAuth.cookie;
+        headers['User-Agent'] = mlAuth.userAgent;
       }
 
       const resp = await fetch(currentUrl, {
         method: 'GET',
         redirect: 'manual',
         signal: controller.signal,
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'pt-BR,pt;q=0.9',
-        },
+        headers,
       });
 
       const location = resp.headers.get('location');
@@ -2680,35 +3221,75 @@ async function unwrapPromoShortlinkUrl(rawUrl: string): Promise<string> {
           ? location
           : new URL(location, currentUrl).toString();
         if (!parseSafePublicHttpUrl(nextUrl)) break;
-        currentUrl = normalizeMagazineVoceToMagalu(nextUrl);
+        currentUrl = normalizeKnownAffiliatePath(nextUrl);
         continue;
       }
 
-      // Inspect HTML for JS/meta-refresh/canonical redirects (common on meli.la, mercadolivre.com/sec, magalu.lu, divulgador.magalu, tidd.ly, bit.ly)
+      // Inspect HTML for JS/meta-refresh/embedded product redirects (meli.la, mercadolivre.com/sec, /social/, magalu.lu, divulgador.magalu, s.shopee, tidd.ly, bit.ly)
       const contentType = (resp.headers.get('content-type') || '').toLowerCase();
       if (resp.ok && contentType.includes('text/html')) {
-        const html = (await resp.text()).slice(0, 65_000);
+        const isMlSocialOrSec =
+          (host.includes('mercadolivre.') || host === 'meli.la') &&
+          (pathLower.startsWith('/social/') || pathLower.startsWith('/sec/') || host === 'meli.la');
+        const maxHtmlBytes = isMlSocialOrSec ? 500_000 : 120_000;
+        const html = (await resp.text()).slice(0, maxHtmlBytes);
+
         const metaRefresh = html.match(
           /<meta[^>]+http-equiv=["']?refresh["']?[^>]+content=["'][^"']*url=([^"'\s>]+)/i,
         );
         const jsRedirect = html.match(
           /(?:window\.location(?:\.href|\.replace)?|location\.replace)\s*(?:=|\()\s*["'](https?:\/\/[^"']+)["']/i,
         );
+
+        // Mercado Livre /sec/ and /social/ HTML product extraction (strictly avoids picking unrelated storefront cards)
+        const mlEmbeddedProduct =
+          host.includes('mercadolivre.') || host === 'meli.la'
+            ? extractDirectMlProductFromSocialHtmlForMirror(html, currentUrl, hintTitle)
+            : null;
+
+        // Shopee shortlink HTML fallback (unescaped product link in JS/JSON)
+        let shopeeEmbeddedProduct: string | null = null;
+        if (!mlEmbeddedProduct && (host.includes('shopee.') || host === 'shp.ee' || host === 'shope.ee')) {
+          const unescapedHtml = html
+            .replace(/\\u002[fF]/g, '/')
+            .replace(/\\\//g, '/')
+            .replace(/&amp;/g, '&');
+          const shopeeMatch = unescapedHtml.match(
+            /https?:\/\/(?:www\.)?shopee\.com\.br\/(?:(?:universal-link\/)?(?:product\/\d+\/\d+|[^"'\s<>\\]+-i\.\d+\.\d+)|opaanlp\/\d+\/\d+)/i,
+          );
+          if (shopeeMatch?.[0]) {
+            shopeeEmbeddedProduct = canonicalizeShopeeProductUrl(shopeeMatch[0]);
+          }
+        }
+
+        // Amazon shortlink HTML fallback (only direct /dp/ASIN)
+        let amazonEmbeddedProduct: string | null = null;
+        if (!mlEmbeddedProduct && (host.includes('amazon.') || host === 'amzn.to' || host === 'a.co')) {
+          const amzMatch = html.match(
+            /https?:\/\/(?:www\.)?amazon\.com(?:\.br)?\/[^"'\s<>\\]*\/(?:dp|gp\/product)\/[A-Z0-9]{10}/i,
+          );
+          if (amzMatch?.[0]) {
+            amazonEmbeddedProduct = amzMatch[0];
+          }
+        }
+
         const canonicalTag = html.match(
           /<link[^>]+rel=["']canonical["'][^>]+href=["'](https?:\/\/[^"']+)["']/i,
         );
-        // Mercado Livre /sec/ intermediate landing page embeds real product URLs in JSON/HTML
-        const mlEmbeddedProduct =
-          host.includes('mercadolivre.') || host === 'meli.la'
-            ? html.match(
-                /https?:\/\/(?:www\.|produto\.)?mercadolivre\.com\.br\/[^"'\s<>\\]*(?:\/p\/MLB\d+|\/MLB-?\d+)[^"'\s<>\\]*/i,
-              )
-            : null;
+        const rawCanonical = canonicalTag?.[1]
+          ? canonicalTag[1].replace(/&amp;/g, '&').trim()
+          : '';
+        // CRITICAL: Never accept a canonical tag that points to a blocked competitor storefront/shortlink (e.g. /social/gabriellize420)
+        const safeCanonical =
+          rawCanonical && !isBlockedOrUnwrappedCompetitorUrl(rawCanonical) ? rawCanonical : '';
+
         const nextCandidate = (
           metaRefresh?.[1] ||
           jsRedirect?.[1] ||
-          mlEmbeddedProduct?.[0] ||
-          canonicalTag?.[1] ||
+          mlEmbeddedProduct ||
+          shopeeEmbeddedProduct ||
+          amazonEmbeddedProduct ||
+          safeCanonical ||
           ''
         )
           .replace(/&amp;/g, '&')
@@ -2719,9 +3300,11 @@ async function unwrapPromoShortlinkUrl(rawUrl: string): Promise<string> {
           nextCandidate !== currentUrl &&
           parseSafePublicHttpUrl(nextCandidate)
         ) {
-          currentUrl = normalizeMagazineVoceToMagalu(nextCandidate);
-          // If canonical already gave us the exact store page, stop after one check
-          if (canonicalTag?.[1] && nextCandidate === canonicalTag[1].replace(/&amp;/g, '&').trim()) {
+          currentUrl = normalizeKnownAffiliatePath(nextCandidate);
+          if (mlEmbeddedProduct || shopeeEmbeddedProduct || amazonEmbeddedProduct) {
+            return currentUrl;
+          }
+          if (safeCanonical && nextCandidate === safeCanonical) {
             return currentUrl;
           }
           continue;
@@ -2736,20 +3319,40 @@ async function unwrapPromoShortlinkUrl(rawUrl: string): Promise<string> {
     clearTimeout(timer);
   }
 
-  return normalizeMagazineVoceToMagalu(currentUrl);
+  return normalizeKnownAffiliatePath(currentUrl);
 }
 
 async function convertSinglePromoUrlToUserAffiliate(
   rawUrl: string,
+  hintTitle?: string,
 ): Promise<WhatsappMirrorConvertedLink | null> {
   const activeStores = state.stores.filter((s) => s.active);
-  const resolvedUrl = await unwrapPromoShortlinkUrl(rawUrl);
-  const normalizedResolved = normalizeMagazineVoceToMagalu(resolvedUrl);
+  const resolvedUrl = await unwrapPromoShortlinkUrl(rawUrl, hintTitle);
+  const normalizedResolved = normalizeKnownAffiliatePath(resolvedUrl);
 
-  const matchedStore = matchConfiguredStore(activeStores, normalizedResolved);
+  // HARD SAFETY GATE: Never wrap or pass through competitor storefronts (/social/..., amazon/shop/...),
+  // unresolved affiliate shortlinks (meli.la, /sec/, amzn.to, s.shopee.com.br, divulgador.magalu.com),
+  // or login/captcha walls!
+  if (isBlockedOrUnwrappedCompetitorUrl(normalizedResolved)) {
+    return null;
+  }
+
+  let resolvedHostname = '';
+  try {
+    resolvedHostname = new URL(normalizedResolved).hostname;
+  } catch {
+    return null;
+  }
+
+  // Match strictly against the resolved hostname (not full URL path/query) to prevent false matches
+  const matchedStore = matchConfiguredStore(activeStores, resolvedHostname);
   if (!matchedStore) return null;
 
   const cleanProductUrl = stripCompetitorAffiliateParams(normalizedResolved, matchedStore);
+  if (isBlockedOrUnwrappedCompetitorUrl(cleanProductUrl)) {
+    return null;
+  }
+
   const cleanDomain = matchedStore.domain.toLowerCase().replace(/^www\./, '');
   const isMlStore =
     matchedStore.id === 'mercadolivre' ||
@@ -2951,6 +3554,22 @@ function stripCompetitorBrandingLines(text: string, sourceName?: string): string
   return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+function extractHintTitleFromPromoMessage(rawText: string): string {
+  const candidateLines = rawText
+    .split('\n')
+    .map((line) => line.replace(/https?:\/\/\S+/gi, '').replace(/[*_~`]/g, '').trim())
+    .filter((line) => {
+      if (line.length < 4) return false;
+      if (/^(?:de|por)\s*:?\s*r\$/i.test(line)) return false;
+      if (/^r\$\s*\d/i.test(line)) return false;
+      if (/\b(?:cupom|c[óo]digo|link\s+do\s+produto|no\s+mercado\s+livre|na\s+amazon|na\s+shopee|clique\s+aqui|compre\s+aqui)\b/i.test(line)) {
+        return false;
+      }
+      return /[a-zA-ZÀ-ÿ]{3,}/.test(line);
+    });
+  return candidateLines.slice(0, 2).join(' ').slice(0, 180);
+}
+
 async function convertGroupPromoMessageWithAffiliates(
   rawText: string,
   options?: {
@@ -2978,6 +3597,7 @@ async function convertGroupPromoMessageWithAffiliates(
     uniqueUrls.push(cleaned);
   }
 
+  const hintTitle = extractHintTitleFromPromoMessage(rawText);
   const replacements = new Map<string, string>();
   const convertedLinks: WhatsappMirrorConvertedLink[] = [];
   const unmatchedUrls: string[] = [];
@@ -2992,12 +3612,16 @@ async function convertGroupPromoMessageWithAffiliates(
         return;
       }
 
-      const converted = await convertSinglePromoUrlToUserAffiliate(urlStr);
+      const converted = await convertSinglePromoUrlToUserAffiliate(urlStr, hintTitle);
       if (converted) {
         replacements.set(urlStr, converted.convertedUrl);
         convertedLinks.push(converted);
       } else {
         unmatchedUrls.push(urlStr);
+        // Never let a blocked competitor storefront or unresolved affiliate shortlink leak in a multi-link message
+        if (replaceCompetitorInvites && isBlockedOrUnwrappedCompetitorUrl(urlStr)) {
+          replacements.set(urlStr, '');
+        }
       }
     }),
   );

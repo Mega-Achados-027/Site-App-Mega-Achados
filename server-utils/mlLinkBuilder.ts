@@ -264,6 +264,28 @@ export function getCachedMlShortUrl(rawUrl: string): string | null {
   return shortlinkCache.get(key) || null;
 }
 
+export function getMlSessionCookieForMlHost(
+  hostname: string,
+): {cookie: string; userAgent: string} | null {
+  ensureSessionLoaded();
+  if (!inMemorySession || !inMemorySession.cookie.trim()) return null;
+  const host = hostname.toLowerCase().replace(/\.$/, '');
+  if (
+    host === 'mercadolivre.com.br' ||
+    host === 'www.mercadolivre.com.br' ||
+    host === 'produto.mercadolivre.com.br' ||
+    host === 'mercadolivre.com' ||
+    host === 'www.mercadolivre.com' ||
+    host === 'meli.la'
+  ) {
+    return {
+      cookie: inMemorySession.cookie,
+      userAgent: inMemorySession.userAgent || DEFAULT_UA,
+    };
+  }
+  return null;
+}
+
 export function normalizeAndValidateMlProductUrl(input: string): string | null {
   const trimmed = input.trim();
   if (!trimmed || trimmed.length > 2048) return null;
@@ -275,6 +297,8 @@ export function normalizeAndValidateMlProductUrl(input: string): string | null {
     if (parsed.port && parsed.port !== '80' && parsed.port !== '443') return null;
     const host = parsed.hostname.toLowerCase();
     if (!ALLOWED_ML_PRODUCT_HOSTS.has(host)) return null;
+    // Never generate a shortlink wrapping another affiliate's /social/<username> page
+    if (parsed.pathname.toLowerCase().startsWith('/social/')) return null;
     parsed.protocol = 'https:';
     return parsed.toString();
   } catch {
