@@ -808,294 +808,318 @@ export const CustomerLinkCompareView: React.FC<CustomerLinkCompareViewProps> = (
       {/* Comparison Results + Private WhatsApp Target Price Alert Panel */}
       {result && !searching && (
         <div className="space-y-6">
-          {/* Top Summary + WhatsApp Alert Creator Grid */}
-          <section className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
-            {/* Left: Resolved Product Overview */}
-            <div className="lg:col-span-7 rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 p-5 flex flex-col justify-between gap-4">
-              <div className="flex flex-col sm:flex-row gap-4">
-                <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-xl bg-zinc-100 dark:bg-[#0D0E12] border border-zinc-200 dark:border-zinc-800 overflow-hidden shrink-0 flex items-center justify-center">
-                  <ProductImage
-                    src={result.resolvedImageUrl}
-                    alt={result.resolvedTitle}
-                    className="w-full h-full object-contain p-1.5"
-                  />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
-                    {result.isUrlInput && result.sourceStoreName && (
-                      <span className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300">
-                        Link analisado: {result.sourceStoreName}
+          {result.productNotFound || pricedOffers.length === 0 ? (
+            <section className="rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 p-6 sm:p-8 text-center">
+              <div className="w-12 h-12 rounded-2xl bg-red-500/10 border border-red-500/20 text-red-600 dark:text-yellow-400 mx-auto flex items-center justify-center">
+                <AlertCircle className="w-6 h-6" />
+              </div>
+              <h2 className="mt-3 text-xl font-extrabold text-zinc-950 dark:text-white">
+                Produto não encontrado
+              </h2>
+              <p className="mt-1.5 max-w-xl mx-auto text-sm text-zinc-600 dark:text-zinc-400">
+                Não encontramos nenhuma oferta correspondente exatamente a este mesmo produto
+                (marca, modelo e especificações) nas lojas parceiras no momento. Não exibimos itens
+                parecidos para evitar comparações incorretas.
+              </p>
+              {result.resolvedTitle &&
+                result.resolvedTitle !== 'Produto não encontrado' && (
+                  <div className="mt-4 inline-flex flex-wrap items-center justify-center gap-2 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#0D0E12] px-4 py-2.5 text-xs text-zinc-700 dark:text-zinc-300">
+                    <span className="font-semibold text-zinc-900 dark:text-white">
+                      Identidade extraída:
+                    </span>
+                    <span>{result.resolvedTitle}</span>
+                    {result.extractedIdentity?.brand && (
+                      <span className="px-2 py-0.5 rounded-md bg-zinc-200/70 dark:bg-zinc-800 font-semibold uppercase">
+                        Marca: {result.extractedIdentity.brand}
                       </span>
                     )}
-                    <span className="text-zinc-500 dark:text-zinc-400">
-                      {result.storesWithPriceCount} de {result.totalConfiguredStores} lojas com preço
-                      encontrado
-                    </span>
+                    {result.extractedIdentity?.model && (
+                      <span className="px-2 py-0.5 rounded-md bg-zinc-200/70 dark:bg-zinc-800 font-mono-num font-semibold uppercase">
+                        Modelo: {result.extractedIdentity.model}
+                      </span>
+                    )}
                   </div>
-
-                  <h2 className="mt-1.5 text-lg sm:text-xl font-bold text-zinc-950 dark:text-white leading-snug line-clamp-2">
-                    {result.resolvedTitle}
-                  </h2>
-
-                  {bestOffer && bestOffer.price !== null ? (
-                    <div className="mt-3 flex flex-wrap items-end gap-x-4 gap-y-2">
-                      <div>
-                        <p className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                          Melhor preço agora na {bestOffer.storeName}
-                        </p>
-                        <p className="text-2xl sm:text-3xl font-extrabold font-mono-num text-emerald-600 dark:text-emerald-400">
-                          {formatBRL(bestOffer.price)}
-                        </p>
+                )}
+            </section>
+          ) : (
+            <>
+              {/* Top Summary + WhatsApp Alert Creator Grid */}
+              <section className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
+                {/* Left: Resolved Product Overview */}
+                <div className="lg:col-span-7 rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 p-5 flex flex-col justify-between gap-4">
+                  <div className="flex flex-col sm:flex-row gap-4">
+                    <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-xl bg-zinc-100 dark:bg-[#0D0E12] border border-zinc-200 dark:border-zinc-800 overflow-hidden shrink-0 flex items-center justify-center">
+                      <ProductImage
+                        src={result.resolvedImageUrl}
+                        alt={result.resolvedTitle}
+                        className="w-full h-full object-contain p-1.5"
+                      />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
+                        {result.isUrlInput && result.sourceStoreName && (
+                          <span className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300">
+                            Link analisado: {result.sourceStoreName}
+                          </span>
+                        )}
+                        <span className="px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20">
+                          Correspondência Exata Verificada
+                        </span>
+                        <span className="text-zinc-500 dark:text-zinc-400">
+                          {pricedOffers.length}{' '}
+                          {pricedOffers.length === 1
+                            ? 'loja com o produto exato'
+                            : 'lojas com o produto exato'}
+                        </span>
                       </div>
-                      {result.potentialSavings && result.potentialSavings >= 5 && (
-                        <div className="pb-1">
-                          <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                            Economia vs maior preço
-                          </p>
-                          <p className="text-sm font-bold font-mono-num text-amber-700 dark:text-yellow-400">
-                            Até {formatBRL(result.potentialSavings)} mais barato
-                          </p>
+
+                      <h2 className="mt-1.5 text-lg sm:text-xl font-bold text-zinc-950 dark:text-white leading-snug line-clamp-2">
+                        {result.resolvedTitle}
+                      </h2>
+
+                      {result.extractedIdentity &&
+                        (result.extractedIdentity.brand ||
+                          result.extractedIdentity.model ||
+                          result.extractedIdentity.sku ||
+                          (result.extractedIdentity.specs &&
+                            result.extractedIdentity.specs.length > 0)) && (
+                          <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+                            {result.extractedIdentity.brand && (
+                              <span className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800/90 text-zinc-700 dark:text-zinc-300 font-semibold uppercase">
+                                Marca: {result.extractedIdentity.brand}
+                              </span>
+                            )}
+                            {result.extractedIdentity.model && (
+                              <span className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800/90 text-zinc-700 dark:text-zinc-300 font-mono-num font-semibold uppercase">
+                                Modelo: {result.extractedIdentity.model}
+                              </span>
+                            )}
+                            {result.extractedIdentity.sku &&
+                              result.extractedIdentity.sku !== result.extractedIdentity.model && (
+                                <span className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800/90 text-zinc-700 dark:text-zinc-300 font-mono-num">
+                                  SKU: {result.extractedIdentity.sku}
+                                </span>
+                              )}
+                            {result.extractedIdentity.specs?.slice(0, 4).map((spec) => (
+                              <span
+                                key={spec}
+                                className="px-2 py-0.5 rounded-md bg-amber-500/10 text-amber-800 dark:text-yellow-300 border border-amber-500/20 font-mono-num font-semibold uppercase"
+                              >
+                                {spec}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                      {bestOffer && bestOffer.price !== null && (
+                        <div className="mt-3 flex flex-wrap items-end gap-x-4 gap-y-2">
+                          <div>
+                            <p className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                              Melhor preço agora na {bestOffer.storeName}
+                            </p>
+                            <p className="text-2xl sm:text-3xl font-extrabold font-mono-num text-emerald-600 dark:text-emerald-400">
+                              {formatBRL(bestOffer.price)}
+                            </p>
+                          </div>
+                          {result.potentialSavings && result.potentialSavings >= 5 && (
+                            <div className="pb-1">
+                              <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                                Economia vs maior preço
+                              </p>
+                              <p className="text-sm font-bold font-mono-num text-amber-700 dark:text-yellow-400">
+                                Até {formatBRL(result.potentialSavings)} mais barato
+                              </p>
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
-                  ) : (
-                    <p className="mt-3 text-sm text-zinc-500 dark:text-zinc-400">
-                      Não encontramos preço numérico automático agora — confira os links diretos nas
-                      lojas abaixo ou crie um alerta para continuar monitorando.
-                    </p>
-                  )}
-                </div>
-              </div>
-
-              {bestOffer && (
-                <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs text-zinc-500 dark:text-zinc-400">
-                    Atualizado {formatRelativeTime(result.searchedAt)}
-                  </span>
-                  <a
-                    href={bestOffer.affiliateUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="min-h-[38px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
-                  >
-                    <span>Comprar no menor preço ({bestOffer.storeName})</span>
-                    <ExternalLink className="w-3.5 h-3.5" />
-                  </a>
-                </div>
-              )}
-            </div>
-
-            {/* Right: Private WhatsApp Max Price Alert Creator */}
-            <form
-              onSubmit={handleCreateWatch}
-              className="lg:col-span-5 rounded-2xl bg-gradient-to-b from-amber-50/70 to-white dark:from-[#171923] dark:to-[#13141A] border border-amber-400/50 dark:border-yellow-400/35 p-5 flex flex-col justify-between gap-3.5"
-            >
-              <div>
-                <div className="flex items-center gap-2 text-amber-800 dark:text-yellow-400">
-                  <BellRing className="w-4 h-4 shrink-0" />
-                  <h3 className="text-sm font-bold">
-                    Avisar no privado do WhatsApp quando baixar
-                  </h3>
-                </div>
-                <p className="mt-1 text-xs text-zinc-600 dark:text-zinc-400">
-                  Coloque o valor máximo que você pagaria. A linha tracejada nos gráficos abaixo
-                  mostra seu alvo em tempo real.
-                </p>
-
-                <div className="mt-3.5 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div>
-                    <label
-                      htmlFor="watch-target-price"
-                      className="block text-[11px] font-semibold text-zinc-700 dark:text-zinc-300 mb-1"
-                    >
-                      Valor máximo que pago (R$)
-                    </label>
-                    <input
-                      id="watch-target-price"
-                      type="text"
-                      inputMode="decimal"
-                      value={targetPriceText}
-                      onChange={(e) => setTargetPriceText(e.target.value)}
-                      placeholder="Ex: 1899,90"
-                      className="w-full min-h-[42px] px-3 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-[#0D0E12] font-mono-num text-sm font-bold text-zinc-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500 dark:focus:ring-yellow-400"
-                    />
                   </div>
-                  <div>
-                    <label
-                      htmlFor="watch-whatsapp-phone"
-                      className="block text-[11px] font-semibold text-zinc-700 dark:text-zinc-300 mb-1"
-                    >
-                      Seu WhatsApp (com DDD)
-                    </label>
-                    <input
-                      id="watch-whatsapp-phone"
-                      type="tel"
-                      value={phoneInput}
-                      onChange={(e) => setPhoneInput(e.target.value)}
-                      placeholder="(27) 99999-9999"
-                      className="w-full min-h-[42px] px-3 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-[#0D0E12] text-sm text-zinc-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500 dark:focus:ring-yellow-400"
-                    />
-                  </div>
-                </div>
 
-                {/* Quick Discount Presets based on current lowest price */}
-                {bestOffer?.price && bestOffer.price > 10 && (
-                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] text-zinc-500 dark:text-zinc-400">Atalhos:</span>
-                    {[
-                      {label: '-5%', factor: 0.95},
-                      {label: '-10%', factor: 0.9},
-                      {label: '-15%', factor: 0.85},
-                      {label: '-20%', factor: 0.8},
-                    ].map((preset) => {
-                      const val = Math.max(
-                        1,
-                        Math.round((bestOffer.price as number) * preset.factor * 100) / 100,
-                      );
-                      return (
-                        <button
-                          key={preset.label}
-                          type="button"
-                          onClick={() => setTargetPriceText(formatInputPrice(val))}
-                          className="min-h-[26px] px-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#0D0E12] text-[11px] font-mono-num font-semibold text-zinc-700 dark:text-zinc-300 hover:border-yellow-400 transition-colors"
-                        >
-                          {preset.label} ({formatBRL(val)})
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {watchFeedback && (
-                <div
-                  className={`rounded-xl px-3 py-2 text-xs font-medium flex items-start gap-2 ${
-                    watchFeedback.type === 'success'
-                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
-                      : 'bg-red-500/15 text-red-700 dark:text-red-300 border border-red-500/30'
-                  }`}
-                >
-                  {watchFeedback.type === 'success' ? (
-                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-                  ) : (
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  )}
-                  <span>{watchFeedback.text}</span>
-                </div>
-              )}
-
-              {user ? (
-                <button
-                  type="submit"
-                  disabled={savingWatch}
-                  className="w-full min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors"
-                >
-                  {savingWatch ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Ativando alerta...</span>
-                    </>
-                  ) : (
-                    <>
-                      <MessageCircle className="w-4 h-4" />
-                      <span>Me Avisar no WhatsApp Privado</span>
-                    </>
-                  )}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => onRequireAuth('signup')}
-                  className="w-full min-h-[44px] px-4 rounded-xl bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 hover:opacity-90 transition-opacity"
-                >
-                  <LogIn className="w-4 h-4" />
-                  <span>Entrar ou Criar Conta para Ativar Alerta</span>
-                </button>
-              )}
-            </form>
-          </section>
-
-          {/* Per-Store Comparison Grid (EACH store has its own historical price chart!) */}
-          {pricedOffers.length > 0 && (
-            <section className="space-y-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-lg font-bold text-zinc-950 dark:text-white">
-                    Melhores preços por loja + gráfico de preços passados
-                  </h2>
-                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                    Ordenado do menor para o maior preço encontrado agora entre as lojas do site.
-                  </p>
-                </div>
-                {parsedTargetPrice && (
-                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-700 dark:text-yellow-400">
-                    <Sparkles className="w-3.5 h-3.5" />
-                    Linha amarela nos gráficos: seu alvo ({formatBRL(parsedTargetPrice)})
-                  </span>
-                )}
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-                {pricedOffers.map((offer, idx) => (
-                  <StoreHistoryChartCard
-                    key={offer.storeId}
-                    offer={offer}
-                    rankIndex={idx}
-                    isCheapest={idx === 0}
-                    lowestGlobalPrice={result.lowestPrice ?? bestOffer?.price ?? null}
-                    targetMaxPrice={parsedTargetPrice}
-                    copiedCoupon={copiedCoupon}
-                    onCopyCoupon={handleCopyCoupon}
-                  />
-                ))}
-              </div>
-            </section>
-          )}
-
-          {/* Other Configured Stores (Direct Search Links) */}
-          {fallbackOffers.length > 0 && (
-            <section className="rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 p-5">
-              <div className="flex items-center gap-2 mb-3">
-                <Store className="w-4 h-4 text-zinc-500 dark:text-zinc-400" />
-                <h3 className="text-sm font-bold text-zinc-950 dark:text-white">
-                  Outras lojas parceiras para conferir direto ({fallbackOffers.length})
-                </h3>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
-                {fallbackOffers.map((offer) => (
-                  <div
-                    key={offer.storeId}
-                    className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/70 dark:bg-[#0D0E12] p-3.5 flex items-center justify-between gap-3"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className="w-2 h-2 rounded-full shrink-0"
-                          style={{backgroundColor: offer.storeAccentHex || '#71717A'}}
-                        />
-                        <p className="text-xs font-bold text-zinc-900 dark:text-white truncate">
-                          {offer.storeName}
-                        </p>
-                      </div>
-                      <p className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-                        {offer.coupons.length > 0
-                          ? `${offer.coupons.length} cupom(ns) ativo(s)`
-                          : 'Busca direta na loja'}
-                      </p>
+                  {bestOffer && (
+                    <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs text-zinc-500 dark:text-zinc-400">
+                        Atualizado {formatRelativeTime(result.searchedAt)}
+                      </span>
+                      <a
+                        href={bestOffer.affiliateUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="min-h-[38px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
+                      >
+                        <span>Comprar no menor preço ({bestOffer.storeName})</span>
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
                     </div>
-                    <a
-                      href={offer.affiliateUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="min-h-[34px] px-3 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-[#13141A] text-[11px] font-semibold text-zinc-800 dark:text-zinc-200 hover:border-yellow-400 inline-flex items-center gap-1 shrink-0"
-                    >
-                      <span>Abrir</span>
-                      <ExternalLink className="w-3 h-3" />
-                    </a>
+                  )}
+                </div>
+
+                {/* Right: Private WhatsApp Max Price Alert Creator */}
+                <form
+                  onSubmit={handleCreateWatch}
+                  className="lg:col-span-5 rounded-2xl bg-gradient-to-b from-amber-50/70 to-white dark:from-[#171923] dark:to-[#13141A] border border-amber-400/50 dark:border-yellow-400/35 p-5 flex flex-col justify-between gap-3.5"
+                >
+                  <div>
+                    <div className="flex items-center gap-2 text-amber-800 dark:text-yellow-400">
+                      <BellRing className="w-4 h-4 shrink-0" />
+                      <h3 className="text-sm font-bold">
+                        Avisar no privado do WhatsApp quando baixar
+                      </h3>
+                    </div>
+                    <p className="mt-1 text-xs text-zinc-600 dark:text-zinc-400">
+                      Coloque o valor máximo que você pagaria. A linha tracejada nos gráficos abaixo
+                      mostra seu alvo em tempo real.
+                    </p>
+
+                    <div className="mt-3.5 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div>
+                        <label
+                          htmlFor="watch-target-price"
+                          className="block text-[11px] font-semibold text-zinc-700 dark:text-zinc-300 mb-1"
+                        >
+                          Valor máximo que pago (R$)
+                        </label>
+                        <input
+                          id="watch-target-price"
+                          type="text"
+                          inputMode="decimal"
+                          value={targetPriceText}
+                          onChange={(e) => setTargetPriceText(e.target.value)}
+                          placeholder="Ex: 1899,90"
+                          className="w-full min-h-[42px] px-3 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-[#0D0E12] font-mono-num text-sm font-bold text-zinc-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500 dark:focus:ring-yellow-400"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="watch-whatsapp-phone"
+                          className="block text-[11px] font-semibold text-zinc-700 dark:text-zinc-300 mb-1"
+                        >
+                          Seu WhatsApp (com DDD)
+                        </label>
+                        <input
+                          id="watch-whatsapp-phone"
+                          type="tel"
+                          value={phoneInput}
+                          onChange={(e) => setPhoneInput(e.target.value)}
+                          placeholder="(27) 99999-9999"
+                          className="w-full min-h-[42px] px-3 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-[#0D0E12] text-sm text-zinc-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500 dark:focus:ring-yellow-400"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Quick Discount Presets based on current lowest price */}
+                    {bestOffer?.price && bestOffer.price > 10 && (
+                      <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] text-zinc-500 dark:text-zinc-400">Atalhos:</span>
+                        {[
+                          {label: '-5%', factor: 0.95},
+                          {label: '-10%', factor: 0.9},
+                          {label: '-15%', factor: 0.85},
+                          {label: '-20%', factor: 0.8},
+                        ].map((preset) => {
+                          const val = Math.max(
+                            1,
+                            Math.round((bestOffer.price as number) * preset.factor * 100) / 100,
+                          );
+                          return (
+                            <button
+                              key={preset.label}
+                              type="button"
+                              onClick={() => setTargetPriceText(formatInputPrice(val))}
+                              className="min-h-[26px] px-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#0D0E12] text-[11px] font-mono-num font-semibold text-zinc-700 dark:text-zinc-300 hover:border-yellow-400 transition-colors"
+                            >
+                              {preset.label} ({formatBRL(val)})
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
-                ))}
-              </div>
-            </section>
+
+                  {watchFeedback && (
+                    <div
+                      className={`rounded-xl px-3 py-2 text-xs font-medium flex items-start gap-2 ${
+                        watchFeedback.type === 'success'
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                          : 'bg-red-500/15 text-red-700 dark:text-red-300 border border-red-500/30'
+                      }`}
+                    >
+                      {watchFeedback.type === 'success' ? (
+                        <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                      ) : (
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      )}
+                      <span>{watchFeedback.text}</span>
+                    </div>
+                  )}
+
+                  {user ? (
+                    <button
+                      type="submit"
+                      disabled={savingWatch}
+                      className="w-full min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors"
+                    >
+                      {savingWatch ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Ativando alerta...</span>
+                        </>
+                      ) : (
+                        <>
+                          <MessageCircle className="w-4 h-4" />
+                          <span>Me Avisar no WhatsApp Privado</span>
+                        </>
+                      )}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onRequireAuth('signup')}
+                      className="w-full min-h-[44px] px-4 rounded-xl bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 hover:opacity-90 transition-opacity"
+                    >
+                      <LogIn className="w-4 h-4" />
+                      <span>Entrar ou Criar Conta para Ativar Alerta</span>
+                    </button>
+                  )}
+                </form>
+              </section>
+
+              {/* Per-Store Comparison Grid (EACH store has its own historical price chart!) */}
+              <section className="space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-lg font-bold text-zinc-950 dark:text-white">
+                      Ofertas do mesmo produto exato + gráfico de preços passados
+                    </h2>
+                    <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                      Exibindo apenas ofertas com correspondência exata de marca, modelo e
+                      especificações.
+                    </p>
+                  </div>
+                  {parsedTargetPrice && (
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-700 dark:text-yellow-400">
+                      <Sparkles className="w-3.5 h-3.5" />
+                      Linha amarela nos gráficos: seu alvo ({formatBRL(parsedTargetPrice)})
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                  {pricedOffers.map((offer, idx) => (
+                    <StoreHistoryChartCard
+                      key={offer.storeId}
+                      offer={offer}
+                      rankIndex={idx}
+                      isCheapest={idx === 0}
+                      lowestGlobalPrice={result.lowestPrice ?? bestOffer?.price ?? null}
+                      targetMaxPrice={parsedTargetPrice}
+                      copiedCoupon={copiedCoupon}
+                      onCopyCoupon={handleCopyCoupon}
+                    />
+                  ))}
+                </div>
+              </section>
+            </>
           )}
         </div>
       )}

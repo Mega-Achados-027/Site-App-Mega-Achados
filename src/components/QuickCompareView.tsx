@@ -14,6 +14,7 @@ import {
   formatWhatsAppPromoMessage,
 } from '../utils/affiliate.ts';
 import {formatBRL, formatRelativeTime} from '../utils/format.ts';
+import {evaluateSearchQueryMatch} from '../utils/productMatcher.ts';
 import {ProductImage} from './ProductImage.tsx';
 
 interface QuickCompareViewProps {
@@ -41,14 +42,20 @@ export const QuickCompareView: React.FC<QuickCompareViewProps> = ({
   }, [stores]);
 
   const filteredProducts = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = search.trim();
     if (!q) return products;
-    return products.filter(
-      (p) =>
-        p.name.toLowerCase().includes(q) ||
-        p.category.toLowerCase().includes(q) ||
-        p.brand.toLowerCase().includes(q),
-    );
+    return products
+      .map((p) => ({
+        product: p,
+        evalRes: evaluateSearchQueryMatch(
+          q,
+          {title: p.name, brand: p.brand, category: p.category, sku: p.sku},
+          0.75,
+        ),
+      }))
+      .filter((item) => item.evalRes.matches)
+      .sort((a, b) => b.evalRes.score - a.evalRes.score)
+      .map((item) => item.product);
   }, [products, search]);
 
   const activeProduct =

@@ -310,6 +310,7 @@ export interface CrossStoreProductOffer {
   affiliateUrl: string;
   sourceLabel: string;
   coupons: StoreProductCoupon[];
+  matchSimilarity?: number;
 }
 
 export interface LiveProductStoreSearchResult {
@@ -321,6 +322,7 @@ export interface LiveProductStoreSearchResult {
   storesWithCouponCount: number;
   totalConfiguredStores: number;
   productImageUrl?: string;
+  productNotFound?: boolean;
   results: CrossStoreProductOffer[];
 }
 
@@ -541,6 +543,14 @@ export interface CustomerLinkCompareResult {
   potentialSavings?: number | null;
   storesWithPriceCount: number;
   totalConfiguredStores: number;
+  productNotFound?: boolean;
+  extractedIdentity?: {
+    brand?: string;
+    model?: string;
+    sku?: string;
+    specs?: string[];
+    primaryNoun?: string;
+  };
   results: LinkCompareStoreOffer[];
 }
 

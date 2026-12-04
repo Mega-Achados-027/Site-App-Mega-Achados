@@ -45,6 +45,7 @@ import {useCloudSessionSync} from './hooks/useCloudSessionSync.ts';
 import {usePushNotifications} from './hooks/usePushNotifications.ts';
 import {buildWhatsAppDeepLink} from './utils/affiliate.ts';
 import {formatBRL, formatRelativeTime} from './utils/format.ts';
+import {evaluateSearchQueryMatch} from './utils/productMatcher.ts';
 import {PWAInstallButton} from './components/PWAInstallButton.tsx';
 import {OfflineIndicator} from './components/OfflineIndicator.tsx';
 import {ProductImage} from './components/ProductImage.tsx';
@@ -194,16 +195,23 @@ export default function App() {
   }, [products]);
 
   const filteredProducts = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return products.filter((p) => {
-      if (categoryFilter !== 'all' && p.category !== categoryFilter) return false;
-      if (!q) return true;
-      return (
-        p.name.toLowerCase().includes(q) ||
-        p.brand.toLowerCase().includes(q) ||
-        p.category.toLowerCase().includes(q)
-      );
-    });
+    const q = searchQuery.trim();
+    const candidates = products.filter(
+      (p) => categoryFilter === 'all' || p.category === categoryFilter,
+    );
+    if (!q) return candidates;
+    return candidates
+      .map((p) => ({
+        product: p,
+        evalRes: evaluateSearchQueryMatch(
+          q,
+          {title: p.name, brand: p.brand, category: p.category, sku: p.sku},
+          0.75,
+        ),
+      }))
+      .filter((item) => item.evalRes.matches)
+      .sort((a, b) => b.evalRes.score - a.evalRes.score)
+      .map((item) => item.product);
   }, [products, searchQuery, categoryFilter]);
 
   const selectedProduct =

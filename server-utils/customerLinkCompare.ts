@@ -9,6 +9,11 @@ import type {
   MonitoredProduct,
   StorePriceHistoryPoint,
 } from '../src/types.ts';
+import {
+  extractProductIdentity,
+  type ProductIdentity,
+} from '../src/utils/productMatcher.ts';
+import { getMlSessionCookieForMlHost } from './mlLinkBuilder.ts';
 
 export interface ExtractedUrlProductMetadata {
   finalUrl: string;
@@ -18,6 +23,13 @@ export interface ExtractedUrlProductMetadata {
   searchQuery: string;
   imageUrl?: string;
   extractedPrice: number | null;
+  brand?: string;
+  sku?: string;
+  model?: string;
+  gtin?: string;
+  specs?: string[];
+  identity?: ProductIdentity;
+  isValidProduct: boolean;
 }
 
 export interface PersistedPriceSnapshot {
@@ -125,49 +137,120 @@ async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
   return parsed;
 }
 
+function unwrapEmbeddedDestinationUrl(urlObj: URL): string | null {
+  const EMBEDDED_PARAMS = ['go', 'next', 'url', 'redirect', 'redirect_url', 'target', 'ulp', 'deep_link_value', 'af_dp', 'u'];
+  for (const param of EMBEDDED_PARAMS) {
+    const val = urlObj.searchParams.get(param);
+    if (!val) continue;
+    let decoded = val.trim();
+    try {
+      if (decoded.startsWith('http%3A') || decoded.startsWith('https%3A')) {
+        decoded = decodeURIComponent(decoded);
+      }
+    } catch {
+      // ignore decode error
+    }
+    if (/^https?:\/\//i.test(decoded)) {
+      return decoded;
+    }
+  }
+  return null;
+}
+
+function isLoginOrVerificationWallUrl(urlObj: URL): boolean {
+  const pathLower = urlObj.pathname.toLowerCase();
+  return (
+    pathLower.includes('/gz/account-verification') ||
+    pathLower.includes('/account-verification') ||
+    pathLower.includes('/buyer/login') ||
+    pathLower.includes('/verify/captcha') ||
+    pathLower.includes('/verify/traffic') ||
+    pathLower.includes('/security/check') ||
+    pathLower.includes('/ap/signin') ||
+    pathLower.includes('/errors/validatecaptcha')
+  );
+}
+
 async function fetchPublicHtmlWithSafeRedirects(rawUrl: string): Promise<{
   finalUrl: string;
   html: string;
+  visitedUrls: string[];
 }> {
   let currentUrl = rawUrl;
-  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+  const visitedUrls: string[] = [rawUrl];
+
+  for (let hop = 0; hop <= MAX_REDIRECT_HOPS + 2; hop++) {
     const safeUrl = await assertSafePublicUrl(currentUrl);
+    if (!visitedUrls.includes(safeUrl.toString())) {
+      visitedUrls.push(safeUrl.toString());
+    }
+
+    // If the URL itself is a login/verification wall with an embedded target URL (`?go=...` or `?next=...`), unwrap it directly!
+    if (isLoginOrVerificationWallUrl(safeUrl)) {
+      const embedded = unwrapEmbeddedDestinationUrl(safeUrl);
+      if (embedded && !visitedUrls.includes(embedded)) {
+        currentUrl = embedded;
+        visitedUrls.push(embedded);
+        continue;
+      }
+    }
+
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8_000);
     try {
+      const headers: Record<string, string> = {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
+      };
+
+      // Attach Mercado Livre session cookie if available to bypass ML datacenter account-verification walls
+      const mlCookie = getMlSessionCookieForMlHost(safeUrl.hostname);
+      if (mlCookie?.cookie) {
+        headers.Cookie = mlCookie.cookie;
+      }
+
       const res = await fetch(safeUrl.toString(), {
         method: 'GET',
         redirect: 'manual',
         signal: controller.signal,
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
-        },
+        headers,
       });
 
       if (res.status >= 300 && res.status < 400) {
         const loc = res.headers.get('location');
         if (!loc) {
-          return {finalUrl: safeUrl.toString(), html: ''};
+          return {finalUrl: safeUrl.toString(), html: '', visitedUrls};
         }
-        currentUrl = new URL(loc, safeUrl).toString();
+        const nextUrlObj = new URL(loc, safeUrl);
+        if (!visitedUrls.includes(nextUrlObj.toString())) {
+          visitedUrls.push(nextUrlObj.toString());
+        }
+        // If redirecting into a login/verification wall that carries `?go=` or `?next=`, preserve the target URL
+        if (isLoginOrVerificationWallUrl(nextUrlObj)) {
+          const embedded = unwrapEmbeddedDestinationUrl(nextUrlObj);
+          if (embedded) {
+            if (!visitedUrls.includes(embedded)) visitedUrls.push(embedded);
+            return {finalUrl: embedded, html: '', visitedUrls};
+          }
+        }
+        currentUrl = nextUrlObj.toString();
         continue;
       }
 
       if (!res.ok) {
-        return {finalUrl: safeUrl.toString(), html: ''};
+        return {finalUrl: safeUrl.toString(), html: '', visitedUrls};
       }
 
       const contentType = (res.headers.get('content-type') || '').toLowerCase();
       if (contentType && !contentType.includes('text/html') && !contentType.includes('application/xhtml')) {
-        return {finalUrl: safeUrl.toString(), html: ''};
+        return {finalUrl: safeUrl.toString(), html: '', visitedUrls};
       }
 
       const reader = res.body?.getReader();
       if (!reader) {
-        return {finalUrl: safeUrl.toString(), html: (await res.text()).slice(0, MAX_HTML_BYTES)};
+        return {finalUrl: safeUrl.toString(), html: (await res.text()).slice(0, MAX_HTML_BYTES), visitedUrls};
       }
       const chunks: Uint8Array[] = [];
       let total = 0;
@@ -185,12 +268,12 @@ async function fetchPublicHtmlWithSafeRedirects(rawUrl: string): Promise<{
         // Ignore stream cancel error
       }
       const html = Buffer.concat(chunks).toString('utf8');
-      return {finalUrl: safeUrl.toString(), html};
+      return {finalUrl: safeUrl.toString(), html, visitedUrls};
     } finally {
       clearTimeout(timer);
     }
   }
-  return {finalUrl: currentUrl, html: ''};
+  return {finalUrl: currentUrl, html: '', visitedUrls};
 }
 
 function decodeHtmlEntitiesBasic(input: string): string {
@@ -208,7 +291,15 @@ function decodeHtmlEntitiesBasic(input: string): string {
 }
 
 function formatStoreNameFromDomain(hostname: string): string {
-  const clean = hostname.toLowerCase().replace(/^(www|m|br|loja|shop)\./, '');
+  const clean = hostname.toLowerCase().replace(/^(www|m|br|loja|shop|s|a)\./, '');
+  if (clean === 'amzn.to' || clean.startsWith('amazon.')) return 'Amazon';
+  if (clean === 'meli.la' || clean.includes('mercadolivre') || clean.includes('mercadolibre')) {
+    return 'Mercado Livre';
+  }
+  if (clean.includes('shopee')) return 'Shopee';
+  if (clean.includes('magazineluiza') || clean.includes('magalu') || clean.includes('magazinevoce')) {
+    return 'Magalu';
+  }
   const base = clean.split('.')[0] || clean;
   const known: Record<string, string> = {
     amazon: 'Amazon',
@@ -253,7 +344,7 @@ function cleanProductTitle(raw: string): string {
 
   // Strip common Brazilian & global store suffixes from page titles
   s = s
-    .replace(/\s*[\-|–|—|:|·]\s*(Amazon\.com\.br|Amazon|Mercado\s*Livre|KaBuM!?|Magazine\s*Luiza|Magalu|Shopee(\s*Brasil)?|Casas\s*Bahia|Fast\s*Shop|Pichau|TerabyteShop|AliExpress|Americanas|Submarino|Ponto|Extra|Netshoes|Centauro|Carrefour|Compre\s+Online|Frete\s+Gr[áa]tis|Parcelamento.*).*$/i, '')
+    .replace(/\s*[\-|–|—|:|·|]\s*(Amazon\.com\.br|Amazon|Mercado\s*Livre|KaBuM!?|Magazine\s*Luiza|Magalu|Shopee(\s*Brasil)?|Casas\s*Bahia|Fast\s*Shop|Pichau|TerabyteShop|AliExpress|Americanas|Submarino|Ponto|Extra|Netshoes|Centauro|Carrefour|Compre\s+Online|Frete\s+Gr[áa]tis|Parcelamento.*).*$/i, '')
     .replace(/^Compre\s+/i, '')
     .replace(/\s+em\s+at[ée]\s+\d+x.*$/i, '')
     .replace(/\s+com\s+desconto.*$/i, '')
@@ -290,7 +381,25 @@ function formatSlugToReadableTitle(slug: string): string {
     .join(' ');
 }
 
+const NON_PRODUCT_SLUG_SEGMENT_RE =
+  /^(dp|p|gp|product|produto|produtos|item|items|offer|oferta|ofertas|s|b|c|gz|sec|social|universal-link|opaanlp|account-verification|verification|login|signin|buyer|verify|captcha|traffic|security|check|auth|checkout|cart|carrinho|navigation|splash|redirect|error|errors|validatecaptcha|MLB-?\d+|B0[A-Z0-9]{8}|i\.\d+\.\d+|[a-z0-9]{5,10})$/i;
+
 function extractTitleFromUrlSlug(urlObj: URL): string {
+  // Also check if an embedded destination URL inside query params has a richer product slug
+  const embeddedRaw = unwrapEmbeddedDestinationUrl(urlObj);
+  if (embeddedRaw) {
+    try {
+      const embeddedSlug = extractTitleFromUrlSlug(new URL(embeddedRaw));
+      if (embeddedSlug.length >= 8) return embeddedSlug;
+    } catch {
+      // ignore
+    }
+  }
+
+  if (isLoginOrVerificationWallUrl(urlObj)) {
+    return '';
+  }
+
   const segments = urlObj.pathname
     .split('/')
     .map((seg) => {
@@ -300,13 +409,18 @@ function extractTitleFromUrlSlug(urlObj: URL): string {
         return seg;
       }
     })
-    .filter(
-      (seg) =>
-        seg.length >= 5 &&
-        !/^(dp|p|gp|product|produto|produtos|item|items|offer|oferta|ofertas|s|b|c|MLB-?\d+|B0[A-Z0-9]{8}|i\.\d+\.\d+)$/i.test(
-          seg,
-        ),
-    )
+    .filter((seg) => {
+      if (seg.length < 6) return false;
+      if (NON_PRODUCT_SLUG_SEGMENT_RE.test(seg)) return false;
+      // A real product slug almost always contains hyphens/underscores/spaces separating words
+      const cleanedSeg = seg
+        .replace(/\.(html?|php|aspx)$/i, '')
+        .replace(/-i\.\d+\.\d+$/i, '')
+        .replace(/-?_JM$/i, '')
+        .replace(/^MLB-?\d+-/i, '');
+      const wordParts = cleanedSeg.split(/[-_+]+/).filter((w) => w.length >= 2);
+      return wordParts.length >= 2;
+    })
     .sort((a, b) => b.length - a.length);
 
   if (segments.length === 0) return '';
@@ -319,14 +433,18 @@ function extractTitleFromUrlSlug(urlObj: URL): string {
     .replace(/\b[A-Z0-9]{10,}\b/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+
+  if (!best || BOT_WALL_TITLE_RE.test(best) || BOT_WALL_PHRASE_RE.test(best)) {
+    return '';
+  }
   return formatSlugToReadableTitle(best).slice(0, 120);
 }
 
 const BOT_WALL_TITLE_RE =
-  /^(access denied|just a moment|attention required|robot check|captcha|cloudflare|ddos|403|404|503|error|erro|seguran[çc]a|verifica[çc][ãa]o(\s+de\s+seguran[çc]a)?|verifique|identifica[çc][ãa]o|login|entrar|fa[çc]a\s+login|acesse\s+sua\s+conta|ol[áa]!|confirme|bloqueado|p[áa]gina\s+n[ãa]o\s+encontrada|amazon(\.com\.br)?|mercado\s*livre(\s+brasil)?|shopee(\s+brasil)?|magalu|magazine\s+luiza|kabum!?|casas\s+bahia|aliexpress|americanas|submarino)$/i;
+  /^(access denied|just a moment|attention required|robot check|captcha|cloudflare|ddos|403|404|503|error|erro|seguran[çc]a|verifica[çc][ãa]o(\s+de\s+seguran[çc]a)?|account\s+verification|buyer\s+login|universal\s+link|verifique|identifica[çc][ãa]o|login|entrar|fa[çc]a\s+login|acesse\s+sua\s+conta|ol[áa]!|confirme|bloqueado|p[áa]gina\s+n[ãa]o\s+encontrada|amazon(\.com\.br)?|mercado\s*livre(\s+brasil)?|shopee(\s+brasil)?|magalu|magazine\s+luiza|kabum!?|casas\s+bahia|aliexpress|americanas|submarino)$/i;
 
 const BOT_WALL_PHRASE_RE =
-  /(verifica[çc][ãa]o\s+de\s+seguran[çc]a|n[ãa]o\s+sou\s+um\s+rob[ôo]|para\s+continuar,?\s+digite|access\s+denied|just\s+a\s+moment|robot\s+check|attention\s+required|please\s+verify\s+you\s+are\s+a\s+human|fa[çc]a\s+login\s+para\s+continuar)/i;
+  /(verifica[çc][ãa]o\s+de\s+seguran[çc]a|account\s+verification|n[ãa]o\s+sou\s+um\s+rob[ôo]|para\s+continuar,?\s+digite|access\s+denied|just\s+a\s+moment|robot\s+check|attention\s+required|please\s+verify\s+you\s+are\s+a\s+human|fa[çc]a\s+login\s+para\s+continuar)/i;
 
 function normalizeOverlapTokens(text: string): string[] {
   const stop = new Set([
@@ -405,12 +523,20 @@ function extractProductFromJsonLd(html: string): {
   title?: string;
   imageUrl?: string;
   price?: number | null;
+  brand?: string;
+  sku?: string;
+  model?: string;
+  gtin?: string;
 } {
   const scriptRegex = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
   let match: RegExpExecArray | null;
   let foundTitle: string | undefined;
   let foundImage: string | undefined;
   let foundPrice: number | null = null;
+  let foundBrand: string | undefined;
+  let foundSku: string | undefined;
+  let foundModel: string | undefined;
+  let foundGtin: string | undefined;
 
   const inspectNode = (node: unknown) => {
     if (!node || typeof node !== 'object') return;
@@ -429,6 +555,28 @@ function extractProductFromJsonLd(html: string): {
     if (isProduct) {
       if (!foundTitle && typeof obj.name === 'string' && obj.name.trim().length >= 3) {
         foundTitle = cleanProductTitle(obj.name);
+      }
+      if (!foundBrand && obj.brand) {
+        if (typeof obj.brand === 'string' && obj.brand.trim()) {
+          foundBrand = obj.brand.trim();
+        } else if (typeof obj.brand === 'object' && typeof (obj.brand as {name?: unknown}).name === 'string') {
+          foundBrand = String((obj.brand as {name?: unknown}).name).trim();
+        }
+      }
+      if (!foundSku && typeof obj.sku === 'string' && obj.sku.trim()) {
+        foundSku = obj.sku.trim();
+      }
+      if (!foundModel) {
+        const m = obj.model || obj.mpn;
+        if (typeof m === 'string' && m.trim()) {
+          foundModel = m.trim();
+        }
+      }
+      if (!foundGtin) {
+        const g = obj.gtin13 || obj.gtin14 || obj.gtin12 || obj.gtin8 || obj.gtin;
+        if (typeof g === 'string' && g.trim()) {
+          foundGtin = g.trim();
+        }
       }
       if (!foundImage) {
         const img = obj.image;
@@ -472,7 +620,56 @@ function extractProductFromJsonLd(html: string): {
     }
   }
 
-  return {title: foundTitle, imageUrl: foundImage, price: foundPrice};
+  return {
+    title: foundTitle,
+    imageUrl: foundImage,
+    price: foundPrice,
+    brand: foundBrand,
+    sku: foundSku,
+    model: foundModel,
+    gtin: foundGtin,
+  };
+}
+
+async function fetchKabumProductDetailsById(productId: string): Promise<{
+  title?: string;
+  price?: number | null;
+  imageUrl?: string;
+  brand?: string;
+} | null> {
+  try {
+    const apiUrl = `https://servicespub.prod.api.aws.grupokabum.com.br/catalog/v2/products/${encodeURIComponent(productId)}`;
+    const res = await fetch(apiUrl, {
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as Record<string, any>;
+    const title = cleanProductTitle(String(data?.name || data?.attributes?.title || ''));
+    const price =
+      parseNumericPrice(data?.price?.priceWithDiscount) ??
+      parseNumericPrice(data?.price?.discountPrice) ??
+      parseNumericPrice(data?.price?.oldPrice) ??
+      parseNumericPrice(data?.attributes?.price_with_discount) ??
+      parseNumericPrice(data?.attributes?.price);
+    const photos = data?.photos?.g || data?.photos?.m || data?.attributes?.photos?.g || [];
+    const imageUrl = Array.isArray(photos) && typeof photos[0] === 'string' ? photos[0] : undefined;
+    const brand =
+      typeof data?.manufacturer?.name === 'string'
+        ? data.manufacturer.name
+        : typeof data?.attributes?.manufacturer?.name === 'string'
+        ? data.attributes.manufacturer.name
+        : undefined;
+    if (title && title.length >= 4) {
+      return { title, price, imageUrl, brand };
+    }
+  } catch {
+    // Ignore API fallback error
+  }
+  return null;
 }
 
 export async function extractProductMetadataFromAnyUrl(
@@ -483,32 +680,69 @@ export async function extractProductMetadataFromAnyUrl(
 
   let finalUrl = initialSafe.toString();
   let html = '';
+  let visitedUrls: string[] = [finalUrl];
   try {
     const fetched = await fetchPublicHtmlWithSafeRedirects(finalUrl);
     finalUrl = fetched.finalUrl;
     html = fetched.html;
+    visitedUrls = fetched.visitedUrls;
   } catch {
     // Fallback cleanly to URL slug extraction if store blocks bots or times out
   }
 
-  const finalParsed = new URL(finalUrl);
-  const sourceDomain = finalParsed.hostname.toLowerCase().replace(/^www\./, '');
+  // Pick the best non-wall URL from visitedUrls for domain & slug analysis
+  let bestProductUrlObj = new URL(finalUrl);
+  for (let i = visitedUrls.length - 1; i >= 0; i--) {
+    try {
+      const candidateObj = new URL(visitedUrls[i]);
+      const unwrapped = unwrapEmbeddedDestinationUrl(candidateObj);
+      if (unwrapped) {
+        bestProductUrlObj = new URL(unwrapped);
+        finalUrl = bestProductUrlObj.toString();
+        break;
+      }
+      if (!isLoginOrVerificationWallUrl(candidateObj)) {
+        bestProductUrlObj = candidateObj;
+        break;
+      }
+    } catch {
+      // ignore invalid url
+    }
+  }
+
+  const sourceDomain = bestProductUrlObj.hostname.toLowerCase().replace(/^www\./, '');
   const sourceStoreName = formatStoreNameFromDomain(sourceDomain);
-  // Extract descriptive slug from both initial pasted URL and final URL (handles redirects to login/security walls!)
-  const initialSlugTitle = extractTitleFromUrlSlug(initialSafe);
-  const finalSlugTitle = extractTitleFromUrlSlug(finalParsed);
-  const slugTitle =
-    finalSlugTitle.length >= initialSlugTitle.length ? finalSlugTitle : initialSlugTitle;
+
+  // Extract descriptive slug across all visited URLs (handles redirects to login/security walls!)
+  let slugTitle = '';
+  for (const vUrl of [bestProductUrlObj.toString(), ...visitedUrls]) {
+    try {
+      const candidateSlug = extractTitleFromUrlSlug(new URL(vUrl));
+      if (candidateSlug.length > slugTitle.length) {
+        slugTitle = candidateSlug;
+      }
+    } catch {
+      // ignore
+    }
+  }
 
   let title = '';
   let imageUrl: string | undefined;
   let extractedPrice: number | null = null;
+  let brand: string | undefined;
+  let sku: string | undefined;
+  let model: string | undefined;
+  let gtin: string | undefined;
 
   if (html) {
     const ld = extractProductFromJsonLd(html);
     if (ld.title && ld.title.length >= 4) title = ld.title;
     if (ld.imageUrl) imageUrl = ld.imageUrl;
     if (ld.price !== null && ld.price !== undefined) extractedPrice = ld.price;
+    if (ld.brand) brand = ld.brand;
+    if (ld.sku) sku = ld.sku;
+    if (ld.model) model = ld.model;
+    if (ld.gtin) gtin = ld.gtin;
 
     if (!title) {
       const ogTitle =
@@ -520,6 +754,14 @@ export async function extractProductMetadataFromAnyUrl(
     if (!title) {
       const titleTag = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1];
       if (titleTag) title = cleanProductTitle(titleTag);
+    }
+
+    if (!brand) {
+      const metaBrand =
+        extractMetaContent(html, 'property', 'product:brand') ||
+        extractMetaContent(html, 'property', 'og:brand') ||
+        extractMetaContent(html, 'name', 'brand');
+      if (metaBrand) brand = metaBrand;
     }
 
     // Reject generic bot-wall / security / login titles (e.g. Mercado Livre "Segurança", "Access Denied", "Just a moment")
@@ -556,21 +798,74 @@ export async function extractProductMetadataFromAnyUrl(
     }
   }
 
+  // KaBuM! catalog API fallback when Cloudflare blocks HTML or price is missing
+  if ((!title || extractedPrice === null) && sourceDomain.includes('kabum.com.br')) {
+    const kabumIdMatch = bestProductUrlObj.pathname.match(/\/produto\/(\d+)/i);
+    if (kabumIdMatch?.[1]) {
+      if (!sku) sku = kabumIdMatch[1];
+      const kbData = await fetchKabumProductDetailsById(kabumIdMatch[1]);
+      if (kbData) {
+        if (!title && kbData.title) title = kbData.title;
+        if (extractedPrice === null && kbData.price) extractedPrice = kbData.price;
+        if (!imageUrl && kbData.imageUrl) imageUrl = kbData.imageUrl;
+        if (!brand && kbData.brand) brand = kbData.brand;
+      }
+    }
+  }
+
+  // Amazon ASIN extraction from URL
+  if (!sku && sourceDomain.includes('amazon.')) {
+    const asinMatch = bestProductUrlObj.pathname.match(/(?:\/dp\/|\/gp\/product\/)(B0[A-Z0-9]{8})/i);
+    if (asinMatch?.[1]) {
+      sku = asinMatch[1].toUpperCase();
+    }
+  }
+
   if (!title || title.length < 4) {
     title = slugTitle;
   }
 
-  const finalTitle = title || `Produto de ${sourceStoreName}`;
-  const searchQuery = buildCompactSearchQuery(finalTitle) || finalTitle.slice(0, 100);
+  // Validate that we extracted a real product identity and not a generic store placeholder or bot wall
+  const cleanTitle = (title || '').trim();
+  const isInvalidPlaceholder =
+    !cleanTitle ||
+    cleanTitle.length < 5 ||
+    BOT_WALL_TITLE_RE.test(cleanTitle) ||
+    BOT_WALL_PHRASE_RE.test(cleanTitle) ||
+    /^produto\s+de\s+/i.test(cleanTitle);
+
+  const identity = extractProductIdentity(isInvalidPlaceholder ? '' : cleanTitle, {
+    brand,
+    sku,
+    model,
+  });
+
+  // Require at least 2 distinctive tokens (or a recognized brand + model code / primary noun)
+  const isValidProduct =
+    !isInvalidPlaceholder &&
+    (identity.distinctiveTokens.length >= 2 ||
+      Boolean(identity.brand && (identity.modelCodes.length > 0 || identity.primaryNoun)));
+
+  const finalTitle = isValidProduct ? cleanTitle : '';
+  const searchQuery = isValidProduct
+    ? buildCompactSearchQuery(finalTitle) || finalTitle.slice(0, 100)
+    : '';
 
   return {
-    finalUrl,
+    finalUrl: bestProductUrlObj.toString(),
     sourceDomain,
     sourceStoreName,
     title: finalTitle,
     searchQuery,
     imageUrl,
     extractedPrice,
+    brand: identity.brand || brand,
+    sku,
+    model: model || identity.modelCodes[0],
+    gtin,
+    specs: identity.allSpecTokens,
+    identity,
+    isValidProduct,
   };
 }
 

@@ -30,6 +30,7 @@ import type {
 import {useAuth} from '../contexts/AuthContext.tsx';
 import {buildAffiliateUrl, isShortAffiliateUrl} from '../utils/affiliate.ts';
 import {formatBRL, formatRelativeTime} from '../utils/format.ts';
+import {evaluateSearchQueryMatch} from '../utils/productMatcher.ts';
 import {ProductImage} from './ProductImage.tsx';
 
 interface MemberDealsViewProps {
@@ -183,28 +184,61 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
   );
 
   const visibleDeals = useMemo(() => {
-    const qTokens = normalizeSearchText(searchQuery).split(/\s+/).filter(Boolean);
-    return announcedDeals
-      .filter((deal) => {
-        // Enforce strict 3-hour TTL & verification on client view as well
-        if (!deal.verifiedByManualSearch) return false;
-        if (new Date(deal.expiresAt).getTime() <= nowMs) return false;
-        if (onlyWithCoupon && !deal.couponCode) return false;
-        if (onlySaved && !isDealSaved(deal.productId)) return false;
-        if (categoryFilter !== 'all' && deal.category !== categoryFilter) return false;
-        if (qTokens.length === 0) return true;
-        const haystack = normalizeSearchText(
-          `${deal.productName} ${deal.brand} ${deal.category} ${deal.storeName} ${deal.couponCode || ''}`,
-        );
-        return qTokens.every((token) => haystack.includes(token));
-      })
+    const trimmedQuery = searchQuery.trim();
+    const scored: Array<{deal: AnnouncedDeal; matchScore: number}> = [];
+
+    for (const deal of announcedDeals) {
+      // Enforce strict 3-hour TTL & verification on client view as well
+      if (!deal.verifiedByManualSearch) continue;
+      if (new Date(deal.expiresAt).getTime() <= nowMs) continue;
+      if (onlyWithCoupon && !deal.couponCode) continue;
+      if (onlySaved && !isDealSaved(deal.productId)) continue;
+      if (categoryFilter !== 'all' && deal.category !== categoryFilter) continue;
+
+      if (!trimmedQuery) {
+        scored.push({deal, matchScore: 1});
+        continue;
+      }
+
+      const evalRes = evaluateSearchQueryMatch(
+        trimmedQuery,
+        {
+          title: deal.productName,
+          brand: deal.brand,
+          category: deal.category,
+          sku: deal.couponCode,
+        },
+        0.75,
+      );
+      if (evalRes.matches) {
+        scored.push({deal, matchScore: evalRes.score});
+      }
+    }
+
+    return scored
       .sort((a, b) => {
-        const aTime = new Date(a.announcedAt).getTime();
-        const bTime = new Date(b.announcedAt).getTime();
+        if (trimmedQuery && Math.abs(b.matchScore - a.matchScore) >= 0.04) {
+          return b.matchScore - a.matchScore;
+        }
+        const aTime = new Date(a.deal.announcedAt).getTime();
+        const bTime = new Date(b.deal.announcedAt).getTime();
         if (Math.abs(bTime - aTime) >= 15000) return bTime - aTime;
-        return b.announcedDiscountPercent - a.announcedDiscountPercent;
-      });
+        return b.deal.announcedDiscountPercent - a.deal.announcedDiscountPercent;
+      })
+      .map((entry) => entry.deal);
   }, [announcedDeals, nowMs, onlyWithCoupon, onlySaved, isDealSaved, categoryFilter, searchQuery]);
+
+  const verifiedLiveSearchOffers = useMemo(() => {
+    if (!liveSearchResult) return [];
+    return liveSearchResult.results.filter((offer) => {
+      if (!offer.foundLivePrice || offer.price === null || offer.price <= 0) return false;
+      return evaluateSearchQueryMatch(
+        liveSearchResult.query,
+        {title: offer.productTitle},
+        0.75,
+      ).matches;
+    });
+  }, [liveSearchResult]);
 
   const savedProductCount = useMemo(
     () => savedDeals.filter((d) => d.dealType === 'product').length,
@@ -604,13 +638,12 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
                       “{liveSearchResult.query}”
                     </h2>
                     <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                      {liveSearchResult.storesWithPriceCount} de{' '}
-                      {liveSearchResult.totalConfiguredStores} lojas com preço ao vivo ·{' '}
-                      {liveSearchResult.storesWithCouponCount}{' '}
-                      {liveSearchResult.storesWithCouponCount === 1
-                        ? 'loja com cupom ativo'
-                        : 'lojas com cupom ativo'}
-                      {liveSearchResult.lowestPrice != null && liveSearchResult.bestStoreName
+                      {verifiedLiveSearchOffers.length} de{' '}
+                      {liveSearchResult.totalConfiguredStores} lojas com correspondência de alta
+                      precisão (≥ 75%)
+                      {liveSearchResult.lowestPrice != null &&
+                      liveSearchResult.bestStoreName &&
+                      verifiedLiveSearchOffers.length > 0
                         ? ` · Menor preço: ${formatBRL(liveSearchResult.lowestPrice)} na ${liveSearchResult.bestStoreName}`
                         : ''}
                     </p>
@@ -637,8 +670,19 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
                 </div>
               </div>
 
+              {liveSearchResult.productNotFound || verifiedLiveSearchOffers.length === 0 ? (
+                <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-[#0D0E12] p-6 text-center">
+                  <p className="text-base font-extrabold text-zinc-950 dark:text-white">
+                    Produto não encontrado
+                  </p>
+                  <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400 max-w-lg mx-auto">
+                    Nenhuma oferta atingiu a pontuação mínima de similaridade (≥ 75%) com marca,
+                    modelo e termos principais para “{liveSearchResult.query}”.
+                  </p>
+                </div>
+              ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-                {liveSearchResult.results.map((offer, idx) => {
+                {verifiedLiveSearchOffers.map((offer, idx) => {
                   const isBestPrice =
                     offer.foundLivePrice && offer.price !== null && idx === 0;
                   const topCoupon = offer.coupons[0];
@@ -860,6 +904,7 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
                   );
                 })}
               </div>
+              )}
             </>
           ) : null}
         </section>

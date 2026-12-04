@@ -56,6 +56,11 @@ import {
 } from './src/utils/affiliate.ts';
 import {normalizePhoneE164} from './src/utils/phone.ts';
 import {
+  evaluateExactProductMatch,
+  evaluateSearchQueryMatch,
+  extractProductIdentity,
+} from './src/utils/productMatcher.ts';
+import {
   clearMlSession,
   exportMlSessionBundle,
   generateMlAffiliateLinkWithSession,
@@ -5997,11 +6002,17 @@ async function manualSearchAndAnnounceDeals(opts?: {
       for (const deal of batch) {
         if (seenPromoIds.has(deal.productId)) continue;
         if (qTokens.length > 0) {
-          const hay = `${deal.productName} ${deal.brand} ${deal.category} ${deal.storeName} ${deal.couponCode || ''}`
-            .toLowerCase()
-            .normalize('NFD')
-            .replace(/[\u0300-\u036f]/g, '');
-          if (!qTokens.every((t) => hay.includes(t))) continue;
+          const matchEval = evaluateSearchQueryMatch(
+            qRaw,
+            {
+              title: deal.productName,
+              brand: deal.brand,
+              category: deal.category,
+              sku: deal.couponCode,
+            },
+            0.75,
+          );
+          if (!matchEval.matches) continue;
         }
         seenPromoIds.add(deal.productId);
         promobitDeals.push(
@@ -6018,8 +6029,31 @@ async function manualSearchAndAnnounceDeals(opts?: {
       return b.announcedDiscountPercent - a.announcedDiscountPercent;
     });
 
-    const liveAmazon = liveAmazonRaw.map((d) => attachEligibleLiveCouponToDeal(d, state.coupons));
-    const liveKabum = liveKabumRaw.map((d) => attachEligibleLiveCouponToDeal(d, state.coupons));
+    const filteredAmazonRaw =
+      qTokens.length > 0
+        ? liveAmazonRaw.filter(
+            (d) =>
+              evaluateSearchQueryMatch(
+                qRaw,
+                {title: d.productName, brand: d.brand, category: d.category},
+                0.75,
+              ).matches,
+          )
+        : liveAmazonRaw;
+    const filteredKabumRaw =
+      qTokens.length > 0
+        ? liveKabumRaw.filter(
+            (d) =>
+              evaluateSearchQueryMatch(
+                qRaw,
+                {title: d.productName, brand: d.brand, category: d.category},
+                0.75,
+              ).matches,
+          )
+        : liveKabumRaw;
+
+    const liveAmazon = filteredAmazonRaw.map((d) => attachEligibleLiveCouponToDeal(d, state.coupons));
+    const liveKabum = filteredKabumRaw.map((d) => attachEligibleLiveCouponToDeal(d, state.coupons));
 
     const retailBestDeals: AnnouncedDeal[] = [];
     const maxRetail = Math.max(liveAmazon.length, liveKabum.length);
@@ -6291,16 +6325,11 @@ function normalizeSearchTokens(input: string): string[] {
 }
 
 function scoreTitleMatch(queryTokens: string[], title: string): number {
-  if (queryTokens.length === 0) return 0;
-  const norm = title
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
-  let hits = 0;
-  for (const tok of queryTokens) {
-    if (norm.includes(tok)) hits++;
-  }
-  return hits / queryTokens.length;
+  if (queryTokens.length === 0 || !title) return 0;
+  const queryStr = queryTokens.join(' ');
+  const searchEval = evaluateSearchQueryMatch(queryStr, {title}, 0.75);
+  if (!searchEval.matches) return 0;
+  return searchEval.score;
 }
 
 const GENERIC_SPEC_TOKENS = new Set([
@@ -6402,6 +6431,11 @@ function isExactProductSpecMatch(expectedTitle: string, candidateText: string): 
   const exp = normalizeSpecText(expectedTitle);
   const cand = normalizeSpecText(candidateText);
   if (!exp || !cand) return false;
+
+  const exactEval = evaluateExactProductMatch(expectedTitle, candidateText);
+  if (!exactEval.isExactMatch) {
+    return false;
+  }
 
   // 1. BTU exact check (9000 vs 12000 vs 18000 vs 22000 vs 24000)
   const expBtus = extractBtuValues(exp);
@@ -7908,11 +7942,18 @@ function collectCouponsForStoreProduct(opts: {
 
 async function searchProductAcrossConfiguredStores(
   rawQuery: string,
+  options?: {
+    strictExactProductOnly?: boolean;
+    referenceTitle?: string;
+    referenceBrand?: string;
+    referencePrice?: number | null;
+  },
 ): Promise<LiveProductStoreSearchResult> {
   const trimmedInput = rawQuery.trim();
   const nowIso = new Date().toISOString();
   const expiresIso = new Date(Date.now() + DEAL_TTL_MS).toISOString();
   const activeStores = state.stores.filter((s) => s.active);
+  const strictExactOnly = Boolean(options?.strictExactProductOnly);
 
   // If the user pasted a direct store product URL into the search bar, preserve it directly and extract a clean title query!
   let pastedStoreMatch: {store: StoreConfig; directUrl: string} | null = null;
@@ -7937,6 +7978,30 @@ async function searchProductAcrossConfiguredStores(
     } catch {
       // Treat as regular search query
     }
+  }
+
+  const referenceTitle = (options?.referenceTitle || query).trim();
+  const referenceIdentity = extractProductIdentity(referenceTitle, {
+    brand: options?.referenceBrand,
+  });
+
+  // Block empty or single-generic-word queries immediately
+  const initialQueryEval = evaluateSearchQueryMatch(
+    referenceTitle,
+    {title: referenceTitle, brand: options?.referenceBrand},
+    0.75,
+  );
+  if (!referenceTitle || !initialQueryEval.matches || referenceIdentity.distinctiveTokens.length === 0) {
+    return {
+      query,
+      searchedAt: nowIso,
+      lowestPrice: null,
+      storesWithPriceCount: 0,
+      storesWithCouponCount: 0,
+      totalConfiguredStores: activeStores.length,
+      productNotFound: true,
+      results: [],
+    };
   }
 
   const qTokens = normalizeSearchTokens(query);
@@ -8263,6 +8328,56 @@ async function searchProductAcrossConfiguredStores(
     }
   }
 
+  // Strictly validate every candidate in candidatesByStore against the exact product identity and price sanity bounds
+  const refPrice =
+    options?.referencePrice && options.referencePrice > 15
+      ? options.referencePrice
+      : buscapeMedianPrice > 15
+      ? buscapeMedianPrice
+      : null;
+
+  const candidateSimilarities = new Map<string, number>();
+  for (const [storeId, cand] of Array.from(candidatesByStore.entries())) {
+    const candTitle = (cand.productTitle || '').trim();
+    if (!candTitle) {
+      candidatesByStore.delete(storeId);
+      continue;
+    }
+
+    const exactCheck = evaluateExactProductMatch(referenceIdentity, candTitle);
+    const searchCheck = evaluateSearchQueryMatch(
+      referenceTitle,
+      {title: candTitle},
+      0.75,
+    );
+
+    if (strictExactOnly) {
+      if (!exactCheck.isExactMatch) {
+        candidatesByStore.delete(storeId);
+        continue;
+      }
+      candidateSimilarities.set(storeId, exactCheck.similarity);
+    } else {
+      if (!exactCheck.isExactMatch && !searchCheck.matches) {
+        candidatesByStore.delete(storeId);
+        continue;
+      }
+      candidateSimilarities.set(
+        storeId,
+        Math.max(exactCheck.similarity, searchCheck.score),
+      );
+    }
+
+    // Price sanity check: reject obvious accessories or wrong kits (< 28% or > 280% of reference price)
+    if (refPrice && cand.price > 0) {
+      if (cand.price < refPrice * 0.28 || cand.price > refPrice * 2.8) {
+        candidatesByStore.delete(storeId);
+        candidateSimilarities.delete(storeId);
+        continue;
+      }
+    }
+  }
+
   // Final pass: upgrade ANY live candidate whose rawUrl is still a search page into a direct product page!
   await Promise.all(
     activeStores.map(async (store) => {
@@ -8280,10 +8395,16 @@ async function searchProductAcrossConfiguredStores(
     }),
   );
 
-  // 3. Build complete per-store result covering EVERY active configured store in the app,
-  // applying exact store affiliate tags (including Amazon tag) AND official Mercado Livre Link Builder conversion (meli.la / sec)!
+  // 3. Build per-store results (when strictExactOnly is true, only include stores that actually matched the exact product)
+  const storesToBuild = strictExactOnly
+    ? activeStores.filter((store) => {
+        const cand = candidatesByStore.get(store.id);
+        return Boolean(cand && cand.price > 0);
+      })
+    : activeStores;
+
   const results: CrossStoreProductOffer[] = await Promise.all(
-    activeStores.map(async (store) => {
+    storesToBuild.map(async (store) => {
       const cleanDomain = store.domain.toLowerCase().replace(/^www\./, '');
       const candidate = candidatesByStore.get(store.id);
       const productTitle = candidate?.productTitle || query;
@@ -8343,6 +8464,7 @@ async function searchProductAcrossConfiguredStores(
             : candidate.sourceLabel
           : 'Consultar direto na loja',
         coupons,
+        matchSimilarity: candidateSimilarities.get(store.id),
       };
     }),
   );
@@ -8357,7 +8479,7 @@ async function searchProductAcrossConfiguredStores(
     return b.coupons.length - a.coupons.length;
   });
 
-  const priced = results.filter((r) => r.foundLivePrice && r.price !== null);
+  const priced = results.filter((r) => r.foundLivePrice && r.price !== null && r.price > 0);
   const best = priced[0];
 
   return {
@@ -8369,7 +8491,8 @@ async function searchProductAcrossConfiguredStores(
     storesWithCouponCount: results.filter((r) => r.coupons.length > 0).length,
     totalConfiguredStores: activeStores.length,
     productImageUrl: sharedImageUrl || best?.imageUrl,
-    results,
+    productNotFound: priced.length === 0,
+    results: strictExactOnly ? priced : results,
   };
 }
 
@@ -10945,6 +11068,9 @@ async function startServer() {
   async function runCustomerLinkComparison(rawInput: string): Promise<CustomerLinkCompareResult> {
     const trimmed = rawInput.trim().slice(0, 1200);
     const isUrlInput = /^https?:\/\//i.test(trimmed);
+    const activeStores = state.stores.filter((s) => s.active);
+    const nowFallbackIso = new Date().toISOString();
+
     let sourceDomain: string | undefined;
     let sourceStoreName: string | undefined;
     let resolvedTitle = trimmed.slice(0, 140);
@@ -10952,6 +11078,11 @@ async function startServer() {
     let resolvedImageUrl: string | undefined;
     let sourceExtractedPrice: number | null = null;
     let finalResolvedUrl = isUrlInput ? trimmed : undefined;
+    let extractedBrand: string | undefined;
+    let extractedModel: string | undefined;
+    let extractedSku: string | undefined;
+    let extractedSpecs: string[] | undefined;
+    let extractedPrimaryNoun: string | undefined;
 
     if (isUrlInput) {
       const meta = await extractProductMetadataFromAnyUrl(trimmed);
@@ -10962,19 +11093,74 @@ async function startServer() {
       resolvedQuery = meta.searchQuery;
       resolvedImageUrl = meta.imageUrl;
       sourceExtractedPrice = meta.extractedPrice;
+      extractedBrand = meta.brand;
+      extractedModel = meta.model;
+      extractedSku = meta.sku;
+      extractedSpecs = meta.specs;
+      extractedPrimaryNoun = meta.identity?.primaryNoun || undefined;
+
+      if (!meta.isValidProduct || !resolvedTitle) {
+        return {
+          inputRaw: trimmed,
+          isUrlInput,
+          sourceDomain,
+          sourceStoreName,
+          resolvedTitle: 'Produto não encontrado',
+          resolvedQuery: '',
+          resolvedImageUrl,
+          sourceExtractedPrice: null,
+          searchedAt: nowFallbackIso,
+          lowestPrice: null,
+          highestPrice: null,
+          potentialSavings: null,
+          storesWithPriceCount: 0,
+          totalConfiguredStores: activeStores.length,
+          productNotFound: true,
+          results: [],
+        };
+      }
+    } else {
+      const textIdentity = extractProductIdentity(trimmed);
+      const queryCheck = evaluateSearchQueryMatch(trimmed, {title: trimmed}, 0.75);
+      if (!queryCheck.matches || textIdentity.distinctiveTokens.length === 0) {
+        return {
+          inputRaw: trimmed,
+          isUrlInput: false,
+          resolvedTitle: 'Produto não encontrado',
+          resolvedQuery: trimmed,
+          searchedAt: nowFallbackIso,
+          lowestPrice: null,
+          highestPrice: null,
+          potentialSavings: null,
+          storesWithPriceCount: 0,
+          totalConfiguredStores: activeStores.length,
+          productNotFound: true,
+          results: [],
+        };
+      }
+      extractedBrand = textIdentity.brand || undefined;
+      extractedModel = textIdentity.modelCodes[0] || textIdentity.modelNumbers[0] || undefined;
+      extractedSpecs = textIdentity.allSpecTokens;
+      extractedPrimaryNoun = textIdentity.primaryNoun || undefined;
     }
 
-    const searchRes = await searchProductAcrossConfiguredStores(resolvedQuery);
-    const nowIso = searchRes.searchedAt || new Date().toISOString();
-    const activeStores = state.stores.filter((s) => s.active);
+    const searchRes = await searchProductAcrossConfiguredStores(resolvedQuery, {
+      strictExactProductOnly: true,
+      referenceTitle: resolvedTitle,
+      referenceBrand: extractedBrand,
+      referencePrice: sourceExtractedPrice,
+    });
+    const nowIso = searchRes.searchedAt || nowFallbackIso;
 
-    // If the pasted URL belongs to one of the site's configured stores, ensure that store carries the direct pasted link & extracted price if missing
+    // If the pasted URL belongs to one of the site's configured stores AND has a real extracted price, ensure that store is represented
     if (isUrlInput && finalResolvedUrl && sourceDomain) {
       const matchedStore = matchConfiguredStore(activeStores, sourceDomain, sourceStoreName || sourceDomain);
       if (matchedStore) {
+        const canonical =
+          canonicalizeDirectStoreProductUrl(finalResolvedUrl, matchedStore, resolvedTitle) ||
+          finalResolvedUrl;
         const existingOffer = searchRes.results.find((r) => r.storeId === matchedStore.id);
         if (existingOffer) {
-          const canonical = canonicalizeDirectStoreProductUrl(finalResolvedUrl, matchedStore, resolvedTitle);
           if (canonical) {
             existingOffer.rawUrl = canonical;
             existingOffer.affiliateUrl = buildAffiliateUrl(canonical, matchedStore);
@@ -10988,22 +11174,46 @@ async function startServer() {
           if (!existingOffer.imageUrl && resolvedImageUrl) {
             existingOffer.imageUrl = resolvedImageUrl;
           }
+        } else if (sourceExtractedPrice && sourceExtractedPrice > 1) {
+          const cleanDomain = matchedStore.domain.toLowerCase().replace(/^www\./, '');
+          searchRes.results.push({
+            storeId: matchedStore.id,
+            storeName: matchedStore.name,
+            storeDomain: cleanDomain,
+            storeAccentHex: matchedStore.accentHex || '#EAB308',
+            foundLivePrice: true,
+            productTitle: resolvedTitle,
+            imageUrl: resolvedImageUrl || searchRes.productImageUrl,
+            price: sourceExtractedPrice,
+            referencePrice: null,
+            discountPercent: null,
+            installments: `${matchedStore.installmentsInfo} de R$ ${(sourceExtractedPrice / 10).toFixed(2).replace('.', ',')}`,
+            shipping: matchedStore.defaultShipping,
+            rawUrl: canonical,
+            affiliateUrl: buildAffiliateUrl(canonical, matchedStore),
+            sourceLabel: `Link analisado (${matchedStore.name})`,
+            coupons: [],
+            matchSimilarity: 1.0,
+          });
         }
       }
     }
 
-    // Re-sort after any pasted-store enrichment (cheapest live price first)
-    searchRes.results.sort((a, b) => {
-      if (a.foundLivePrice && !b.foundLivePrice) return -1;
-      if (!a.foundLivePrice && b.foundLivePrice) return 1;
-      if (a.foundLivePrice && b.foundLivePrice && a.price !== null && b.price !== null) {
-        return a.price - b.price;
-      }
-      return b.coupons.length - a.coupons.length || a.storeName.localeCompare(b.storeName, 'pt-BR');
+    // Strictly retain ONLY verified exact product offers with live prices
+    const exactPricedOffers = searchRes.results.filter((r) => {
+      if (!r.foundLivePrice || r.price === null || r.price <= 0) return false;
+      const exactCheck = evaluateExactProductMatch(resolvedTitle, r.productTitle, {
+        brand: extractedBrand,
+        sku: extractedSku,
+        model: extractedModel,
+      });
+      return exactCheck.isExactMatch;
     });
 
-    const livePrices = searchRes.results
-      .filter((r) => r.foundLivePrice && r.price !== null && r.price > 0)
+    // Sort cheapest exact product offer first
+    exactPricedOffers.sort((a, b) => (a.price ?? Infinity) - (b.price ?? Infinity));
+
+    const livePrices = exactPricedOffers
       .map((r) => r.price as number)
       .sort((a, b) => a - b);
 
@@ -11017,14 +11227,14 @@ async function startServer() {
         : null;
 
     const productKey = normalizeProductSnapshotKey(resolvedQuery || resolvedTitle);
-    const qTokens = normalizeSearchTokens(resolvedQuery || resolvedTitle);
     const matchingMonitoredProducts = state.products.filter((mp) => {
       if (!mp.history || mp.history.length === 0) return false;
-      const score = scoreTitleMatch(qTokens, `${mp.name} ${mp.brand}`);
-      return score >= (qTokens.length >= 2 ? 0.55 : 0.9);
+      return evaluateExactProductMatch(resolvedTitle, `${mp.name} ${mp.brand}`, {
+        brand: extractedBrand,
+      }).isExactMatch;
     });
 
-    const enrichedResults: LinkCompareStoreOffer[] = searchRes.results.map((offer) => {
+    const enrichedResults: LinkCompareStoreOffer[] = exactPricedOffers.map((offer) => {
       const hist = buildStoreHistoricalSeries({
         db: customerWatchesDb,
         productKey,
@@ -11041,19 +11251,21 @@ async function startServer() {
       };
     });
 
-    const bestOffer = enrichedResults.find((r) => r.foundLivePrice && r.price !== null);
+    const bestOffer = enrichedResults[0];
     const finalImage =
       resolvedImageUrl || searchRes.productImageUrl || bestOffer?.imageUrl || undefined;
+    const productNotFound = enrichedResults.length === 0;
 
     return {
       inputRaw: trimmed,
       isUrlInput,
       sourceDomain,
       sourceStoreName,
-      resolvedTitle:
-        resolvedTitle && resolvedTitle.length >= 4
-          ? resolvedTitle
-          : bestOffer?.productTitle || resolvedQuery,
+      resolvedTitle: productNotFound
+        ? resolvedTitle || 'Produto não encontrado'
+        : resolvedTitle && resolvedTitle.length >= 4
+        ? resolvedTitle
+        : bestOffer?.productTitle || resolvedQuery,
       resolvedQuery,
       resolvedImageUrl: finalImage,
       sourceExtractedPrice,
@@ -11064,6 +11276,14 @@ async function startServer() {
       potentialSavings,
       storesWithPriceCount: livePrices.length,
       totalConfiguredStores: activeStores.length,
+      productNotFound,
+      extractedIdentity: {
+        brand: extractedBrand,
+        model: extractedModel,
+        sku: extractedSku,
+        specs: extractedSpecs && extractedSpecs.length > 0 ? extractedSpecs : undefined,
+        primaryNoun: extractedPrimaryNoun,
+      },
       results: enrichedResults,
     };
   }
@@ -14796,6 +15016,13 @@ async function startServer() {
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
+    app.get('/dev-sw.js', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.send(
+        "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',()=>{self.registration.unregister().catch(()=>{});});",
+      );
+    });
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
