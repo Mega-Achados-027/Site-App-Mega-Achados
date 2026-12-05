@@ -17,6 +17,7 @@ import type {BotConfig, ParsedTelegramRule, WhatsappQueueStatus} from '../types.
 import {DEFAULT_WHATSAPP_TEMPLATE} from '../utils/affiliate.ts';
 import {formatBRL} from '../utils/format.ts';
 import {AdminWhatsAppDirectQrPanel} from './AdminWhatsAppDirectQrPanel.tsx';
+import {WhatsAppConnectionHealthMonitor} from './WhatsAppConnectionHealthMonitor.tsx';
 import {WhatsAppWebhookTutorialPanel} from './WhatsAppWebhookTutorialPanel.tsx';
 import {useAuth} from '../contexts/AuthContext.tsx';
 
@@ -419,6 +420,8 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
           <span>{botConfig.enabled ? 'Robô Ativo (Pausar)' : 'Robô Pausado (Ativar)'}</span>
         </button>
       </div>
+
+      <WhatsAppConnectionHealthMonitor />
 
       <AdminWhatsAppDirectQrPanel
         currentGroupJid={botConfig.whatsappGroupJid || ''}

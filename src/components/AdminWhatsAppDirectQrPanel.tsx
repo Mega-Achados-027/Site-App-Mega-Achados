@@ -163,15 +163,87 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
     };
   }, [isAdmin, status?.connected]);
 
-  // Auto-poll every 2.5s while connecting or waiting for QR scan so it switches to Connected immediately
+  // Auto-poll every 2.5s while connecting/waiting for QR scan, or every 6s while disconnected with a recoverable session
   useEffect(() => {
     if (!status) return;
-    if (status.status !== 'connecting' && status.status !== 'qr_ready') return;
+    const isBusyConnecting = status.status === 'connecting' || status.status === 'qr_ready';
+    const hasRecoverable = !status.connected && (status.hasLocalSession || hasCloudBackup);
+    if (!isBusyConnecting && !hasRecoverable) return;
+    const intervalMs = isBusyConnecting ? 2500 : 6000;
     const timer = window.setInterval(() => {
       void fetchStatus();
-    }, 2500);
+    }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [status?.status, fetchStatus]);
+  }, [status?.status, status?.connected, status?.hasLocalSession, hasCloudBackup, fetchStatus]);
+
+  // Automatically trigger reconnection from local session or cloud backup if disconnected unexpectedly
+  useEffect(() => {
+    if (!isAdmin || !status) return;
+    if (
+      status.connected ||
+      status.status === 'connecting' ||
+      status.status === 'qr_ready' ||
+      busyConnect ||
+       busyDisconnect ||
+      restoringFromCloud
+    ) {
+      return;
+    }
+    if (!status.hasLocalSession && !hasCloudBackup) return;
+    try {
+      if (sessionStorage.getItem('megaachados:wa-manual-disconnect') === '1') {
+        return;
+      }
+    } catch {
+      // Ignore storage error
+    }
+
+    const autoHealTimer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const headers = await getAdminAuthHeaders();
+          if (status.hasLocalSession) {
+            const res = await fetch('/api/admin/whatsapp-direct/connect', {
+              method: 'POST',
+              headers: {
+                ...headers,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({forceFresh: false}),
+            });
+            const {data} = await parseSafeJson<WhatsappDirectStatusPayload>(res);
+            if (res.ok && data && (data.connected || data.status === 'connecting')) {
+              setStatus(data);
+              onConnectionChange?.(data.connected, data.connectedPhone);
+              return;
+            }
+          }
+          if (hasCloudBackup) {
+            const restored = await restoreWhatsappSessionFromCloud(headers, {force: true});
+            if (restored.restored) {
+              await fetchStatus();
+            }
+          }
+        } catch {
+          // Next polling tick or server watchdog will retry
+        }
+      })();
+    }, 2500);
+
+    return () => window.clearTimeout(autoHealTimer);
+  }, [
+    isAdmin,
+    status?.connected,
+    status?.status,
+    status?.hasLocalSession,
+    hasCloudBackup,
+    busyConnect,
+    busyDisconnect,
+    restoringFromCloud,
+    getAdminAuthHeaders,
+    fetchStatus,
+    onConnectionChange,
+  ]);
 
   // Auto-load real WhatsApp groups as soon as connected
   useEffect(() => {
@@ -208,6 +280,11 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
   const handleStartConnect = async (forceFresh = false) => {
     setBusyConnect(true);
     setFeedback(null);
+    try {
+      sessionStorage.removeItem('megaachados:wa-manual-disconnect');
+    } catch {
+      // Ignore storage error
+    }
     setStatus((prev) =>
       prev
         ? {
@@ -268,6 +345,11 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
     setBusyDisconnect(true);
     setFeedback(null);
     try {
+      sessionStorage.setItem('megaachados:wa-manual-disconnect', '1');
+    } catch {
+      // Ignore storage error
+    }
+    try {
       const headers = await getAdminAuthHeaders();
       const res = await fetch('/api/admin/whatsapp-direct/disconnect', {
         method: 'POST',
@@ -299,6 +381,11 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
   const handleRestoreFromCloud = async () => {
     setRestoringFromCloud(true);
     setFeedback(null);
+    try {
+      sessionStorage.removeItem('megaachados:wa-manual-disconnect');
+    } catch {
+      // Ignore storage error
+    }
     try {
       const headers = await getAdminAuthHeaders();
       const result = await restoreWhatsappSessionFromCloud(headers, {force: true});

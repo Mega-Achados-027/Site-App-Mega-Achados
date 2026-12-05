@@ -77,7 +77,9 @@ import {
 } from './server-utils/mlLinkBuilder.ts';
 import {
   autoRestoreWhatsappDirectSession,
+  canAutoHealWhatsappDirect,
   disconnectWhatsappDirect,
+  ensureWhatsappDirectConnected,
   exportWhatsappDirectSessionBundle,
   fetchSafeWhatsappImage,
   getWhatsappDirectStatus,
@@ -89,6 +91,7 @@ import {
   pollWhatsappDirectChannels,
   recoverWhatsappDirectAfterSocketError,
   resolveWhatsappDirectChannel,
+  runWhatsappDirectHealthCheck,
   sendWhatsappDirectToGroup,
   sendWhatsappDirectToPhone,
   setWhatsappDirectIncomingChannelMessageListener,
@@ -2136,12 +2139,12 @@ async function dispatchSingleDealToWhatsappGroup(
   const baseMessage = buildGroupDealMessage(effectiveDeal, groupName);
   const {message, periodKeyToCommit} = applyFirstPeriodGreeting(baseMessage);
   let status: GroupForwardEntry['status'] = 'ready_for_group';
-  const hasDirectQrReady = isWhatsappDirectConnected() && Boolean(groupJid);
+  const hasDirectQrReady = canAutoHealWhatsappDirect() && Boolean(groupJid);
   let lastAttemptDetail = hasDirectQrReady
     ? undefined
     : parsedWebhook
       ? undefined
-      : isWhatsappDirectConnected()
+      : canAutoHealWhatsappDirect()
         ? 'WhatsApp conectado via QR Code — selecione o Grupo no painel acima para envio automático'
         : 'Pronto na fila do grupo (conecte o WhatsApp via QR Code ou Webhook para envio automático)';
 
@@ -2280,6 +2283,19 @@ async function runWhatsappGroupQueueWorker(): Promise<void> {
         if (whatsappGroupQueue.length === 0) break;
       }
 
+      // Before popping the item from the queue, ensure the WhatsApp socket is open (or auto-healed from last sync).
+      // If a temporary reconnect is still in progress and no webhook fallback exists, keep the item in the queue for the next tick!
+      const groupJidForQueue = String(state.botConfig.whatsappGroupJid || '').trim();
+      const hasWebhookForQueue = Boolean(
+        parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || ''),
+      );
+      if (groupJidForQueue && !isWhatsappDirectConnected() && canAutoHealWhatsappDirect()) {
+        const healed = await ensureWhatsappDirectConnected(15_000);
+        if (!healed && !hasWebhookForQueue) {
+          break;
+        }
+      }
+
       const item = whatsappGroupQueue.shift();
       if (!item) break;
       whatsappGroupQueueIds.delete(item.queueKey);
@@ -2361,7 +2377,7 @@ async function forwardDealsToWhatsappGroup(
   const groupName = (state.botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027').trim();
   const groupJid = String(state.botConfig.whatsappGroupJid || '').trim();
   const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
-  const hasDirectQrReady = isWhatsappDirectConnected() && Boolean(groupJid);
+  const hasDirectQrReady = canAutoHealWhatsappDirect() && Boolean(groupJid);
   const canAutoDispatch = hasDirectQrReady || Boolean(parsedWebhook);
 
   const createdEntries: GroupForwardEntry[] = [];
@@ -2376,7 +2392,7 @@ async function forwardDealsToWhatsappGroup(
     const message = buildGroupDealMessage(deal, groupName);
     const lastAttemptDetail = canAutoDispatch
       ? `Na fila anti-banimento do WhatsApp (delay aleatório de ${WHATSAPP_QUEUE_MIN_DELAY_SEC}s–${WHATSAPP_QUEUE_MAX_DELAY_SEC}s)`
-      : isWhatsappDirectConnected()
+      : canAutoHealWhatsappDirect()
         ? 'WhatsApp conectado via QR Code — selecione o Grupo no painel acima para envio automático'
         : 'Pronto na fila do grupo (conecte o WhatsApp via QR Code ou Webhook para envio automático)';
 
@@ -3767,7 +3783,7 @@ async function dispatchMirroredPromoToWhatsappGroup(opts: {
   const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
   const {message: messageToSend, periodKeyToCommit} = applyFirstPeriodGreeting(opts.message);
 
-  if (isWhatsappDirectConnected() && groupJid) {
+  if (canAutoHealWhatsappDirect() && groupJid) {
     const directRes = await sendWhatsappDirectToGroup(groupJid, messageToSend, {
       imageBuffer: opts.imageBuffer,
       imageMimetype: opts.imageMimetype,
@@ -4157,7 +4173,7 @@ async function forwardCouponsToWhatsappGroup(options?: {
   const groupInviteUrl = String(state.botConfig.whatsappGroupInviteUrl || '').trim();
   const senderPhone = String(state.botConfig.whatsappPhone || '').trim();
   const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
-  const hasDirectQrReady = isWhatsappDirectConnected() && Boolean(groupJid);
+  const hasDirectQrReady = canAutoHealWhatsappDirect() && Boolean(groupJid);
 
   if (!hasDirectQrReady && !parsedWebhook) {
     return {
@@ -9249,7 +9265,7 @@ pruneExpiredAndInvalidDeals(false);
 
 async function dispatchOptionalWebhook(webhookUrl: string, alert: AlertNotification): Promise<boolean> {
   const {message: messageToSend, periodKeyToCommit} = applyFirstPeriodGreeting(alert.whatsappMessage);
-  if (isWhatsappDirectConnected()) {
+  if (canAutoHealWhatsappDirect()) {
     const matchingProduct = state.products.find((p) => p.id === alert.productId);
     const matchingDeal = state.announcedDeals.find((d) => d.productId === alert.productId);
     const alertImageUrl = matchingDeal?.imageUrl || matchingProduct?.imageUrl || '';
@@ -12385,7 +12401,7 @@ async function startServer() {
     const forwardAllActive = Boolean(body.forwardAllActive);
 
     const directQrGroupReady =
-      isWhatsappDirectConnected() && Boolean(String(state.botConfig.whatsappGroupJid || '').trim());
+      canAutoHealWhatsappDirect() && Boolean(String(state.botConfig.whatsappGroupJid || '').trim());
     const hasWebhookReady = Boolean(parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || ''));
     const mode = directQrGroupReady ? 'direct_qr' : hasWebhookReady ? 'webhook' : 'manual_only';
 
@@ -12620,6 +12636,29 @@ async function startServer() {
     });
   });
 
+  app.post('/api/admin/whatsapp-direct/health-check', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    try {
+      const autoHeal = req.body?.autoHeal !== false;
+      const source = req.body?.source === 'manual' ? 'manual' : 'periodic';
+      await runWhatsappDirectHealthCheck({autoHeal, source});
+      res.json({
+        ...getWhatsappDirectStatus(),
+        serverBootId: SERVER_BOOT_ID,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? `Erro ao verificar saúde da conexão WhatsApp: ${err.message}`
+            : 'Erro interno ao verificar saúde da conexão WhatsApp.',
+      });
+    }
+  });
+
   app.post('/api/admin/whatsapp-direct/connect', async (req, res) => {
     if (!(await verifyAdminRequest(req))) {
       res.status(403).json({error: 'Acesso restrito ao administrador.'});
@@ -12689,7 +12728,7 @@ async function startServer() {
       res.status(403).json({error: 'Acesso restrito ao administrador.'});
       return;
     }
-    if (!isWhatsappDirectConnected()) {
+    if (!isWhatsappDirectConnected() && !(await ensureWhatsappDirectConnected(12_000))) {
       res.status(400).json({error: 'Conecte o WhatsApp via QR Code primeiro.'});
       return;
     }
@@ -14968,7 +15007,7 @@ async function startServer() {
       botActiveNow &&
       !isSendingCouponGroupDigest &&
       state.botConfig.autoForwardCouponsToGroup !== false &&
-      ((isWhatsappDirectConnected() && Boolean(state.botConfig.whatsappGroupJid)) ||
+      ((canAutoHealWhatsappDirect() && Boolean(state.botConfig.whatsappGroupJid)) ||
         Boolean(state.botConfig.whatsappWebhookUrl))
     ) {
       const intervalMs = Math.max(1, Number(state.botConfig.couponGroupIntervalHours) || 2) * 60 * 60 * 1000;

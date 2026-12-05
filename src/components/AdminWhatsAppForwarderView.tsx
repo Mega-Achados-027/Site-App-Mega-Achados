@@ -39,6 +39,7 @@ import {
   normalizeWhatsappInviteUrl,
 } from '../utils/phone.ts';
 import {AdminWhatsAppDirectQrPanel} from './AdminWhatsAppDirectQrPanel.tsx';
+import {WhatsAppConnectionHealthMonitor} from './WhatsAppConnectionHealthMonitor.tsx';
 import {AdminWhatsAppGroupMirrorPanel} from './AdminWhatsAppGroupMirrorPanel.tsx';
 import {AdminWhatsAppChannelMirrorPanel} from './AdminWhatsAppChannelMirrorPanel.tsx';
 import {WhatsAppWebhookTutorialPanel} from './WhatsAppWebhookTutorialPanel.tsx';
@@ -534,6 +535,9 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
           </p>
         </div>
       </div>
+
+      {/* Periodic WhatsApp Connection Health Monitor & Last Successful Connection Logs */}
+      <WhatsAppConnectionHealthMonitor />
 
       {/* Direct Built-in WhatsApp QR Code Connection (No Webhook Needed) */}
       <AdminWhatsAppDirectQrPanel
