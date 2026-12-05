@@ -174,19 +174,32 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
   }, [botConfig.whatsappWebhookUrl, botConfig.whatsappGroupJid]);
 
   useEffect(() => {
-    if (!whatsappQueueStatus?.nextSendAt) {
+    if (!whatsappQueueStatus?.nextSendAt && !whatsappQueueStatus?.nextDelaySec) {
       setQueueRemainingSec(null);
       return;
     }
-    const targetMs = new Date(whatsappQueueStatus.nextSendAt).getTime();
+    const maxDelay = Math.max(1, Number(whatsappQueueStatus?.nextDelaySec || 100));
+    const receivedAtMs = Date.now();
+    let initialSec = maxDelay;
+    if (typeof whatsappQueueStatus?.remainingSec === 'number') {
+      initialSec = Math.max(0, Math.min(maxDelay, whatsappQueueStatus.remainingSec));
+    } else if (whatsappQueueStatus?.nextSendAt) {
+      const targetMs = new Date(whatsappQueueStatus.nextSendAt).getTime();
+      const rawDiff = Math.ceil((targetMs - receivedAtMs) / 1000);
+      initialSec = rawDiff > 0 && rawDiff <= maxDelay ? rawDiff : maxDelay;
+    }
     const updateRemaining = () => {
-      const diff = Math.max(0, Math.ceil((targetMs - Date.now()) / 1000));
-      setQueueRemainingSec(diff);
+      const elapsedSec = Math.floor((Date.now() - receivedAtMs) / 1000);
+      setQueueRemainingSec(Math.max(0, initialSec - elapsedSec));
     };
     updateRemaining();
     const timer = window.setInterval(updateRemaining, 1000);
     return () => window.clearInterval(timer);
-  }, [whatsappQueueStatus?.nextSendAt]);
+  }, [
+    whatsappQueueStatus?.nextSendAt,
+    whatsappQueueStatus?.nextDelaySec,
+    whatsappQueueStatus?.remainingSec,
+  ]);
 
   const activeSubscribers = useMemo(
     () => adminSubscribers.filter((s) => s.optIn),

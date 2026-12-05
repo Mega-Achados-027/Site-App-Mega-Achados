@@ -91,6 +91,8 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
   const [cloudSavedRev, setCloudSavedRev] = useState<number>(0);
   const [hasCloudBackup, setHasCloudBackup] = useState(false);
   const [restoringFromCloud, setRestoringFromCloud] = useState(false);
+  const localHealAttemptedRef = React.useRef(false);
+  const cloudHealAttemptsRef = React.useRef(0);
   const [copyingRenderBackup, setCopyingRenderBackup] = useState(false);
   const [copiedRenderBackup, setCopiedRenderBackup] = useState(false);
   const [feedback, setFeedback] = useState<{type: 'success' | 'error'; text: string} | null>(null);
@@ -176,6 +178,14 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
     return () => window.clearInterval(timer);
   }, [status?.status, status?.connected, status?.hasLocalSession, hasCloudBackup, fetchStatus]);
 
+  // Reset auto-heal attempt counters whenever connected
+  useEffect(() => {
+    if (status?.connected) {
+      localHealAttemptedRef.current = false;
+      cloudHealAttemptsRef.current = 0;
+    }
+  }, [status?.connected]);
+
   // Automatically trigger reconnection from local session or cloud backup if disconnected unexpectedly
   useEffect(() => {
     if (!isAdmin || !status) return;
@@ -184,12 +194,14 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
       status.status === 'connecting' ||
       status.status === 'qr_ready' ||
       busyConnect ||
-       busyDisconnect ||
+      busyDisconnect ||
       restoringFromCloud
     ) {
       return;
     }
-    if (!status.hasLocalSession && !hasCloudBackup) return;
+    const canTryLocal = Boolean(status.hasLocalSession) && !localHealAttemptedRef.current && !status.lastError;
+    const canTryCloud = hasCloudBackup && cloudHealAttemptsRef.current < 2;
+    if (!canTryLocal && !canTryCloud) return;
     try {
       if (sessionStorage.getItem('megaachados:wa-manual-disconnect') === '1') {
         return;
@@ -202,7 +214,8 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
       void (async () => {
         try {
           const headers = await getAdminAuthHeaders();
-          if (status.hasLocalSession) {
+          if (status.hasLocalSession && !localHealAttemptedRef.current && !status.lastError) {
+            localHealAttemptedRef.current = true;
             const res = await fetch('/api/admin/whatsapp-direct/connect', {
               method: 'POST',
               headers: {
@@ -212,23 +225,35 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
               body: JSON.stringify({forceFresh: false}),
             });
             const {data} = await parseSafeJson<WhatsappDirectStatusPayload>(res);
-            if (res.ok && data && (data.connected || data.status === 'connecting')) {
+            if (res.ok && data) {
               setStatus(data);
               onConnectionChange?.(data.connected, data.connectedPhone);
-              return;
+              if (data.connected || data.status === 'connecting') {
+                return;
+              }
             }
           }
-          if (hasCloudBackup) {
-            const restored = await restoreWhatsappSessionFromCloud(headers, {force: true});
-            if (restored.restored) {
-              await fetchStatus();
+          if (hasCloudBackup && cloudHealAttemptsRef.current < 2) {
+            cloudHealAttemptsRef.current += 1;
+            setRestoringFromCloud(true);
+            try {
+              const restored = await restoreWhatsappSessionFromCloud(headers, {force: true});
+              if (restored.restored) {
+                setFeedback({
+                  type: 'success',
+                  text: 'Sessão do WhatsApp restaurada automaticamente a partir da última sincronização na nuvem!',
+                });
+                await fetchStatus();
+              }
+            } finally {
+              setRestoringFromCloud(false);
             }
           }
         } catch {
-          // Next polling tick or server watchdog will retry
+          setRestoringFromCloud(false);
         }
       })();
-    }, 2500);
+    }, 1500);
 
     return () => window.clearTimeout(autoHealTimer);
   }, [
@@ -236,6 +261,7 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
     status?.connected,
     status?.status,
     status?.hasLocalSession,
+    status?.lastError,
     hasCloudBackup,
     busyConnect,
     busyDisconnect,
@@ -994,11 +1020,13 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
                     Escaneie com o WhatsApp. Atualiza sozinho ao conectar.
                   </p>
                 </div>
-              ) : busyConnect || status?.status === 'connecting' ? (
+              ) : busyConnect || restoringFromCloud || status?.status === 'connecting' ? (
                 <div className="space-y-2.5">
                   <Loader2 className="w-8 h-8 text-emerald-600 dark:text-yellow-400 animate-spin mx-auto" />
                   <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                    Conectando aos servidores do WhatsApp...
+                    {restoringFromCloud
+                      ? 'Restaurando automaticamente a última sincronização salva na nuvem...'
+                      : 'Conectando aos servidores do WhatsApp...'}
                   </p>
                 </div>
               ) : (
@@ -1016,7 +1044,7 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
           </div>
         )}
 
-        {(feedback || (status?.lastError && !isConnected)) && (
+        {(feedback || (status?.lastError && !isConnected && !restoringFromCloud && !(hasCloudBackup && cloudHealAttemptsRef.current < 2))) && (
           <div
             className={`mt-4 p-3 rounded-xl border text-xs leading-relaxed flex items-start gap-2 ${
               feedback?.type === 'success'

@@ -190,6 +190,7 @@ let lastHealthCheckAt: string | null = null;
 let lastHealthyConfirmAt: string | null = null;
 let consecutiveHealthyChecks = 0;
 let autoHealCount = 0;
+let loggedOutRecoveryAttempts = 0;
 const HEALTH_LOG_FILE = path.join(DATA_DIR, 'whatsapp-health-log.json');
 const MAX_HEALTH_LOG_ENTRIES = 24;
 let connectionHealthLogs: WhatsappConnectionHealthLogEntry[] = [];
@@ -861,6 +862,21 @@ export function getWhatsappConnectionHealth(): WhatsappConnectionHealthSummary {
   };
 }
 
+export function pruneWhatsappHealthLogsByRetention(retentionHours: number): number {
+  const safeHours = Math.max(1, Number(retentionHours) || 24);
+  const cutoffMs = Date.now() - safeHours * 60 * 60 * 1000;
+  const beforeCount = connectionHealthLogs.length;
+  connectionHealthLogs = connectionHealthLogs.filter((entry) => {
+    const ts = new Date(entry.timestamp).getTime();
+    return Number.isNaN(ts) || ts >= cutoffMs;
+  });
+  const removedHealthLogs = beforeCount - connectionHealthLogs.length;
+  if (removedHealthLogs > 0) {
+    persistHealthLogs();
+  }
+  return removedHealthLogs;
+}
+
 export function getWhatsappDirectStatus(): WhatsappDirectPublicStatus {
   return {
     status: currentStatus,
@@ -1419,15 +1435,33 @@ export async function importWhatsappDirectSessionBundle(
   restoredMeta?: WhatsappSessionBundleMeta;
   error?: string;
 }> {
-  if (
-    !options?.force &&
-    (isWhatsappDirectConnected() || (currentStatus === 'connecting' && hasSavedWhatsappAuthCreds()))
-  ) {
+  if (isWhatsappDirectConnected()) {
     return {
       ok: true,
       alreadyActive: true,
       status: getWhatsappDirectStatus(),
     };
+  }
+  if (currentStatus === 'connecting' && hasSavedWhatsappAuthCreds()) {
+    // Wait up to 6s if an active connection handshake is already in flight before overwriting AUTH_DIR
+    const waitDeadline = Date.now() + 6_000;
+    while (currentStatus === 'connecting' && Date.now() < waitDeadline) {
+      if (isWhatsappDirectConnected()) {
+        return {
+          ok: true,
+          alreadyActive: true,
+          status: getWhatsappDirectStatus(),
+        };
+      }
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    if (!options?.force && (isWhatsappDirectConnected() || currentStatus === 'connecting')) {
+      return {
+        ok: true,
+        alreadyActive: true,
+        status: getWhatsappDirectStatus(),
+      };
+    }
   }
 
   const trimmed = String(bundle || '').trim();
@@ -1516,6 +1550,7 @@ export async function importWhatsappDirectSessionBundle(
 
     manualDisconnectFlag = false;
     consecutiveReconnectFailures = 0;
+    loggedOutRecoveryAttempts = 0;
     groupMetadataCache.clear();
     saveLastKnownGoodBundleSnapshot(trimmed);
     const status = await startWhatsappDirectConnection({forceFresh: false});
@@ -1829,6 +1864,7 @@ export async function startWhatsappDirectConnection(options?: {
       if (connection === 'open') {
         clearConnectingWatchdog();
         consecutiveReconnectFailures = 0;
+        loggedOutRecoveryAttempts = 0;
         currentStatus = 'connected';
         currentQrDataUrl = null;
         currentPairingCode = null;
@@ -1879,9 +1915,6 @@ export async function startWhatsappDirectConnection(options?: {
           return;
         }
 
-        // Only treat explicit device unlink (401 / loggedOut / forbidden) as terminal logout.
-        // DisconnectReason.badSession (500) is caused by corrupted ephemeral Signal ratchet files
-        // and MUST be self-healed by pruning ephemeral files / restoring the last good snapshot!
         const isLoggedOut =
           statusCode === DisconnectReason.loggedOut ||
           statusCode === DisconnectReason.forbidden ||
@@ -1889,8 +1922,34 @@ export async function startWhatsappDirectConnection(options?: {
         const isBadSession = statusCode === DisconnectReason.badSession;
 
         if (isLoggedOut) {
+          // Before assuming a permanent device unlink, try restoring the last-known-good snapshot
+          // up to 2 times in case a transient handshake race or corrupted creds file triggered 401!
+          if (loggedOutRecoveryAttempts < 2 && Boolean(loadLastKnownGoodBundle())) {
+            loggedOutRecoveryAttempts += 1;
+            autoHealCount += 1;
+            consecutiveReconnectFailures = 0;
+            consecutiveHealthyChecks = 0;
+            signalReady();
+            restoreAuthFilesFromLastKnownGoodBundle();
+            currentStatus = 'connecting';
+            lastError = null;
+            recordWhatsappHealthLog(
+              'auto_healed',
+              'Restaurando última sincronização automaticamente',
+              `Recuperando sessão a partir do snapshot íntegro (tentativa #${loggedOutRecoveryAttempts}).`,
+            );
+            notifyStatusChange();
+            reconnectTimer = setTimeout(() => {
+              reconnectTimer = null;
+              if (manualDisconnectFlag) return;
+              void startWhatsappDirectConnection({forceFresh: false});
+            }, 2200);
+            return;
+          }
+
           consecutiveReconnectFailures = 0;
           consecutiveHealthyChecks = 0;
+          loggedOutRecoveryAttempts = 0;
           clearAuthDir();
           clearLastKnownGoodBundleSnapshot();
           currentStatus = 'disconnected';

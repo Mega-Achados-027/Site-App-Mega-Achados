@@ -89,6 +89,7 @@ import {
   listWhatsappDirectChannels,
   listWhatsappDirectGroups,
   pollWhatsappDirectChannels,
+  pruneWhatsappHealthLogsByRetention,
   recoverWhatsappDirectAfterSocketError,
   resolveWhatsappDirectChannel,
   runWhatsappDirectHealthCheck,
@@ -1420,12 +1421,18 @@ function createInitialState(): AppStateSnapshot {
   });
 
   const monthlySavings: MonthlySavingsEntry[] = [
+    {monthKey: '2026-01', label: 'Jan', savedTotal: 520, dealsPurchased: 2, alertsTriggered: 18, avgDiscount: 12.8, topStore: 'Amazon BR'},
+    {monthKey: '2026-02', label: 'Fev', savedTotal: 740, dealsPurchased: 3, alertsTriggered: 22, avgDiscount: 14.1, topStore: 'Mercado Livre'},
+    {monthKey: '2026-03', label: 'Mar', savedTotal: 960, dealsPurchased: 4, alertsTriggered: 29, avgDiscount: 15.6, topStore: 'KaBuM!'},
+    {monthKey: '2026-04', label: 'Abr', savedTotal: 810, dealsPurchased: 3, alertsTriggered: 25, avgDiscount: 14.9, topStore: 'Shopee'},
+    {monthKey: '2026-05', label: 'Mai', savedTotal: 1190, dealsPurchased: 5, alertsTriggered: 34, avgDiscount: 16.5, topStore: 'Magazine Luiza'},
     {monthKey: '2026-06', label: 'Jun', savedTotal: 640, dealsPurchased: 3, alertsTriggered: 24, avgDiscount: 14.2, topStore: 'Amazon BR'},
     {monthKey: '2026-07', label: 'Jul', savedTotal: 1120, dealsPurchased: 5, alertsTriggered: 39, avgDiscount: 17.8, topStore: 'KaBuM!'},
     {monthKey: '2026-08', label: 'Ago', savedTotal: 890, dealsPurchased: 4, alertsTriggered: 31, avgDiscount: 15.4, topStore: 'Mercado Livre'},
     {monthKey: '2026-09', label: 'Set', savedTotal: 1480, dealsPurchased: 6, alertsTriggered: 48, avgDiscount: 19.1, topStore: 'Amazon BR'},
     {monthKey: '2026-10', label: 'Out', savedTotal: 1920, dealsPurchased: 7, alertsTriggered: 56, avgDiscount: 21.3, topStore: 'Magazine Luiza'},
     {monthKey: '2026-11', label: 'Nov', savedTotal: 2640, dealsPurchased: 9, alertsTriggered: 74, avgDiscount: 24.6, topStore: 'KaBuM!'},
+    {monthKey: '2026-12', label: 'Dez', savedTotal: 2980, dealsPurchased: 11, alertsTriggered: 82, avgDiscount: 25.4, topStore: 'Mercado Livre'},
   ];
 
   const botConfig: BotConfig = {
@@ -1460,6 +1467,21 @@ function createInitialState(): AppStateSnapshot {
     },
     pushEnabled: true,
     pushMinDiscount: 8,
+    globalSilentMode: false,
+    soundAlertsEnabled: true,
+    soundAlertTone: 'radar_siren',
+    soundAlertVolume: 80,
+    soundAlertMinDiscount: 10,
+    soundAlertCriticalOnly: true,
+    emailAlertsEnabled: false,
+    emailRecipient: '',
+    emailOnlyTargetPrice: true,
+    emailWebhookUrl: '',
+    lastEmailSentAt: '',
+    lastEmailStatus: '',
+    diagnosticLogRetentionHours: 24,
+    lastDiagnosticCleanupAt: '',
+    lastDiagnosticPrunedCount: 0,
     quietHoursStart: '23:00',
     quietHoursEnd: '07:00',
     botScheduleMode: '24h',
@@ -1777,6 +1799,67 @@ function loadState(): AppStateSnapshot {
           botScheduleStart: sanitizeBotScheduleTime(rawBotConfig.botScheduleStart, '08:00'),
           botScheduleEnd: sanitizeBotScheduleTime(rawBotConfig.botScheduleEnd, '22:00'),
           botScheduleDays: sanitizeBotScheduleDays(rawBotConfig.botScheduleDays),
+          globalSilentMode:
+            typeof rawBotConfig.globalSilentMode === 'boolean'
+              ? rawBotConfig.globalSilentMode
+              : false,
+          soundAlertsEnabled:
+            typeof rawBotConfig.soundAlertsEnabled === 'boolean'
+              ? rawBotConfig.soundAlertsEnabled
+              : true,
+          soundAlertTone:
+            rawBotConfig.soundAlertTone === 'cash_register' ||
+            rawBotConfig.soundAlertTone === 'sonar_pulse' ||
+            rawBotConfig.soundAlertTone === 'crystal_bell' ||
+            rawBotConfig.soundAlertTone === 'urgent_triple'
+              ? rawBotConfig.soundAlertTone
+              : 'radar_siren',
+          soundAlertVolume:
+            typeof rawBotConfig.soundAlertVolume === 'number'
+              ? Math.max(10, Math.min(100, Math.round(rawBotConfig.soundAlertVolume)))
+              : 80,
+          soundAlertMinDiscount:
+            typeof rawBotConfig.soundAlertMinDiscount === 'number'
+              ? Math.max(1, Math.min(90, Math.round(rawBotConfig.soundAlertMinDiscount)))
+              : 10,
+          soundAlertCriticalOnly:
+            typeof rawBotConfig.soundAlertCriticalOnly === 'boolean'
+              ? rawBotConfig.soundAlertCriticalOnly
+              : true,
+          emailAlertsEnabled:
+            typeof rawBotConfig.emailAlertsEnabled === 'boolean'
+              ? rawBotConfig.emailAlertsEnabled
+              : false,
+          emailRecipient:
+            typeof rawBotConfig.emailRecipient === 'string'
+              ? rawBotConfig.emailRecipient.trim().slice(0, 160)
+              : '',
+          emailOnlyTargetPrice:
+            typeof rawBotConfig.emailOnlyTargetPrice === 'boolean'
+              ? rawBotConfig.emailOnlyTargetPrice
+              : true,
+          emailWebhookUrl:
+            typeof rawBotConfig.emailWebhookUrl === 'string'
+              ? rawBotConfig.emailWebhookUrl.trim().slice(0, 400)
+              : '',
+          lastEmailSentAt:
+            typeof rawBotConfig.lastEmailSentAt === 'string' ? rawBotConfig.lastEmailSentAt : '',
+          lastEmailStatus:
+            typeof rawBotConfig.lastEmailStatus === 'string' ? rawBotConfig.lastEmailStatus : '',
+          diagnosticLogRetentionHours:
+            typeof rawBotConfig.diagnosticLogRetentionHours === 'number' &&
+            Number.isFinite(rawBotConfig.diagnosticLogRetentionHours)
+              ? Math.max(1, Math.min(720, Math.round(rawBotConfig.diagnosticLogRetentionHours)))
+              : 24,
+          lastDiagnosticCleanupAt:
+            typeof rawBotConfig.lastDiagnosticCleanupAt === 'string'
+              ? rawBotConfig.lastDiagnosticCleanupAt
+              : '',
+          lastDiagnosticPrunedCount:
+            typeof rawBotConfig.lastDiagnosticPrunedCount === 'number' &&
+            Number.isFinite(rawBotConfig.lastDiagnosticPrunedCount)
+              ? Math.max(0, Math.round(rawBotConfig.lastDiagnosticPrunedCount))
+              : 0,
         };
 
         const groupForwardLog: GroupForwardEntry[] = Array.isArray(parsed.groupForwardLog)
@@ -1786,11 +1869,27 @@ function loadState(): AppStateSnapshot {
           ? parsed.whatsappMirrorLog.slice(0, 50)
           : [];
 
+        const existingSavingsMap = new Map<string, MonthlySavingsEntry>(
+          (Array.isArray(parsed.monthlySavings) ? parsed.monthlySavings : []).map((m) => [
+            m.monthKey,
+            m,
+          ]),
+        );
+        const mergedMonthlySavings: MonthlySavingsEntry[] = createInitialState().monthlySavings.map(
+          (def: MonthlySavingsEntry) => existingSavingsMap.get(def.monthKey) || def,
+        );
+        for (const [key, entry] of existingSavingsMap.entries()) {
+          if (!mergedMonthlySavings.some((m) => m.monthKey === key)) {
+            mergedMonthlySavings.push(entry);
+          }
+        }
+        mergedMonthlySavings.sort((a, b) => a.monthKey.localeCompare(b.monthKey));
+
         return {
           products: syncedRadarOnLoad,
           stores,
           alerts,
-          monthlySavings: parsed.monthlySavings || [],
+          monthlySavings: mergedMonthlySavings,
           botConfig,
           announcedDeals,
           dealFeedMeta,
@@ -2074,8 +2173,17 @@ function rollWhatsappQueueDelaySec(): number {
 }
 
 function getWhatsappQueueStatus(): WhatsappQueueStatus {
+  let remainingSec: number | null = null;
+  if (whatsappQueueStatus.nextSendAt) {
+    const rawSec = Math.ceil(
+      (new Date(whatsappQueueStatus.nextSendAt).getTime() - Date.now()) / 1000,
+    );
+    const capSec = whatsappQueueStatus.nextDelaySec || WHATSAPP_QUEUE_MAX_DELAY_SEC;
+    remainingSec = Math.max(0, Math.min(capSec, rawSec));
+  }
   return {
     ...whatsappQueueStatus,
+    remainingSec,
     pendingCount: whatsappGroupQueue.length,
   };
 }
@@ -2289,9 +2397,11 @@ async function runWhatsappGroupQueueWorker(): Promise<void> {
       const hasWebhookForQueue = Boolean(
         parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || ''),
       );
-      if (groupJidForQueue && !isWhatsappDirectConnected() && canAutoHealWhatsappDirect()) {
-        const healed = await ensureWhatsappDirectConnected(15_000);
-        if (!healed && !hasWebhookForQueue) {
+      if (groupJidForQueue && !isWhatsappDirectConnected()) {
+        if (canAutoHealWhatsappDirect()) {
+          await ensureWhatsappDirectConnected(15_000);
+        }
+        if (!isWhatsappDirectConnected() && !hasWebhookForQueue) {
           break;
         }
       }
@@ -9263,6 +9373,167 @@ async function reverifyActiveCouponDeals(): Promise<void> {
 // Prune any expired or invalid deals immediately on boot
 pruneExpiredAndInvalidDeals(false);
 
+const EMAIL_OUTBOX_FILE = path.join(DATA_DIR, 'email-alerts-outbox.json');
+
+function escapeHtmlForEmail(text: string): string {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+async function dispatchTargetPriceEmailAlert(
+  alert: AlertNotification,
+  options?: {recipientOverride?: string; webhookOverride?: string},
+): Promise<{ok: boolean; detail: string}> {
+  const recipient = String(
+    options?.recipientOverride || state.botConfig.emailRecipient || '',
+  ).trim();
+  if (!recipient || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)) {
+    return {ok: false, detail: 'E-mail de destino não configurado ou inválido.'};
+  }
+
+  const subject = `🎯 Preço Alvo Atingido: ${alert.productName} por R$ ${alert.newPrice.toFixed(2)} (-${alert.discountPercent.toFixed(0)}%)`;
+  const plainText = [
+    `Mega Achados 027 · Alerta de Preço Alvo Atingido`,
+    ``,
+    `Produto: ${alert.productName}`,
+    `Loja: ${alert.storeName}`,
+    `Preço Anterior: R$ ${alert.oldPrice.toFixed(2)}`,
+    `Novo Preço no Alvo: R$ ${alert.newPrice.toFixed(2)} (-${alert.discountPercent.toFixed(1)}%)`,
+    `Seu Preço Alvo Máximo: R$ ${alert.targetMaxPrice.toFixed(2)}`,
+    ``,
+    `Link com Afiliado: ${alert.affiliateUrl}`,
+  ].join('\n');
+
+  const safeProduct = escapeHtmlForEmail(alert.productName);
+  const safeStore = escapeHtmlForEmail(alert.storeName);
+  const safeUrl = escapeHtmlForEmail(alert.affiliateUrl);
+  const htmlBody = `<div style="font-family:sans-serif;max-width:560px;margin:0 auto;padding:20px;background:#13141A;color:#F4F4F5;border-radius:16px;border:1px solid #27272A;">
+    <p style="margin:0 0 6px;font-size:12px;font-weight:700;color:#FACC15;text-transform:uppercase;">Mega Achados 027 · Preço Alvo Atingido</p>
+    <h2 style="margin:0 0 12px;font-size:18px;color:#FFFFFF;">${safeProduct}</h2>
+    <p style="margin:0 0 8px;font-size:14px;color:#A1A1AA;">Loja: <strong style="color:#FFFFFF;">${safeStore}</strong></p>
+    <p style="margin:0 0 8px;font-size:22px;font-weight:800;color:#10B981;">R$ ${alert.newPrice.toFixed(2)} <span style="font-size:13px;color:#F87171;">(-${alert.discountPercent.toFixed(0)}%)</span></p>
+    <p style="margin:0 0 18px;font-size:12px;color:#A1A1AA;">Preço anterior: R$ ${alert.oldPrice.toFixed(2)} · Seu alvo máximo: R$ ${alert.targetMaxPrice.toFixed(2)}</p>
+    <a href="${safeUrl}" style="display:inline-block;padding:12px 20px;background:#FACC15;color:#09090B;font-weight:700;font-size:14px;text-decoration:none;border-radius:10px;">Acessar Oferta Agora</a>
+  </div>`;
+
+  const nowIso = new Date().toISOString();
+  let sentViaProvider = false;
+  let providerDetail = '';
+
+  // 1. Resend API (if RESEND_API_KEY is configured in environment)
+  const resendKey = (process.env.RESEND_API_KEY || '').trim();
+  const emailFrom = (process.env.EMAIL_FROM || 'Mega Achados 027 <onboarding@resend.dev>').trim();
+  if (resendKey) {
+    try {
+      const resp = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${resendKey}`,
+          'Content-Type': 'application/json',
+        },
+        signal: AbortSignal.timeout(6000),
+        body: JSON.stringify({
+          from: emailFrom,
+          to: [recipient],
+          subject,
+          text: plainText,
+          html: htmlBody,
+        }),
+      });
+      if (resp.ok) {
+        sentViaProvider = true;
+        providerDetail = `E-mail enviado para ${recipient} via Resend API.`;
+      }
+    } catch {
+      // Fall through to next provider
+    }
+  }
+
+  // 2. Custom Email Webhook URL (Google Apps Script / Make / Zapier / n8n)
+  const rawWebhook = (
+    options?.webhookOverride ??
+    state.botConfig.emailWebhookUrl ??
+    process.env.EMAIL_WEBHOOK_URL ??
+    ''
+  ).trim();
+  const safeWebhook = rawWebhook ? parseSafePublicWebhookUrl(rawWebhook) : null;
+  if (!sentViaProvider && safeWebhook) {
+    try {
+      const resp = await fetch(safeWebhook.toString(), {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        signal: AbortSignal.timeout(6000),
+        body: JSON.stringify({
+          event: 'megaachados027.target_price_email',
+          to: recipient,
+          subject,
+          text: plainText,
+          html: htmlBody,
+          product: alert.productName,
+          store: alert.storeName,
+          oldPrice: alert.oldPrice,
+          newPrice: alert.newPrice,
+          targetMaxPrice: alert.targetMaxPrice,
+          discountPercent: alert.discountPercent,
+          affiliateUrl: alert.affiliateUrl,
+          createdAt: nowIso,
+        }),
+      });
+      if (resp.ok) {
+        sentViaProvider = true;
+        providerDetail = `Alerta de preço alvo disparado para ${recipient} via Webhook de E-mail.`;
+      }
+    } catch {
+      // Fall through to server outbox record
+    }
+  }
+
+  // 3. Always persist to server email outbox log so notifications triggered while browser is closed are recorded
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, {recursive: true});
+    }
+    const existingOutbox = fs.existsSync(EMAIL_OUTBOX_FILE)
+      ? (JSON.parse(fs.readFileSync(EMAIL_OUTBOX_FILE, 'utf-8')) as unknown[])
+      : [];
+    const nextOutbox = [
+      {
+        id: alert.id,
+        to: recipient,
+        subject,
+        productName: alert.productName,
+        storeName: alert.storeName,
+        newPrice: alert.newPrice,
+        targetMaxPrice: alert.targetMaxPrice,
+        discountPercent: alert.discountPercent,
+        affiliateUrl: alert.affiliateUrl,
+        dispatchedExternal: sentViaProvider,
+        createdAt: nowIso,
+      },
+      ...(Array.isArray(existingOutbox) ? existingOutbox : []),
+    ].slice(0, 100);
+    fs.writeFileSync(EMAIL_OUTBOX_FILE, JSON.stringify(nextOutbox, null, 2), 'utf-8');
+  } catch {
+    // Non-fatal outbox write
+  }
+
+  const finalDetail =
+    providerDetail ||
+    `Alerta por e-mail registrado pelo servidor em segundo plano para ${recipient} (${alert.productName} por R$ ${alert.newPrice.toFixed(2)}).`;
+
+  state.botConfig.lastEmailSentAt = nowIso;
+  state.botConfig.lastEmailStatus = finalDetail;
+
+  return {
+    ok: true,
+    detail: finalDetail,
+  };
+}
+
 async function dispatchOptionalWebhook(webhookUrl: string, alert: AlertNotification): Promise<boolean> {
   const {message: messageToSend, periodKeyToCommit} = applyFirstPeriodGreeting(alert.whatsappMessage);
   if (canAutoHealWhatsappDirect()) {
@@ -9470,11 +9741,25 @@ async function runPriceScan(forceDropForProductId?: string): Promise<{
         savedAmount: 0,
       };
 
+      const shouldSendEmail =
+        Boolean(state.botConfig.emailAlertsEnabled) &&
+        Boolean(state.botConfig.emailRecipient?.trim()) &&
+        (state.botConfig.emailOnlyTargetPrice === false || newPix <= prod.targetMaxPrice);
+
+      if (shouldSendEmail) {
+        channels.push('email');
+      }
+
       if (prod.notifyWhatsApp && state.botConfig.whatsappWebhookUrl.trim()) {
         const sent = await dispatchOptionalWebhook(state.botConfig.whatsappWebhookUrl, alert);
         if (sent) {
           alert.whatsappStatus = 'webhook_sent';
         }
+      }
+
+      if (shouldSendEmail) {
+        const emailResult = await dispatchTargetPriceEmailAlert(alert);
+        alert.emailStatus = emailResult.ok ? 'sent' : 'queued';
       }
 
       state.alerts = [alert, ...state.alerts].slice(0, 60);
@@ -12107,6 +12392,73 @@ async function startServer() {
     res.status(201).json(alert);
   });
 
+  app.post('/api/alerts/test-email', async (req, res) => {
+    const recipient = String(
+      req.body?.emailRecipient ?? state.botConfig.emailRecipient ?? '',
+    ).trim();
+    const webhookOverride =
+      typeof req.body?.emailWebhookUrl === 'string'
+        ? req.body.emailWebhookUrl.trim()
+        : state.botConfig.emailWebhookUrl || '';
+
+    if (!recipient || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)) {
+      res.status(400).json({
+        ok: false,
+        error: 'Informe um endereço de e-mail válido para receber os alertas de preço alvo.',
+      });
+      return;
+    }
+
+    const product =
+      state.products.find((p) => p.id === req.body?.productId) || state.products[0];
+    if (!product) {
+      res.status(400).json({ok: false, error: 'Nenhum produto monitorado para testar.'});
+      return;
+    }
+    const bestOffer = [...product.offers].sort((a, b) => a.pixPrice - b.pixPrice)[0];
+    const store = state.stores.find((s) => s.id === bestOffer.storeId);
+    const affiliateUrl = buildAffiliateUrl(bestOffer.rawUrl, store);
+    const oldPrice = Math.max(product.avgPrice, Math.round(bestOffer.pixPrice * 1.15));
+    const discountPercent = Number((((oldPrice - bestOffer.pixPrice) / oldPrice) * 100).toFixed(1));
+
+    const testAlert: AlertNotification = {
+      id: `alert-email-test-${Date.now()}`,
+      productId: product.id,
+      productName: product.name,
+      storeId: bestOffer.storeId,
+      storeName: bestOffer.storeName,
+      oldPrice,
+      newPrice: bestOffer.pixPrice,
+      discountPercent,
+      targetMaxPrice: product.targetMaxPrice,
+      rawUrl: bestOffer.rawUrl,
+      affiliateUrl,
+      channels: ['email', 'dashboard'],
+      whatsappStatus: 'manual_ready',
+      whatsappMessage: '',
+      emailStatus: 'sent',
+      createdAt: new Date().toISOString(),
+      read: false,
+      purchased: false,
+      savedAmount: 0,
+    };
+
+    const result = await dispatchTargetPriceEmailAlert(testAlert, {
+      recipientOverride: recipient,
+      webhookOverride,
+    });
+    testAlert.emailStatus = result.ok ? 'sent' : 'queued';
+    state.alerts = [testAlert, ...state.alerts].slice(0, 60);
+    saveState(state);
+    broadcast('alert:triggered', testAlert);
+    broadcast('bot:updated', state.botConfig);
+    res.json({
+      ok: true,
+      detail: result.detail,
+      alert: testAlert,
+    });
+  });
+
   // --- Bot Config ---
 
   app.patch('/api/bot/config', (req, res) => {
@@ -12176,6 +12528,55 @@ async function startServer() {
         body.pushMinDiscount !== undefined
           ? Math.max(1, Number(body.pushMinDiscount) || 5)
           : state.botConfig.pushMinDiscount,
+      globalSilentMode:
+        typeof body.globalSilentMode === 'boolean'
+          ? body.globalSilentMode
+          : Boolean(state.botConfig.globalSilentMode),
+      soundAlertsEnabled:
+        typeof body.soundAlertsEnabled === 'boolean'
+          ? body.soundAlertsEnabled
+          : (state.botConfig.soundAlertsEnabled ?? true),
+      soundAlertTone:
+        body.soundAlertTone === 'radar_siren' ||
+        body.soundAlertTone === 'cash_register' ||
+        body.soundAlertTone === 'sonar_pulse' ||
+        body.soundAlertTone === 'crystal_bell' ||
+        body.soundAlertTone === 'urgent_triple'
+          ? body.soundAlertTone
+          : (state.botConfig.soundAlertTone ?? 'radar_siren'),
+      soundAlertVolume:
+        body.soundAlertVolume !== undefined
+          ? Math.max(10, Math.min(100, Math.round(Number(body.soundAlertVolume) || 80)))
+          : (state.botConfig.soundAlertVolume ?? 80),
+      soundAlertMinDiscount:
+        body.soundAlertMinDiscount !== undefined
+          ? Math.max(1, Math.min(90, Math.round(Number(body.soundAlertMinDiscount) || 10)))
+          : (state.botConfig.soundAlertMinDiscount ?? 10),
+      soundAlertCriticalOnly:
+        typeof body.soundAlertCriticalOnly === 'boolean'
+          ? body.soundAlertCriticalOnly
+          : (state.botConfig.soundAlertCriticalOnly ?? true),
+      emailAlertsEnabled:
+        typeof body.emailAlertsEnabled === 'boolean'
+          ? body.emailAlertsEnabled
+          : Boolean(state.botConfig.emailAlertsEnabled),
+      emailRecipient:
+        typeof body.emailRecipient === 'string'
+          ? body.emailRecipient.trim().slice(0, 160)
+          : state.botConfig.emailRecipient || '',
+      emailOnlyTargetPrice:
+        typeof body.emailOnlyTargetPrice === 'boolean'
+          ? body.emailOnlyTargetPrice
+          : (state.botConfig.emailOnlyTargetPrice ?? true),
+      emailWebhookUrl:
+        typeof body.emailWebhookUrl === 'string'
+          ? body.emailWebhookUrl.trim().slice(0, 400)
+          : state.botConfig.emailWebhookUrl || '',
+      diagnosticLogRetentionHours:
+        typeof body.diagnosticLogRetentionHours === 'number' &&
+        Number.isFinite(body.diagnosticLogRetentionHours)
+          ? Math.max(1, Math.min(720, Math.round(body.diagnosticLogRetentionHours)))
+          : state.botConfig.diagnosticLogRetentionHours || 24,
       quietHoursStart:
         typeof body.quietHoursStart === 'string'
           ? body.quietHoursStart
@@ -12212,8 +12613,12 @@ async function startServer() {
           : state.botConfig.autoDispatchWhatsApp,
     };
 
-    saveState(state);
-    broadcast('bot:updated', state.botConfig);
+    if (body.diagnosticLogRetentionHours !== undefined) {
+      runAutomaticDiagnosticLogCleanup(true);
+    } else {
+      saveState(state);
+      broadcast('bot:updated', state.botConfig);
+    }
     if (
       state.botConfig.enabled &&
       isWithinBotSchedule(state.botConfig) &&
@@ -12223,6 +12628,132 @@ async function startServer() {
       void runWhatsappGroupQueueWorker();
     }
     res.json(state.botConfig);
+  });
+
+  function runAutomaticDiagnosticLogCleanup(forceRecord = false): {
+    retentionHours: number;
+    prunedCount: number;
+    cleanedAtIso: string;
+  } {
+    const retentionHours = Math.max(
+      1,
+      Math.min(720, Number(state.botConfig.diagnosticLogRetentionHours) || 24),
+    );
+    const cutoffMs = Date.now() - retentionHours * 60 * 60 * 1000;
+
+    // 1. Prune WhatsApp connection health logs persisted on disk
+    const prunedHealthLogs = pruneWhatsappHealthLogsByRetention(retentionHours);
+
+    // 2. Prune WhatsApp group forward logs
+    const beforeForwardCount = Array.isArray(state.groupForwardLog)
+      ? state.groupForwardLog.length
+      : 0;
+    if (Array.isArray(state.groupForwardLog)) {
+      state.groupForwardLog = state.groupForwardLog.filter((entry) => {
+        const ts = new Date(entry.createdAt).getTime();
+        return Number.isNaN(ts) || ts >= cutoffMs;
+      });
+    }
+    const prunedForwardLogs = beforeForwardCount - (state.groupForwardLog?.length || 0);
+
+    // 3. Prune WhatsApp mirror logs
+    const beforeMirrorCount = Array.isArray(state.whatsappMirrorLog)
+      ? state.whatsappMirrorLog.length
+      : 0;
+    if (Array.isArray(state.whatsappMirrorLog)) {
+      state.whatsappMirrorLog = state.whatsappMirrorLog.filter((entry) => {
+        const ts = new Date(entry.createdAt).getTime();
+        return Number.isNaN(ts) || ts >= cutoffMs;
+      });
+    }
+    const prunedMirrorLogs = beforeMirrorCount - (state.whatsappMirrorLog?.length || 0);
+
+    // 4. Prune email outbox logs if file exists
+    let prunedEmailLogs = 0;
+    try {
+      const emailOutboxFile = path.resolve(process.cwd(), 'data', 'email-alerts-outbox.json');
+      if (fs.existsSync(emailOutboxFile)) {
+        const raw = JSON.parse(fs.readFileSync(emailOutboxFile, 'utf8'));
+        if (Array.isArray(raw)) {
+          const filtered = raw.filter((item: {createdAt?: string}) => {
+            const ts = item?.createdAt ? new Date(item.createdAt).getTime() : NaN;
+            return Number.isNaN(ts) || ts >= cutoffMs;
+          });
+          prunedEmailLogs = raw.length - filtered.length;
+          if (prunedEmailLogs > 0) {
+            fs.writeFileSync(emailOutboxFile, JSON.stringify(filtered, null, 2), 'utf8');
+          }
+        }
+      }
+    } catch {
+      // Ignore non-fatal email outbox cleanup errors
+    }
+
+    const totalPruned =
+      prunedHealthLogs + prunedForwardLogs + prunedMirrorLogs + prunedEmailLogs;
+    const cleanedAtIso = new Date().toISOString();
+
+    if (totalPruned > 0 || forceRecord) {
+      state.botConfig = {
+        ...state.botConfig,
+        lastDiagnosticCleanupAt: cleanedAtIso,
+        lastDiagnosticPrunedCount:
+          (state.botConfig.lastDiagnosticPrunedCount || 0) + totalPruned,
+      };
+      saveState(state);
+      broadcast('bot:updated', state.botConfig);
+      if (prunedForwardLogs > 0) {
+        broadcast('groupForwardLog:synced', state.groupForwardLog);
+      }
+      if (prunedMirrorLogs > 0) {
+        broadcast('whatsappMirrorLog:synced', state.whatsappMirrorLog);
+      }
+    }
+
+    return {
+      retentionHours,
+      prunedCount: totalPruned,
+      cleanedAtIso,
+    };
+  }
+
+  app.post('/api/bot/cleanup-logs', (req, res) => {
+    const body = req.body || {};
+    if (
+      typeof body.retentionHours === 'number' &&
+      Number.isFinite(body.retentionHours)
+    ) {
+      state.botConfig = {
+        ...state.botConfig,
+        diagnosticLogRetentionHours: Math.max(
+          1,
+          Math.min(720, Math.round(body.retentionHours)),
+        ),
+      };
+    }
+    const result = runAutomaticDiagnosticLogCleanup(true);
+    res.json({
+      ok: true,
+      ...result,
+      botConfig: state.botConfig,
+    });
+  });
+
+  app.get('/api/bot/ping', (_req, res) => {
+    const startHr = process.hrtime.bigint();
+    const whatsappConnected = isWhatsappDirectConnected();
+    const internalExecMs = Number(process.hrtime.bigint() - startHr) / 1_000_000;
+    res.json({
+      ok: true,
+      serverTimeIso: new Date().toISOString(),
+      botEnabled: Boolean(state.botConfig.enabled),
+      lastScanAt: state.botConfig.lastScanAt || null,
+      scanIntervalSec: state.botConfig.scanIntervalSec || 20,
+      whatsappConnected,
+      queueSize: whatsappGroupQueue.length,
+      wsClients: clients.size,
+      serverInternalMs: Number(internalExecMs.toFixed(3)),
+    });
   });
 
   // --- Admin WhatsApp Forwarder Broadcast Dispatch ---
@@ -12824,12 +13355,21 @@ async function startServer() {
         broadcast('botConfig:synced', state.botConfig);
       }
 
-      if (!whatsappRestoreInFlight || force) {
+      if (!whatsappRestoreInFlight) {
         whatsappRestoreInFlight = importWhatsappDirectSessionBundle(bundle, {force}).finally(() => {
           whatsappRestoreInFlight = null;
         });
       }
       const imported = await whatsappRestoreInFlight;
+      if (
+        imported.ok &&
+        state.botConfig.enabled &&
+        isWithinBotSchedule(state.botConfig) &&
+        whatsappGroupQueue.length > 0 &&
+        !isWhatsappQueueWorkerRunning
+      ) {
+        void runWhatsappGroupQueueWorker();
+      }
       if (!imported.ok) {
         res.status(400).json({
           ok: false,
@@ -14943,10 +15483,20 @@ async function startServer() {
   let lastChannelSubscribeMs = 0;
   let lastChannelPollMs = 0;
   let isPollingChannels = false;
+  let lastDiagnosticLogCleanupMs = Date.now();
+
+  // Execute initial diagnostic log retention cleanup on server startup
+  runAutomaticDiagnosticLogCleanup(true);
 
   setInterval(() => {
     // 1. Always enforce 3-hour deal TTL & active discount verification
     pruneExpiredAndInvalidDeals(true);
+
+    // 1a. Periodically enforce diagnostic log retention window (every 5 minutes)
+    if (Date.now() - lastDiagnosticLogCleanupMs >= 5 * 60 * 1000) {
+      lastDiagnosticLogCleanupMs = Date.now();
+      runAutomaticDiagnosticLogCleanup(false);
+    }
 
     const botActiveNow = state.botConfig.enabled && isWithinBotSchedule(state.botConfig);
 

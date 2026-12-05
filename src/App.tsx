@@ -26,6 +26,8 @@ import {
   Trash2,
   UserCheck,
   UserPlus,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import type {
@@ -46,6 +48,12 @@ import {usePushNotifications} from './hooks/usePushNotifications.ts';
 import {buildWhatsAppDeepLink} from './utils/affiliate.ts';
 import {formatBRL, formatRelativeTime} from './utils/format.ts';
 import {evaluateSearchQueryMatch} from './utils/productMatcher.ts';
+import {
+  attachAudioUnlockListeners,
+  isCriticalProductAlert,
+  playCustomAlertSound,
+  triggerCriticalAlertSound,
+} from './utils/soundAlerts.ts';
 import {PWAInstallButton} from './components/PWAInstallButton.tsx';
 import {OfflineIndicator} from './components/OfflineIndicator.tsx';
 import {ProductImage} from './components/ProductImage.tsx';
@@ -122,12 +130,22 @@ export default function App() {
   const {permission: pushPermission, requestPermission, sendBrowserPush} = usePushNotifications();
 
   const botConfigRef = React.useRef<BotConfig | undefined>(undefined);
+  const playedSoundAlertIdsRef = React.useRef<Set<string>>(new Set());
+  const initialAlertsSeededRef = React.useRef<boolean>(false);
+
+  useEffect(() => {
+    attachAudioUnlockListeners();
+  }, []);
 
   const handleIncomingAlert = useCallback(
     (alert: AlertNotification) => {
       if (isMemberRef.current) return;
       setLiveToast(alert);
       void sendBrowserPush(alert, botConfigRef.current);
+      if (!playedSoundAlertIdsRef.current.has(alert.id)) {
+        playedSoundAlertIdsRef.current.add(alert.id);
+        triggerCriticalAlertSound(alert, botConfigRef.current);
+      }
     },
     [sendBrowserPush],
   );
@@ -137,6 +155,23 @@ export default function App() {
   useEffect(() => {
     botConfigRef.current = state?.botConfig;
   }, [state?.botConfig]);
+
+  useEffect(() => {
+    const currentAlerts = state?.alerts;
+    if (!currentAlerts || currentAlerts.length === 0) return;
+    if (!initialAlertsSeededRef.current) {
+      initialAlertsSeededRef.current = true;
+      currentAlerts.forEach((a) => playedSoundAlertIdsRef.current.add(a.id));
+      return;
+    }
+    if (isMemberRef.current) return;
+    const newestUnseen = currentAlerts.find((a) => !playedSoundAlertIdsRef.current.has(a.id));
+    if (newestUnseen) {
+      currentAlerts.forEach((a) => playedSoundAlertIdsRef.current.add(a.id));
+      setLiveToast(newestUnseen);
+      triggerCriticalAlertSound(newestUnseen, botConfigRef.current);
+    }
+  }, [state?.alerts]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -1038,6 +1073,38 @@ export default function App() {
               {darkMode ? <Sun className="w-4 h-4 text-yellow-400" /> : <Moon className="w-4 h-4" />}
             </button>
 
+            {botConfig && (
+              <button
+                type="button"
+                onClick={() =>
+                  void handleUpdateBotConfig({globalSilentMode: !botConfig.globalSilentMode})
+                }
+                title={
+                  botConfig.globalSilentMode
+                    ? 'Modo Silencioso Global ativo (som desativado · Push e alertas visuais ativos) — clique para reativar som'
+                    : 'Ativar Modo Silencioso Global (desativa apenas o som no navegador)'
+                }
+                aria-label="Alternar Modo Silencioso Global"
+                className={`min-h-[38px] lg:min-h-[40px] px-2.5 lg:px-3 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                  botConfig.globalSilentMode
+                    ? 'border-amber-500/70 dark:border-yellow-400/60 bg-amber-50/80 dark:bg-yellow-400/10 text-amber-800 dark:text-yellow-300'
+                    : 'border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#13141A] text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800'
+                }`}
+              >
+                {botConfig.globalSilentMode ? (
+                  <>
+                    <VolumeX className="w-3.5 h-3.5 text-amber-600 dark:text-yellow-400" />
+                    <span className="hidden md:inline">Silencioso</span>
+                  </>
+                ) : (
+                  <>
+                    <Volume2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    <span className="hidden md:inline">Som Ativo</span>
+                  </>
+                )}
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleGlobalScan}
@@ -1497,9 +1564,16 @@ export default function App() {
         >
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
-              <p className="text-[11px] font-semibold text-yellow-400">
-                Mega Achados 027 · {liveToast.storeName}
-              </p>
+              <div className="flex items-center gap-2">
+                <p className="text-[11px] font-semibold text-yellow-400">
+                  Mega Achados 027 · {liveToast.storeName}
+                </p>
+                {isCriticalProductAlert(liveToast, botConfig) && (
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-red-400">
+                    · Alerta Crítico
+                  </span>
+                )}
+              </div>
               <p className="mt-0.5 text-sm font-semibold line-clamp-1">{liveToast.productName}</p>
               <p className="mt-1 text-base font-bold font-mono-num text-yellow-400">
                 {formatBRL(liveToast.newPrice)}{' '}
@@ -1508,14 +1582,44 @@ export default function App() {
                 </span>
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => setLiveToast(null)}
-              aria-label="Fechar notificação"
-              className="min-h-[32px] min-w-[32px] rounded-lg flex items-center justify-center text-zinc-400 hover:bg-zinc-800"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-1 shrink-0">
+              {botConfig.globalSilentMode ? (
+                <button
+                  type="button"
+                  onClick={() => void handleUpdateBotConfig({globalSilentMode: false})}
+                  title="Modo Silencioso Global ativo — clique para reativar alertas sonoros"
+                  aria-label="Modo Silencioso Global ativo"
+                  className="min-h-[32px] min-w-[32px] rounded-lg flex items-center justify-center text-zinc-400 hover:text-yellow-400 hover:bg-zinc-800"
+                >
+                  <VolumeX className="w-4 h-4" />
+                </button>
+              ) : (
+                botConfig.soundAlertsEnabled !== false && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      playCustomAlertSound(
+                        botConfig.soundAlertTone || 'radar_siren',
+                        botConfig.soundAlertVolume ?? 80,
+                      )
+                    }
+                    title="Repetir alerta sonoro"
+                    aria-label="Repetir alerta sonoro"
+                    className="min-h-[32px] min-w-[32px] rounded-lg flex items-center justify-center text-yellow-400 hover:bg-zinc-800"
+                  >
+                    <Volume2 className="w-4 h-4" />
+                  </button>
+                )
+              )}
+              <button
+                type="button"
+                onClick={() => setLiveToast(null)}
+                aria-label="Fechar notificação"
+                className="min-h-[32px] min-w-[32px] rounded-lg flex items-center justify-center text-zinc-400 hover:bg-zinc-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
           <div className="mt-3 flex items-center gap-2">
             <a

@@ -64,7 +64,7 @@ export interface MonitoredProduct {
   allTimeHigh: number;
 }
 
-export type AlertChannel = 'whatsapp' | 'push' | 'dashboard';
+export type AlertChannel = 'whatsapp' | 'push' | 'dashboard' | 'email';
 
 export interface AlertNotification {
   id: string;
@@ -81,6 +81,7 @@ export interface AlertNotification {
   channels: AlertChannel[];
   whatsappStatus: 'queued' | 'dispatched' | 'webhook_sent' | 'manual_ready';
   whatsappMessage: string;
+  emailStatus?: 'sent' | 'queued' | 'disabled' | 'failed';
   createdAt: string;
   read: boolean;
   purchased: boolean;
@@ -152,6 +153,13 @@ export interface WhatsappMirrorLogEntry {
   createdAt: string;
 }
 
+export type SoundAlertTone =
+  | 'radar_siren'
+  | 'cash_register'
+  | 'sonar_pulse'
+  | 'crystal_bell'
+  | 'urgent_triple';
+
 export interface BotConfig {
   enabled: boolean;
   scanIntervalSec: number;
@@ -174,6 +182,21 @@ export interface BotConfig {
   whatsappChannelMirror?: WhatsappChannelMirrorConfig;
   pushEnabled: boolean;
   pushMinDiscount: number;
+  globalSilentMode?: boolean;
+  soundAlertsEnabled?: boolean;
+  soundAlertTone?: SoundAlertTone;
+  soundAlertVolume?: number;
+  soundAlertMinDiscount?: number;
+  soundAlertCriticalOnly?: boolean;
+  emailAlertsEnabled?: boolean;
+  emailRecipient?: string;
+  emailOnlyTargetPrice?: boolean;
+  emailWebhookUrl?: string;
+  lastEmailSentAt?: string;
+  lastEmailStatus?: string;
+  diagnosticLogRetentionHours?: number;
+  lastDiagnosticCleanupAt?: string;
+  lastDiagnosticPrunedCount?: number;
   quietHoursStart: string;
   quietHoursEnd: string;
   autoDispatchWhatsApp: boolean;
@@ -332,6 +355,7 @@ export interface WhatsappQueueStatus {
   currentDealTitle: string | null;
   nextDelaySec: number | null;
   nextSendAt: string | null;
+  remainingSec?: number | null;
   lastSentAt: string | null;
   lastSentTitle: string | null;
   minDelaySec: number;

@@ -4,6 +4,7 @@ import {
   Bot,
   Check,
   Clock,
+  Mail,
   MessageCircle,
   Play,
   Pause,
@@ -12,11 +13,16 @@ import {
   Send,
   ShieldCheck,
   Upload,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
-import type {BotConfig, ParsedTelegramRule, WhatsappQueueStatus} from '../types.ts';
+import type {BotConfig, ParsedTelegramRule, SoundAlertTone, WhatsappQueueStatus} from '../types.ts';
 import {DEFAULT_WHATSAPP_TEMPLATE} from '../utils/affiliate.ts';
 import {formatBRL} from '../utils/format.ts';
+import {playCustomAlertSound, SOUND_ALERT_TONES} from '../utils/soundAlerts.ts';
 import {AdminWhatsAppDirectQrPanel} from './AdminWhatsAppDirectQrPanel.tsx';
+import {BotSyncStatusMonitor} from './BotSyncStatusMonitor.tsx';
+import {MessagePerformanceMonitor} from './MessagePerformanceMonitor.tsx';
 import {WhatsAppConnectionHealthMonitor} from './WhatsAppConnectionHealthMonitor.tsx';
 import {WhatsAppWebhookTutorialPanel} from './WhatsAppWebhookTutorialPanel.tsx';
 import {useAuth} from '../contexts/AuthContext.tsx';
@@ -169,18 +175,75 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
       setQueueRemainingSec(null);
       return;
     }
-    const targetMs = new Date(whatsappQueueStatus.nextSendAt).getTime();
+    const maxCap =
+      typeof whatsappQueueStatus.nextDelaySec === 'number' && whatsappQueueStatus.nextDelaySec > 0
+        ? whatsappQueueStatus.nextDelaySec
+        : null;
+    const rawInitial =
+      typeof whatsappQueueStatus.remainingSec === 'number'
+        ? whatsappQueueStatus.remainingSec
+        : Math.max(
+            0,
+            Math.ceil((new Date(whatsappQueueStatus.nextSendAt).getTime() - Date.now()) / 1000),
+          );
+    const initialSec = maxCap !== null ? Math.min(maxCap, Math.max(0, rawInitial)) : Math.max(0, rawInitial);
+    const receivedAtMs = Date.now();
+
     const updateRemaining = () => {
-      const diff = Math.max(0, Math.ceil((targetMs - Date.now()) / 1000));
-      setQueueRemainingSec(diff);
+      const elapsedSec = Math.floor((Date.now() - receivedAtMs) / 1000);
+      const nextVal = Math.max(0, initialSec - elapsedSec);
+      setQueueRemainingSec(maxCap !== null ? Math.min(maxCap, nextVal) : nextVal);
     };
     updateRemaining();
     const timer = window.setInterval(updateRemaining, 1000);
     return () => window.clearInterval(timer);
-  }, [whatsappQueueStatus?.nextSendAt]);
+  }, [whatsappQueueStatus?.nextSendAt, whatsappQueueStatus?.remainingSec, whatsappQueueStatus?.nextDelaySec]);
 
   const [pushEnabled, setPushEnabled] = useState(botConfig.pushEnabled);
   const [pushMinDiscount, setPushMinDiscount] = useState(String(botConfig.pushMinDiscount));
+  const [globalSilentMode, setGlobalSilentMode] = useState<boolean>(
+    Boolean(botConfig.globalSilentMode),
+  );
+  const [soundAlertsEnabled, setSoundAlertsEnabled] = useState<boolean>(
+    botConfig.soundAlertsEnabled ?? true,
+  );
+  const [soundAlertTone, setSoundAlertTone] = useState<SoundAlertTone>(
+    botConfig.soundAlertTone || 'radar_siren',
+  );
+  const [soundAlertVolume, setSoundAlertVolume] = useState<number>(
+    botConfig.soundAlertVolume ?? 80,
+  );
+  const [soundAlertMinDiscount, setSoundAlertMinDiscount] = useState<string>(
+    String(botConfig.soundAlertMinDiscount ?? 10),
+  );
+  const [soundAlertCriticalOnly, setSoundAlertCriticalOnly] = useState<boolean>(
+    botConfig.soundAlertCriticalOnly ?? true,
+  );
+  const [emailAlertsEnabled, setEmailAlertsEnabled] = useState<boolean>(
+    Boolean(botConfig.emailAlertsEnabled),
+  );
+  const [emailRecipient, setEmailRecipient] = useState<string>(
+    botConfig.emailRecipient || '',
+  );
+  const [emailOnlyTargetPrice, setEmailOnlyTargetPrice] = useState<boolean>(
+    botConfig.emailOnlyTargetPrice ?? true,
+  );
+  const [emailWebhookUrl, setEmailWebhookUrl] = useState<string>(
+    botConfig.emailWebhookUrl || '',
+  );
+  const [testingEmail, setTestingEmail] = useState(false);
+  const [emailTestFeedback, setEmailTestFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const [diagnosticLogRetentionHours, setDiagnosticLogRetentionHours] = useState<number>(
+    botConfig.diagnosticLogRetentionHours || 24,
+  );
+  const [cleaningLogsNow, setCleaningLogsNow] = useState(false);
+  const [cleanupFeedback, setCleanupFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const [quietStart, setQuietStart] = useState(botConfig.quietHoursStart);
   const [quietEnd, setQuietEnd] = useState(botConfig.quietHoursEnd);
   const [scheduleMode, setScheduleMode] = useState<'24h' | 'custom'>(
@@ -201,11 +264,39 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
     if (Array.isArray(botConfig.botScheduleDays) && botConfig.botScheduleDays.length > 0) {
       setScheduleDays(botConfig.botScheduleDays);
     }
+    setGlobalSilentMode(Boolean(botConfig.globalSilentMode));
+    setSoundAlertsEnabled(botConfig.soundAlertsEnabled ?? true);
+    if (botConfig.soundAlertTone) setSoundAlertTone(botConfig.soundAlertTone);
+    if (typeof botConfig.soundAlertVolume === 'number') {
+      setSoundAlertVolume(botConfig.soundAlertVolume);
+    }
+    if (typeof botConfig.soundAlertMinDiscount === 'number') {
+      setSoundAlertMinDiscount(String(botConfig.soundAlertMinDiscount));
+    }
+    setSoundAlertCriticalOnly(botConfig.soundAlertCriticalOnly ?? true);
+    setEmailAlertsEnabled(Boolean(botConfig.emailAlertsEnabled));
+    setEmailRecipient(botConfig.emailRecipient || '');
+    setEmailOnlyTargetPrice(botConfig.emailOnlyTargetPrice ?? true);
+    setEmailWebhookUrl(botConfig.emailWebhookUrl || '');
+    if (typeof botConfig.diagnosticLogRetentionHours === 'number') {
+      setDiagnosticLogRetentionHours(botConfig.diagnosticLogRetentionHours);
+    }
   }, [
     botConfig.botScheduleMode,
     botConfig.botScheduleStart,
     botConfig.botScheduleEnd,
     botConfig.botScheduleDays,
+    botConfig.globalSilentMode,
+    botConfig.soundAlertsEnabled,
+    botConfig.soundAlertTone,
+    botConfig.soundAlertVolume,
+    botConfig.soundAlertMinDiscount,
+    botConfig.soundAlertCriticalOnly,
+    botConfig.emailAlertsEnabled,
+    botConfig.emailRecipient,
+    botConfig.emailOnlyTargetPrice,
+    botConfig.emailWebhookUrl,
+    botConfig.diagnosticLogRetentionHours,
   ]);
 
   const toggleScheduleDay = (day: number) => {
@@ -251,6 +342,17 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
         autoDispatchWhatsApp: autoDispatchWA,
         pushEnabled,
         pushMinDiscount: Number(pushMinDiscount) || 8,
+        globalSilentMode,
+        soundAlertsEnabled,
+        soundAlertTone,
+        soundAlertVolume: Math.max(10, Math.min(100, Number(soundAlertVolume) || 80)),
+        soundAlertMinDiscount: Math.max(1, Math.min(90, Number(soundAlertMinDiscount) || 10)),
+        soundAlertCriticalOnly,
+        emailAlertsEnabled,
+        emailRecipient: emailRecipient.trim(),
+        emailOnlyTargetPrice,
+        emailWebhookUrl: emailWebhookUrl.trim(),
+        diagnosticLogRetentionHours: Number(diagnosticLogRetentionHours) || 24,
         quietHoursStart: quietStart,
         quietHoursEnd: quietEnd,
         botScheduleMode: scheduleMode,
@@ -262,6 +364,95 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
       window.setTimeout(() => setSavedBanner(false), 2400);
     } finally {
       setSavingConfig(false);
+    }
+  };
+
+  const handleRunLogCleanupNow = async (hoursOverride?: number) => {
+    const targetHours = hoursOverride ?? diagnosticLogRetentionHours;
+    setCleaningLogsNow(true);
+    setCleanupFeedback(null);
+    try {
+      const res = await fetch('/api/bot/cleanup-logs', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({retentionHours: targetHours}),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setCleanupFeedback({
+          ok: false,
+          message: data?.error || 'Falha ao executar limpeza de logs no servidor.',
+        });
+      } else {
+        const label =
+          targetHours === 168
+            ? '7 dias'
+            : targetHours === 72
+              ? '3 dias (72h)'
+              : `${targetHours}h`;
+        setCleanupFeedback({
+          ok: true,
+          message: `Limpeza concluída no servidor (retenção: ${label}) · ${data?.prunedCount ?? 0} registro(s) expirado(s) removido(s).`,
+        });
+      }
+    } catch {
+      setCleanupFeedback({
+        ok: false,
+        message: 'Erro de conexão ao acionar limpeza de logs no servidor.',
+      });
+    } finally {
+      setCleaningLogsNow(false);
+    }
+  };
+
+  const handleTestEmailAlert = async () => {
+    const recipient = emailRecipient.trim();
+    if (!recipient || !recipient.includes('@')) {
+      setEmailTestFeedback({
+        ok: false,
+        message: 'Informe um endereço de e-mail válido antes de testar.',
+      });
+      return;
+    }
+    setTestingEmail(true);
+    setEmailTestFeedback(null);
+    try {
+      await onUpdateBotConfig({
+        emailAlertsEnabled: true,
+        emailRecipient: recipient,
+        emailOnlyTargetPrice,
+        emailWebhookUrl: emailWebhookUrl.trim(),
+      });
+      setEmailAlertsEnabled(true);
+      const res = await fetch('/api/alerts/test-email', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          recipient,
+          webhookUrl: emailWebhookUrl.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setEmailTestFeedback({
+          ok: false,
+          message: data?.error || 'Falha ao disparar e-mail de teste.',
+        });
+      } else {
+        setEmailTestFeedback({
+          ok: true,
+          message:
+            data?.message ||
+            `Alerta por e-mail processado para ${recipient} (${data?.provider || 'servidor'}).`,
+        });
+      }
+    } catch {
+      setEmailTestFeedback({
+        ok: false,
+        message: 'Erro de comunicação ao testar alerta por e-mail.',
+      });
+    } finally {
+      setTestingEmail(false);
     }
   };
 
@@ -421,7 +612,11 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
         </button>
       </div>
 
+      <BotSyncStatusMonitor />
+
       <WhatsAppConnectionHealthMonitor />
+
+      <MessagePerformanceMonitor />
 
       <AdminWhatsAppDirectQrPanel
         currentGroupJid={botConfig.whatsappGroupJid || ''}
@@ -855,6 +1050,416 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                 />
               </div>
             </div>
+            </div>
+
+            {/* Custom Browser Sound Alerts for Critical Product Alerts */}
+            <div className="pt-4 border-t border-zinc-100 dark:border-zinc-800 space-y-3.5">
+              {/* Global Silent Mode Card */}
+              <div
+                className={`p-3.5 rounded-xl border transition-colors ${
+                  globalSilentMode
+                    ? 'border-amber-500/80 dark:border-yellow-400/70 bg-amber-50/80 dark:bg-yellow-400/10'
+                    : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#0B0C10]'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-zinc-950 dark:text-white flex items-center gap-1.5">
+                      {globalSilentMode ? (
+                        <VolumeX className="w-4 h-4 text-amber-600 dark:text-yellow-400 shrink-0" />
+                      ) : (
+                        <Volume2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      )}
+                      <span>Modo 'Silencioso' Global</span>
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-zinc-600 dark:text-zinc-400 leading-snug">
+                      Desativa todos os alertas sonoros no navegador, mas mantém as notificações Push e os alertas visuais no painel funcionando normalmente.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !globalSilentMode;
+                      setGlobalSilentMode(next);
+                      void onUpdateBotConfig({globalSilentMode: next});
+                    }}
+                    className={`min-h-[34px] px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                      globalSilentMode
+                        ? 'bg-amber-600 dark:bg-yellow-400 text-white dark:text-zinc-950'
+                        : 'border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#13141A] text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                    }`}
+                  >
+                    {globalSilentMode ? (
+                      <>
+                        <VolumeX className="w-3.5 h-3.5" />
+                        <span>Silencioso Ativo</span>
+                      </>
+                    ) : (
+                      <>
+                        <Volume2 className="w-3.5 h-3.5" />
+                        <span>Ativar Modo Silencioso</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <label className="mt-2.5 flex items-center gap-2 text-xs font-medium text-zinc-800 dark:text-zinc-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={globalSilentMode}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setGlobalSilentMode(next);
+                      void onUpdateBotConfig({globalSilentMode: next});
+                    }}
+                    className="rounded border-zinc-300 text-red-600 focus:ring-red-600"
+                  />
+                  <span>
+                    Habilitar modo 'Silencioso' global (som desligado · Push e alertas visuais ativos)
+                  </span>
+                </label>
+              </div>
+
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-semibold text-zinc-950 dark:text-white flex items-center gap-2">
+                    {soundAlertsEnabled && !globalSilentMode ? (
+                      <Volume2 className="w-4 h-4 text-amber-600 dark:text-yellow-400" />
+                    ) : (
+                      <VolumeX className="w-4 h-4 text-zinc-400" />
+                    )}
+                    Alertas Sonoros Customizados no Navegador
+                  </h2>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                    {globalSilentMode
+                      ? 'Modo Silencioso Global ativo: os sons estão silenciados, mas os alertas visuais e Push continuam ativos.'
+                      : 'Toca um alerta sonoro imediato no painel sempre que surgir um novo alerta crítico de produto (preço alvo atingido ou super desconto).'}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => playCustomAlertSound(soundAlertTone, soundAlertVolume)}
+                  className="min-h-[36px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs font-semibold text-zinc-800 dark:text-yellow-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <Volume2 className="w-3.5 h-3.5" />
+                  <span>Testar Som</span>
+                </button>
+              </div>
+
+              <label className="flex items-center gap-2.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={soundAlertsEnabled}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setSoundAlertsEnabled(next);
+                    if (next && !globalSilentMode) {
+                      playCustomAlertSound(soundAlertTone, soundAlertVolume);
+                    }
+                  }}
+                  className="rounded border-zinc-300 text-red-600 focus:ring-red-600"
+                />
+                <span>
+                  Habilitar alertas sonoros customizados quando um novo alerta crítico aparecer no painel
+                </span>
+              </label>
+
+              {soundAlertsEnabled && (
+                <div className="p-3.5 rounded-xl bg-zinc-50 dark:bg-[#0B0C10] border border-zinc-200 dark:border-zinc-800 space-y-3">
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">
+                      Timbre do Alerta Sonoro Customizado
+                    </label>
+                    <div className="grid grid-cols-1 gap-1.5">
+                      {SOUND_ALERT_TONES.map((toneOption) => {
+                        const isSelected = soundAlertTone === toneOption.id;
+                        return (
+                          <div
+                            key={toneOption.id}
+                            className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 transition-colors ${
+                              isSelected
+                                ? 'border-amber-500 dark:border-yellow-400 bg-amber-50/70 dark:bg-yellow-400/10'
+                                : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#13141A]'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSoundAlertTone(toneOption.id);
+                                playCustomAlertSound(toneOption.id, soundAlertVolume);
+                              }}
+                              className="flex-1 text-left min-w-0"
+                            >
+                              <p className="text-xs font-semibold text-zinc-950 dark:text-white truncate">
+                                {toneOption.label}
+                              </p>
+                              <p className="text-[11px] text-zinc-500 dark:text-zinc-400 line-clamp-1">
+                                {toneOption.description}
+                              </p>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSoundAlertTone(toneOption.id);
+                                playCustomAlertSound(toneOption.id, soundAlertVolume);
+                              }}
+                              className="min-h-[30px] px-2.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-[11px] font-semibold text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 shrink-0"
+                            >
+                              Ouvir
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                    <div>
+                      <div className="flex items-center justify-between text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                        <span>Volume do Alerta</span>
+                        <span className="font-mono-num font-bold text-amber-700 dark:text-yellow-400">
+                          {soundAlertVolume}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={10}
+                        max={100}
+                        step={5}
+                        value={soundAlertVolume}
+                        onChange={(e) => setSoundAlertVolume(Number(e.target.value))}
+                        className="w-full accent-red-600 dark:accent-yellow-400 cursor-pointer"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                        Desconto crítico mínimo (%)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={90}
+                        value={soundAlertMinDiscount}
+                        onChange={(e) => setSoundAlertMinDiscount(e.target.value)}
+                        className="w-full min-h-[36px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#13141A] text-xs font-mono-num text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
+                      />
+                    </div>
+                  </div>
+
+                  <label className="flex items-center gap-2 text-[11px] text-zinc-600 dark:text-zinc-400 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={soundAlertCriticalOnly}
+                      onChange={(e) => setSoundAlertCriticalOnly(e.target.checked)}
+                      className="rounded border-zinc-300 text-red-600 focus:ring-red-600"
+                    />
+                    <span>
+                      Tocar somente em alertas críticos (preço ≤ alvo máximo ou desconto ≥ {soundAlertMinDiscount || 10}%)
+                    </span>
+                  </label>
+                </div>
+              )}
+            </div>
+
+            {/* Email Alerts for Target Price (Background Server Notification when Browser is Closed) */}
+            <div className="pt-4 border-t border-zinc-100 dark:border-zinc-800 space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <label className="flex items-center gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={emailAlertsEnabled}
+                    onChange={async (e) => {
+                      const nextVal = e.target.checked;
+                      setEmailAlertsEnabled(nextVal);
+                      await onUpdateBotConfig({
+                        emailAlertsEnabled: nextVal,
+                        emailRecipient: emailRecipient.trim(),
+                        emailOnlyTargetPrice,
+                        emailWebhookUrl: emailWebhookUrl.trim(),
+                      });
+                    }}
+                    className="rounded border-zinc-300 text-red-600 focus:ring-red-600"
+                  />
+                  <div>
+                    <span className="text-xs font-semibold text-zinc-900 dark:text-white flex items-center gap-1.5">
+                      <Mail className="w-3.5 h-3.5 text-amber-600 dark:text-yellow-400" />
+                      Alertas por E-mail (Produtos no Preço Alvo)
+                    </span>
+                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                      Disparado diretamente pelo servidor em background quando um produto atingir o preço alvo, mesmo com o navegador fechado.
+                    </p>
+                  </div>
+                </label>
+
+                <button
+                  type="button"
+                  disabled={testingEmail}
+                  onClick={handleTestEmailAlert}
+                  className="min-h-[32px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 text-xs font-semibold text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+                >
+                  <Mail className="w-3.5 h-3.5 text-amber-600 dark:text-yellow-400" />
+                  <span>{testingEmail ? 'Enviando...' : 'Testar E-mail'}</span>
+                </button>
+              </div>
+
+              {emailAlertsEnabled && (
+                <div className="p-3.5 rounded-xl bg-zinc-50/80 dark:bg-zinc-900/50 border border-zinc-200/80 dark:border-zinc-800 space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                        E-mail destinatário
+                      </label>
+                      <input
+                        type="email"
+                        placeholder="seuemail@exemplo.com"
+                        value={emailRecipient}
+                        onChange={(e) => setEmailRecipient(e.target.value)}
+                        className="w-full min-h-[36px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#13141A] text-xs text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                        Webhook de E-mail (Make / n8n / Zapier — opcional)
+                      </label>
+                      <input
+                        type="url"
+                        placeholder="https://hook.us1.make.com/..."
+                        value={emailWebhookUrl}
+                        onChange={(e) => setEmailWebhookUrl(e.target.value)}
+                        className="w-full min-h-[36px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#13141A] text-xs text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
+                      />
+                    </div>
+                  </div>
+
+                  <label className="flex items-center gap-2 text-[11px] text-zinc-600 dark:text-zinc-400 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={emailOnlyTargetPrice}
+                      onChange={(e) => setEmailOnlyTargetPrice(e.target.checked)}
+                      className="rounded border-zinc-300 text-red-600 focus:ring-red-600"
+                    />
+                    <span>
+                      Notificar por e-mail exclusivamente quando o produto atingir ou ficar abaixo do Preço Alvo configurado
+                    </span>
+                  </label>
+
+                  {botConfig.lastEmailSentAt && (
+                    <div className="text-[11px] text-zinc-500 dark:text-zinc-400 flex items-center justify-between pt-1 border-t border-zinc-200/60 dark:border-zinc-800">
+                      <span>
+                        Último disparo:{' '}
+                        <strong className="text-zinc-700 dark:text-zinc-200">
+                          {new Date(botConfig.lastEmailSentAt).toLocaleTimeString('pt-BR')}
+                        </strong>
+                      </span>
+                      <span className="font-mono-num text-[10px] px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+                        {botConfig.lastEmailStatus === 'sent' ? 'Entregue' : 'Processado em Background'}
+                      </span>
+                    </div>
+                  )}
+
+                  {emailTestFeedback && (
+                    <div
+                      className={`text-[11px] px-3 py-2 rounded-lg border ${
+                        emailTestFeedback.ok
+                          ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-red-500/10 border-red-500/30 text-red-700 dark:text-red-300'
+                      }`}
+                    >
+                      {emailTestFeedback.message}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Diagnostic Logs Retention & Automatic Server Cleanup */}
+            <div className="pt-4 border-t border-zinc-100 dark:border-zinc-800 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div>
+                  <span className="text-xs font-semibold text-zinc-900 dark:text-white flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-yellow-400" />
+                    Retenção de Logs de Diagnóstico (Limpeza Automática)
+                  </span>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                    Define o tempo máximo de retenção dos logs no servidor e no painel, descartando registros antigos automaticamente para preservar memória e armazenamento.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={cleaningLogsNow}
+                  onClick={() => void handleRunLogCleanupNow()}
+                  className="min-h-[32px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 text-xs font-semibold text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+                >
+                  <RotateCcw className={`w-3.5 h-3.5 text-amber-600 dark:text-yellow-400 ${cleaningLogsNow ? 'animate-spin' : ''}`} />
+                  <span>{cleaningLogsNow ? 'Limpando...' : 'Limpar Expirados Agora'}</span>
+                </button>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-zinc-50/80 dark:bg-zinc-900/50 border border-zinc-200/80 dark:border-zinc-800 space-y-3">
+                <div>
+                  <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">
+                    Tempo máximo de retenção dos logs
+                  </label>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {[
+                      {hours: 12, label: '12 horas'},
+                      {hours: 24, label: '24 horas (1 dia)'},
+                      {hours: 48, label: '48 horas (2 dias)'},
+                      {hours: 168, label: '7 dias (168h)'},
+                    ].map((opt) => {
+                      const active = diagnosticLogRetentionHours === opt.hours;
+                      return (
+                        <button
+                          key={opt.hours}
+                          type="button"
+                          onClick={async () => {
+                            setDiagnosticLogRetentionHours(opt.hours);
+                            await onUpdateBotConfig({
+                              diagnosticLogRetentionHours: opt.hours,
+                            });
+                            await handleRunLogCleanupNow(opt.hours);
+                          }}
+                          className={`min-h-[36px] px-3 rounded-xl text-xs font-semibold border transition-colors ${
+                            active
+                              ? 'bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 border-zinc-950 dark:border-yellow-400'
+                              : 'bg-white dark:bg-[#13141A] text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-zinc-400 pt-1 border-t border-zinc-200/60 dark:border-zinc-800">
+                  <span>
+                    Varredura automática no servidor:{' '}
+                    <strong className="text-zinc-700 dark:text-zinc-200">A cada 5 minutos</strong>
+                  </span>
+                  <span>
+                    {botConfig.lastDiagnosticCleanupAt
+                      ? `Última limpeza: ${new Date(botConfig.lastDiagnosticCleanupAt).toLocaleTimeString('pt-BR')} (${botConfig.lastDiagnosticPrunedCount || 0} removidos)`
+                      : 'Limpeza automática ativa'}
+                  </span>
+                </div>
+
+                {cleanupFeedback && (
+                  <div
+                    className={`text-[11px] px-3 py-2 rounded-lg border ${
+                      cleanupFeedback.ok
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-red-500/10 border-red-500/30 text-red-700 dark:text-red-300'
+                    }`}
+                  >
+                    {cleanupFeedback.message}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
