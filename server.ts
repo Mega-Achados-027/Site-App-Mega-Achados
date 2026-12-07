@@ -13487,6 +13487,417 @@ async function startServer() {
     }
   });
 
+  // --- Admin Manual Product Link Converter & Group Deal Publisher ---
+
+  app.post('/api/admin/manual-deal/inspect', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+
+    const rawInput = String(req.body?.url || req.body?.rawInput || '').trim();
+    if (!rawInput) {
+      res.status(400).json({error: 'Cole o link do produto que você encontrou.'});
+      return;
+    }
+
+    // Extract first URL from pasted text or prepend https:// if needed
+    const urlMatch = rawInput.match(/https?:\/\/[^\s<>"'\])]+/i);
+    const candidateUrl = urlMatch
+      ? urlMatch[0].replace(/[.,;:!?)]+$/, '')
+      : /^https?:\/\//i.test(rawInput)
+        ? rawInput
+        : `https://${rawInput}`;
+
+    if (!parseSafePublicHttpUrl(candidateUrl)) {
+      res.status(400).json({
+        error: 'Informe uma URL válida de produto (Amazon, Mercado Livre, Shopee, KaBuM ou Magalu).',
+      });
+      return;
+    }
+
+    try {
+      const unwrappedUrl = await unwrapPromoShortlinkUrl(candidateUrl);
+      const normalizedResolved = normalizeKnownAffiliatePath(unwrappedUrl);
+
+      let meta: Awaited<ReturnType<typeof extractProductMetadataFromAnyUrl>> | null = null;
+      try {
+        meta = await extractProductMetadataFromAnyUrl(normalizedResolved);
+      } catch {
+        // Fallback if page blocks scraping: still convert the URL to affiliate!
+      }
+
+      const finalProductUrl = normalizeKnownAffiliatePath(meta?.finalUrl || normalizedResolved);
+      let resolvedHost = '';
+      try {
+        resolvedHost = new URL(finalProductUrl).hostname.toLowerCase();
+      } catch {
+        res.status(400).json({error: 'Não foi possível identificar o endereço da loja neste link.'});
+        return;
+      }
+
+      const matchedStore =
+        matchConfiguredStore(
+          state.stores,
+          meta?.sourceDomain || resolvedHost,
+          meta?.sourceStoreName || resolvedHost,
+        ) ||
+        state.stores.find((s) =>
+          resolvedHost.includes(s.domain.toLowerCase().replace(/^www\./, '')),
+        ) ||
+        null;
+
+      const cleanProductUrl = matchedStore
+        ? stripCompetitorAffiliateParams(finalProductUrl, matchedStore)
+        : finalProductUrl;
+
+      const isMlStore =
+        matchedStore?.id === 'mercadolivre' ||
+        resolvedHost.includes('mercadolivre.') ||
+        resolvedHost.includes('mercadolibre.') ||
+        resolvedHost === 'meli.la';
+
+      let affiliateUrl = matchedStore
+        ? buildAffiliateUrl(cleanProductUrl, matchedStore)
+        : cleanProductUrl;
+      let usedMlOfficialShortlink = isOfficialMlShortUrl(affiliateUrl);
+      let mlWarning: string | undefined;
+
+      if (isMlStore) {
+        const cachedShort = getCachedMlShortUrl(cleanProductUrl);
+        if (cachedShort) {
+          affiliateUrl = cachedShort;
+          usedMlOfficialShortlink = true;
+        } else if (isMlSessionConnected()) {
+          try {
+            let gen = await generateMlAffiliateLinkWithSession(cleanProductUrl);
+            if (!gen.ok || !gen.shortUrl) {
+              gen = await generateMlAffiliateLinkWithSession(cleanProductUrl, {bypassCache: true});
+            }
+            if (gen.ok && gen.shortUrl) {
+              affiliateUrl = gen.shortUrl;
+              usedMlOfficialShortlink = true;
+            } else if (gen.error) {
+              mlWarning = gen.error;
+            }
+          } catch {
+            mlWarning =
+              'Não foi possível gerar o link curto meli.la agora. Verifique o Gerador Oficial do Mercado Livre na aba Afiliados.';
+          }
+        } else {
+          mlWarning =
+            'Gerador Oficial Mercado Livre (meli.la) desconectado. Conecte seu cURL na aba "Afiliados" para gerar o link com prefixo meli.la.';
+        }
+      }
+
+      const extractedPrice =
+        meta?.extractedPrice && Number.isFinite(meta.extractedPrice) && meta.extractedPrice > 0
+          ? Math.round(meta.extractedPrice * 100) / 100
+          : null;
+      const suggestedOldPrice =
+        extractedPrice && extractedPrice > 0
+          ? Math.round(extractedPrice * 1.22 * 100) / 100
+          : null;
+      const defaultInstallments =
+        extractedPrice && extractedPrice > 0
+          ? `${matchedStore?.installmentsInfo || '10x sem juros'} de R$ ${(extractedPrice / 10).toFixed(2).replace('.', ',')}`
+          : matchedStore?.installmentsInfo || '10x sem juros';
+
+      const productName =
+        meta?.title && !/^produto de /i.test(meta.title) ? meta.title : '';
+      const storeId = matchedStore?.id || (isMlStore ? 'mercadolivre' : state.stores[0]?.id || 'amazon');
+      const storeName =
+        matchedStore?.name ||
+        meta?.sourceStoreName ||
+        (isMlStore ? 'Mercado Livre' : 'Loja Oficial');
+
+      res.json({
+        ok: true,
+        rawUrl: cleanProductUrl,
+        affiliateUrl,
+        storeId,
+        storeName,
+        productName,
+        brand: meta?.brand || (productName ? productName.split(/\s+/)[0] : 'Oferta'),
+        imageUrl: meta?.imageUrl || '',
+        announcedPrice: extractedPrice,
+        referencePrice: suggestedOldPrice,
+        installments: defaultInstallments,
+        shipping: matchedStore?.defaultShipping || 'Entrega Rápida',
+        usedMlOfficialShortlink,
+        mlSessionConnected: isMlSessionConnected(),
+        mlWarning,
+        template: state.botConfig.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE,
+        groupName: state.botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027',
+      });
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? `Erro ao analisar link: ${err.message}`
+            : 'Não foi possível analisar este link agora.',
+      });
+    }
+  });
+
+  app.post('/api/admin/manual-deal/publish', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+
+    const body = req.body || {};
+    const rawUrlInput = String(body.rawUrl || body.url || '').trim();
+    const productName = String(body.productName || '').trim().slice(0, 220);
+    const storeIdInput = String(body.storeId || '').trim();
+    const announcedPrice = Math.round(Number(body.announcedPrice) * 100) / 100;
+    const rawRefPrice = Number(body.referencePrice);
+    const referencePrice =
+      Number.isFinite(rawRefPrice) && rawRefPrice > announcedPrice
+        ? Math.round(rawRefPrice * 100) / 100
+        : announcedPrice;
+    const installments = String(body.installments || '').trim().slice(0, 100);
+    const couponCode = String(body.couponCode || '').trim().slice(0, 50);
+    const imageUrl = String(body.imageUrl || '').trim().slice(0, 1500);
+    const category = String(body.category || 'Ofertas').trim().slice(0, 60) || 'Ofertas';
+    const customMessage =
+      typeof body.customMessage === 'string' ? body.customMessage.trim().slice(0, 3500) : '';
+    const dispatchMode: 'send_now' | 'enqueue' | 'feed_only' =
+      body.dispatchMode === 'enqueue'
+        ? 'enqueue'
+        : body.dispatchMode === 'feed_only'
+          ? 'feed_only'
+          : 'send_now';
+    const publishToSiteFeed = body.publishToSiteFeed !== false;
+
+    if (!rawUrlInput || !parseSafePublicHttpUrl(rawUrlInput)) {
+      res.status(400).json({error: 'Informe um link válido do produto.'});
+      return;
+    }
+    if (!productName || productName.length < 3) {
+      res.status(400).json({error: 'Informe o nome do produto para montar a postagem.'});
+      return;
+    }
+    if (!Number.isFinite(announcedPrice) || announcedPrice <= 0) {
+      res.status(400).json({error: 'Informe o valor da oferta (Por R$).'});
+      return;
+    }
+
+    const matchedStore =
+      state.stores.find((s) => s.id === storeIdInput) ||
+      matchConfiguredStore(state.stores, new URL(rawUrlInput).hostname) ||
+      state.stores[0];
+
+    const cleanProductUrl = matchedStore
+      ? stripCompetitorAffiliateParams(rawUrlInput, matchedStore)
+      : rawUrlInput;
+
+    let affiliateUrl =
+      typeof body.affiliateUrl === 'string' && parseSafePublicHttpUrl(body.affiliateUrl.trim())
+        ? body.affiliateUrl.trim()
+        : matchedStore
+          ? buildAffiliateUrl(cleanProductUrl, matchedStore)
+          : cleanProductUrl;
+
+    const isMlStore =
+      matchedStore?.id === 'mercadolivre' ||
+      cleanProductUrl.toLowerCase().includes('mercadolivre.com') ||
+      cleanProductUrl.toLowerCase().includes('mercadolibre.com');
+
+    if (isMlStore && !isOfficialMlShortUrl(affiliateUrl)) {
+      const cachedShort = getCachedMlShortUrl(cleanProductUrl);
+      if (cachedShort) {
+        affiliateUrl = cachedShort;
+      } else if (isMlSessionConnected()) {
+        try {
+          const gen = await generateMlAffiliateLinkWithSession(cleanProductUrl, {
+            bypassCache: true,
+          });
+          if (gen.ok && gen.shortUrl) {
+            affiliateUrl = gen.shortUrl;
+          }
+        } catch {
+          // Handled below
+        }
+      }
+
+      if (dispatchMode !== 'feed_only' && !isOfficialMlShortUrl(affiliateUrl)) {
+        res.status(400).json({
+          error:
+            'Este produto é do Mercado Livre, mas o link curto oficial (https://meli.la/...) ainda não foi gerado. Verifique a conexão do Gerador Oficial Mercado Livre na aba "Afiliados" antes de disparar no grupo.',
+        });
+        return;
+      }
+    }
+
+    const discountPercent =
+      referencePrice > announcedPrice
+        ? Math.max(1, Math.round(((referencePrice - announcedPrice) / referencePrice) * 100))
+        : 0;
+
+    const nowIso = new Date().toISOString();
+    const dealId = `deal-manual-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const deal: AnnouncedDeal = {
+      id: dealId,
+      productId: `manual-${Date.now()}`,
+      productName,
+      category,
+      brand: productName.split(/\s+/)[0] || 'Oferta',
+      imageUrl:
+        imageUrl ||
+        'https://images.unsplash.com/photo-1607082348824-0a96f2a4b9da?auto=format&fit=crop&w=600&q=80',
+      storeId: matchedStore?.id || 'mercadolivre',
+      storeName: String(body.storeName || matchedStore?.name || 'Loja Oficial').trim(),
+      announcedPrice,
+      referencePrice,
+      announcedDiscountPercent: discountPercent,
+      installments: installments || '',
+      shipping: matchedStore?.defaultShipping || 'Entrega Rápida',
+      rawUrl: cleanProductUrl,
+      affiliateUrl,
+      verifiedByManualSearch: true,
+      isLiveDiscovered: true,
+      couponCode: couponCode || undefined,
+      couponLabel: couponCode ? 'Cupom informado pelo admin' : undefined,
+      announcedAt: nowIso,
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      lastVerifiedAt: nowIso,
+    };
+
+    if (publishToSiteFeed) {
+      state.announcedDeals = [deal, ...state.announcedDeals].slice(0, 40);
+      const synced = syncDealsIntoRadarProducts(
+        state.products,
+        state.announcedDeals,
+        state.stores,
+      );
+      state.products = synced.products;
+      saveState(state);
+      broadcast('announcedDeals:synced', state.announcedDeals);
+      broadcast('products:synced', state.products);
+    }
+
+    const groupName = (state.botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027').trim();
+    const formattedMessage = customMessage || buildGroupDealMessage(deal, groupName);
+
+    if (dispatchMode === 'feed_only') {
+      res.json({
+        ok: true,
+        deal,
+        formattedMessage,
+        sentToGroup: false,
+        queuedInGroup: false,
+        detail: 'Oferta publicada na vitrine do site com seu link de afiliado!',
+      });
+      return;
+    }
+
+    if (dispatchMode === 'enqueue') {
+      const entries = await forwardDealsToWhatsappGroup([deal], {force: true});
+      res.json({
+        ok: true,
+        deal,
+        formattedMessage,
+        sentToGroup: false,
+        queuedInGroup: entries.length > 0,
+        entry: entries[0] || null,
+        detail: `Oferta adicionada na fila anti-banimento do grupo "${groupName}"!`,
+      });
+      return;
+    }
+
+    // dispatchMode === 'send_now': Post immediately to the WhatsApp group with the exact template & product photo
+    const groupJid = String(state.botConfig.whatsappGroupJid || '').trim();
+    const groupInviteUrl = String(state.botConfig.whatsappGroupInviteUrl || '').trim();
+    const senderPhone = String(state.botConfig.whatsappPhone || '').trim();
+    const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
+    const hasDirectQrReady = canAutoHealWhatsappDirect() && Boolean(groupJid);
+
+    const {message: messageWithGreeting, periodKeyToCommit} =
+      applyFirstPeriodGreeting(formattedMessage);
+
+    let status: GroupForwardEntry['status'] = 'ready_for_group';
+    let lastAttemptDetail =
+      'Oferta pronta na fila do grupo (conecte o WhatsApp via QR Code ou selecione o grupo para envio direto)';
+
+    if (hasDirectQrReady) {
+      const directRes = await sendWhatsappDirectToGroup(groupJid, messageWithGreeting, {
+        imageUrl: imageUrl || undefined,
+      });
+      if (directRes.ok) {
+        status = 'webhook_sent';
+        lastAttemptDetail = directRes.detail;
+        commitPeriodGreetingSent(periodKeyToCommit);
+      } else {
+        lastAttemptDetail = directRes.detail;
+      }
+    } else if (parsedWebhook) {
+      try {
+        const resp = await fetch(parsedWebhook.toString(), {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          signal: AbortSignal.timeout(8000),
+          body: JSON.stringify({
+            event: 'megaachados027.group_deal_forward',
+            targetType: 'group',
+            senderPhone,
+            groupName,
+            groupJid,
+            groupInviteUrl,
+            deal,
+            message: messageWithGreeting,
+            timestamp: nowIso,
+          }),
+        });
+        if (resp.ok) {
+          status = 'webhook_sent';
+          lastAttemptDetail = `Enviado automaticamente ao grupo via Webhook (HTTP ${resp.status})`;
+          commitPeriodGreetingSent(periodKeyToCommit);
+        } else {
+          lastAttemptDetail = `Webhook retornou HTTP ${resp.status}`;
+        }
+      } catch (err) {
+        lastAttemptDetail =
+          err instanceof Error ? `Erro no Webhook: ${err.message}` : 'Erro ao conectar no Webhook';
+      }
+    }
+
+    const entry: GroupForwardEntry = {
+      id: `grp-manual-${Date.now()}`,
+      dealId: deal.id,
+      productName: deal.productName,
+      storeName: deal.storeName,
+      price: deal.announcedPrice,
+      referencePrice: deal.referencePrice,
+      discountPercent: deal.announcedDiscountPercent,
+      couponCode: deal.couponCode,
+      affiliateUrl: deal.affiliateUrl,
+      groupName,
+      message: messageWithGreeting,
+      status,
+      createdAt: nowIso,
+      lastAttemptDetail,
+    };
+
+    const currentLog = Array.isArray(state.groupForwardLog) ? state.groupForwardLog : [];
+    state.groupForwardLog = [entry, ...currentLog].slice(0, 60);
+    saveState(state);
+    broadcast('groupForwardLog:synced', state.groupForwardLog);
+
+    res.json({
+      ok: true,
+      deal,
+      formattedMessage: messageWithGreeting,
+      sentToGroup: status === 'webhook_sent',
+      queuedInGroup: false,
+      entry,
+      detail:
+        status === 'webhook_sent'
+          ? `Oferta enviada agora mesmo para o grupo "${groupName}" com seu link de afiliado!`
+          : lastAttemptDetail,
+    });
+  });
+
   // --- Direct Built-in WhatsApp QR Code Connection (No Webhook Required · Admin Only) ---
 
   app.get('/api/admin/whatsapp-direct/status', async (req, res) => {

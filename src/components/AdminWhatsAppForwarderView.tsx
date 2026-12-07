@@ -43,6 +43,7 @@ import {WhatsAppConnectionHealthMonitor} from './WhatsAppConnectionHealthMonitor
 import {AdminWhatsAppGroupMirrorPanel} from './AdminWhatsAppGroupMirrorPanel.tsx';
 import {AdminWhatsAppChannelMirrorPanel} from './AdminWhatsAppChannelMirrorPanel.tsx';
 import {WhatsAppWebhookTutorialPanel} from './WhatsAppWebhookTutorialPanel.tsx';
+import {AdminManualDealPublisherPanel} from './AdminManualDealPublisherPanel.tsx';
 
 interface AdminWhatsAppForwarderViewProps {
   botConfig: BotConfig;
@@ -572,6 +573,13 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
           });
           setAutoForwardAllDealsToGroup(true);
         }}
+      />
+
+      {/* Manual Deal Link Converter & Group Publisher (Same Bot Template Formatting) */}
+      <AdminManualDealPublisherPanel
+        whatsappTemplate={botConfig.whatsappTemplate}
+        whatsappGroupName={currentGroupName}
+        defaultExpanded={true}
       />
 
       {/* Promo Group Mirror / Cloner with Automatic Affiliate Link Conversion */}

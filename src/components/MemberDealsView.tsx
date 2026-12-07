@@ -32,6 +32,7 @@ import {buildAffiliateUrl, isShortAffiliateUrl} from '../utils/affiliate.ts';
 import {formatBRL, formatRelativeTime} from '../utils/format.ts';
 import {evaluateSearchQueryMatch} from '../utils/productMatcher.ts';
 import {ProductImage} from './ProductImage.tsx';
+import {AdminManualDealPublisherPanel} from './AdminManualDealPublisherPanel.tsx';
 
 interface MemberDealsViewProps {
   announcedDeals: AnnouncedDeal[];
@@ -540,6 +541,13 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
           )}
         </div>
       </form>
+
+      {/* Admin Quick Manual Link Converter & Group Deal Publisher */}
+      <AdminManualDealPublisherPanel
+        stores={stores}
+        whatsappGroupName={officialGroupName}
+        defaultExpanded={false}
+      />
 
       {searchFeedback && (
         <div
