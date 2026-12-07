@@ -141,7 +141,7 @@ export default defineConfig(() => {
               },
               {
                 name: 'vendor-ui',
-                test: /node_modules[\\/](lucide-react|motion|framer-motion)[\\/]/,
+                test: /node_modules[\\/]lucide-react[\\/]/,
                 priority: 30,
               },
               {

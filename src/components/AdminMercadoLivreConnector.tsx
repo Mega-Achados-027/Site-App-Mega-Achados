@@ -94,6 +94,24 @@ export const AdminMercadoLivreConnector: React.FC = () => {
     void loadStatus();
   }, [loadStatus]);
 
+  useEffect(() => {
+    if (!isAdmin || !status?.connected) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const headers = await getAdminAuthHeaders();
+        if (!cancelled && headers.Authorization) {
+          await saveMlSessionToCloud(headers);
+        }
+      } catch {
+        // Ignore transient cloud backup error
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, status?.connected, getAdminAuthHeaders]);
+
   if (!isAdmin) {
     return null;
   }

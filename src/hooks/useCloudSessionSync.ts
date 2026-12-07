@@ -171,6 +171,12 @@ export function useCloudSessionSync() {
               const restoredMl = await restoreMlSessionFromCloud(headers);
               if (!cancelled && (restoredMl.restored || !restoredMl.error)) {
                 lastMlRestoredBootIdRef.current = currentBootId;
+                if (restoredMl.restored) {
+                  void fetch('/api/admin/mercadolivre-session/sync-deals', {
+                    method: 'POST',
+                    headers,
+                  }).catch(() => {});
+                }
               }
             } else if (mlStatus.connected && backedUpMlBootIdRef.current !== currentBootId) {
               const saved = await saveMlSessionToCloud(headers);

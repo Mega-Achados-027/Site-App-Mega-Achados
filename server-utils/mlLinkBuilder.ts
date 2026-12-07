@@ -298,6 +298,42 @@ export function normalizeAndValidateMlProductUrl(input: string): string | null {
     // Never generate a shortlink wrapping another affiliate's /social/<username> page
     if (parsed.pathname.toLowerCase().startsWith('/social/')) return null;
     parsed.protocol = 'https:';
+    parsed.hash = '';
+
+    // Keep official shortlinks untouched
+    if (isOfficialMlShortUrl(parsed.toString())) {
+      return parsed.toString();
+    }
+
+    // For direct product pages (/p/MLB12345 or /MLB-12345...), strip query params (?matt_word=..., ?pdp_filters=...)
+    // because Mercado Livre's Link Builder createLink API rejects or fails on URLs that already contain matt_word/matt_tool
+    const pCatalogMatch = parsed.pathname.match(/^(\/.*?\/p\/MLB\d+|\/p\/MLB\d+)(?:\/.*)?$/i);
+    if (pCatalogMatch?.[1]) {
+      parsed.pathname = pCatalogMatch[1].replace(/\/p\/(mlb\d+)$/i, (_, code: string) => `/p/${code.toUpperCase()}`);
+      parsed.search = '';
+      return parsed.toString();
+    }
+
+    if (/\/MLB-?\d{6,}/i.test(parsed.pathname)) {
+      parsed.search = '';
+      return parsed.toString();
+    }
+
+    // For other valid ML pages, strip affiliate/tracking parameters before sending to Link Builder
+    const keysToRemove: string[] = [];
+    parsed.searchParams.forEach((_, key) => {
+      if (
+        /^(?:matt_|forceinapp$|ref$|reco_|c_id$|c_uid$|polycard_client$|tracking_id$|deal_print_id$|promotion_type$|pdp_filters$|searchvariation$|position$|search_layout$|type$|wid$|sid$|utm_|fbclid$|gclid$)/i.test(
+          key,
+        )
+      ) {
+        keysToRemove.push(key);
+      }
+    });
+    for (const k of keysToRemove) {
+      parsed.searchParams.delete(k);
+    }
+
     return parsed.toString();
   } catch {
     return null;
@@ -536,8 +572,11 @@ function findShortUrlInJson(obj: unknown, depth = 0): {shortUrl: string | null; 
   return {shortUrl: null, longUrl: null};
 }
 
-async function tryFetchCsrfTokenFromLinkBuilder(session: MlSessionRecord): Promise<string> {
-  if (session.csrfToken) return session.csrfToken;
+async function tryFetchCsrfTokenFromLinkBuilder(
+  session: MlSessionRecord,
+  forceRefresh = false,
+): Promise<string> {
+  if (session.csrfToken && !forceRefresh) return session.csrfToken;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 7000);
   try {
@@ -552,7 +591,7 @@ async function tryFetchCsrfTokenFromLinkBuilder(session: MlSessionRecord): Promi
         'accept-language': 'pt-BR,pt;q=0.9,en-US;q=0.8',
       },
     });
-    if (!res.ok) return '';
+    if (!res.ok) return session.csrfToken || '';
     const html = await res.text();
     const metaMatch =
       html.match(/<meta[^>]+name=["']csrf-token["'][^>]+content=["']([^"']+)["']/i) ||
@@ -564,9 +603,9 @@ async function tryFetchCsrfTokenFromLinkBuilder(session: MlSessionRecord): Promi
       persistSessionIfKeyAvailable();
       return session.csrfToken;
     }
-    return '';
+    return session.csrfToken || '';
   } catch {
-    return '';
+    return session.csrfToken || '';
   } finally {
     clearTimeout(timeout);
   }
@@ -626,21 +665,25 @@ export async function generateMlAffiliateLinkWithSession(
     };
   }
 
-  const csrfToken = await tryFetchCsrfTokenFromLinkBuilder(session);
+  let csrfToken = await tryFetchCsrfTokenFromLinkBuilder(session);
+  let refreshedCsrfOnce = false;
 
-  const commonHeaders: Record<string, string> = {
-    accept: 'application/json, text/plain, */*',
-    'accept-language': 'pt-BR,pt;q=0.9,en-US;q=0.8',
-    'content-type': 'application/json',
-    'x-requested-with': 'XMLHttpRequest',
-    origin: 'https://www.mercadolivre.com.br',
-    referer: 'https://www.mercadolivre.com.br/afiliados/linkbuilder',
-    cookie: session.cookie,
-    'user-agent': session.userAgent || DEFAULT_UA,
+  const buildHeaders = (token: string): Record<string, string> => {
+    const hdrs: Record<string, string> = {
+      accept: 'application/json, text/plain, */*',
+      'accept-language': 'pt-BR,pt;q=0.9,en-US;q=0.8',
+      'content-type': 'application/json',
+      'x-requested-with': 'XMLHttpRequest',
+      origin: 'https://www.mercadolivre.com.br',
+      referer: 'https://www.mercadolivre.com.br/afiliados/linkbuilder',
+      cookie: session.cookie,
+      'user-agent': session.userAgent || DEFAULT_UA,
+    };
+    if (token) {
+      hdrs['x-csrf-token'] = token;
+    }
+    return hdrs;
   };
-  if (csrfToken) {
-    commonHeaders['x-csrf-token'] = csrfToken;
-  }
 
   const attempts: Array<{endpoint: string; body: Record<string, unknown>}> = [];
   const safeCustom = validateSafeMlApiEndpoint(session.customEndpoint);
@@ -655,8 +698,16 @@ export async function generateMlAffiliateLinkWithSession(
       body: {urls: [validatedUrl], tag: session.tag},
     },
     {
+      endpoint: 'https://www.mercadolivre.com.br/affiliate-program/api/v2/affiliates/createLink',
+      body: {url: validatedUrl, tag: session.tag},
+    },
+    {
       endpoint: 'https://www.mercadolivre.com.br/affiliate-program/api/v2/stripe/user/links',
       body: {url: validatedUrl, tag: session.tag},
+    },
+    {
+      endpoint: 'https://www.mercadolivre.com.br/affiliate-program/api/v2/stripe/user/links',
+      body: {urls: [validatedUrl], tag: session.tag},
     },
   ];
   for (const d of defaultAttempts) {
@@ -671,13 +722,28 @@ export async function generateMlAffiliateLinkWithSession(
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 9000);
     try {
-      const response = await fetch(attempt.endpoint, {
+      let response = await fetch(attempt.endpoint, {
         method: 'POST',
         redirect: 'manual',
         signal: controller.signal,
-        headers: commonHeaders,
+        headers: buildHeaders(csrfToken),
         body: JSON.stringify(attempt.body),
       });
+
+      if (response.status === 403 && !refreshedCsrfOnce) {
+        refreshedCsrfOnce = true;
+        const freshCsrf = await tryFetchCsrfTokenFromLinkBuilder(session, true);
+        if (freshCsrf && freshCsrf !== csrfToken) {
+          csrfToken = freshCsrf;
+          response = await fetch(attempt.endpoint, {
+            method: 'POST',
+            redirect: 'manual',
+            signal: controller.signal,
+            headers: buildHeaders(csrfToken),
+            body: JSON.stringify(attempt.body),
+          });
+        }
+      }
 
       if (response.status === 401 || response.status === 403) {
         lastErr =

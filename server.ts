@@ -2227,16 +2227,21 @@ async function dispatchSingleDealToWhatsappGroup(
     state.announcedDeals.find((item) => item.id === deal.id) || deal;
   if (
     effectiveDeal.storeId === 'mercadolivre' &&
-    !isOfficialMlShortUrl(effectiveDeal.affiliateUrl) &&
-    isMlSessionConnected()
+    !isOfficialMlShortUrl(effectiveDeal.affiliateUrl)
   ) {
     const sourceUrl = effectiveDeal.rawUrl || effectiveDeal.affiliateUrl;
-    const cachedShort = getCachedMlShortUrl(sourceUrl);
+    const cachedShort =
+      getCachedMlShortUrl(sourceUrl) || getCachedMlShortUrl(effectiveDeal.affiliateUrl);
     if (cachedShort) {
       effectiveDeal = {...effectiveDeal, affiliateUrl: cachedShort};
-    } else {
+    } else if (isMlSessionConnected()) {
       try {
-        const gen = await generateMlAffiliateLinkWithSession(sourceUrl);
+        let gen = await generateMlAffiliateLinkWithSession(sourceUrl);
+        if ((!gen.ok || !gen.shortUrl) && effectiveDeal.affiliateUrl !== sourceUrl) {
+          gen = await generateMlAffiliateLinkWithSession(effectiveDeal.affiliateUrl, {
+            bypassCache: true,
+          });
+        }
         if (gen.ok && gen.shortUrl) {
           effectiveDeal = {...effectiveDeal, affiliateUrl: gen.shortUrl};
         }
@@ -2256,20 +2261,27 @@ async function dispatchSingleDealToWhatsappGroup(
     }
   }
 
+  // Strictly block sending Mercado Livre deals to WhatsApp if they still lack the official meli.la / mercadolivre.com/sec shortlink prefix
+  const isUnshortenedMlDeal =
+    effectiveDeal.storeId === 'mercadolivre' &&
+    !isOfficialMlShortUrl(effectiveDeal.affiliateUrl);
+
   // Always render using the latest saved "Modelo da Mensagem WhatsApp" from botConfig
   const baseMessage = buildGroupDealMessage(effectiveDeal, groupName);
   const {message, periodKeyToCommit} = applyFirstPeriodGreeting(baseMessage);
   let status: GroupForwardEntry['status'] = 'ready_for_group';
   const hasDirectQrReady = canAutoHealWhatsappDirect() && Boolean(groupJid);
-  let lastAttemptDetail = hasDirectQrReady
-    ? undefined
-    : parsedWebhook
+  let lastAttemptDetail = isUnshortenedMlDeal
+    ? 'Aguardando prefixo oficial meli.la (verifique a conexão do Gerador Oficial Mercado Livre na aba Lojas & Afiliados)'
+    : hasDirectQrReady
       ? undefined
-      : canAutoHealWhatsappDirect()
-        ? 'WhatsApp conectado via QR Code — selecione o Grupo no painel acima para envio automático'
-        : 'Pronto na fila do grupo (conecte o WhatsApp via QR Code ou Webhook para envio automático)';
+      : parsedWebhook
+        ? undefined
+        : canAutoHealWhatsappDirect()
+          ? 'WhatsApp conectado via QR Code — selecione o Grupo no painel acima para envio automático'
+          : 'Pronto na fila do grupo (conecte o WhatsApp via QR Code ou Webhook para envio automático)';
 
-  if (hasDirectQrReady) {
+  if (!isUnshortenedMlDeal && hasDirectQrReady) {
     const directRes = await sendWhatsappDirectToGroup(groupJid, message, {
       imageUrl: effectiveDeal.imageUrl,
     });
@@ -2282,7 +2294,7 @@ async function dispatchSingleDealToWhatsappGroup(
     }
   }
 
-  if (status !== 'webhook_sent' && parsedWebhook) {
+  if (!isUnshortenedMlDeal && status !== 'webhook_sent' && parsedWebhook) {
     try {
       const resp = await fetch(parsedWebhook.toString(), {
         method: 'POST',
@@ -3504,23 +3516,31 @@ async function convertSinglePromoUrlToUserAffiliate(
     cleanDomain.includes('mercadolibre.');
 
   let convertedUrl = buildAffiliateUrl(cleanProductUrl, matchedStore);
-  let usedMlLinkBuilder = false;
+  let usedMlLinkBuilder = isOfficialMlShortUrl(convertedUrl);
 
-  if (isMlStore && isMlSessionConnected()) {
+  if (isMlStore && !usedMlLinkBuilder) {
     const cachedShort = getCachedMlShortUrl(cleanProductUrl);
     if (cachedShort) {
       convertedUrl = cachedShort;
       usedMlLinkBuilder = true;
-    } else {
+    } else if (isMlSessionConnected()) {
       try {
-        const gen = await generateMlAffiliateLinkWithSession(cleanProductUrl);
+        let gen = await generateMlAffiliateLinkWithSession(cleanProductUrl);
+        if (!gen.ok || !gen.shortUrl) {
+          gen = await generateMlAffiliateLinkWithSession(cleanProductUrl, {bypassCache: true});
+        }
         if (gen.ok && gen.shortUrl) {
           convertedUrl = gen.shortUrl;
           usedMlLinkBuilder = true;
         }
       } catch {
-        // Fallback to standard ML affiliate query params
+        // Handled below by official shortlink check
       }
+    }
+
+    // Never forward a mirrored Mercado Livre link without the official meli.la / mercadolivre.com/sec prefix
+    if (!isOfficialMlShortUrl(convertedUrl)) {
+      return null;
     }
   }
 
@@ -3895,6 +3915,46 @@ function prependWhatsappMirrorLogEntry(entry: WhatsappMirrorLogEntry) {
   broadcast('whatsappMirrorLog:synced', state.whatsappMirrorLog);
 }
 
+async function upgradeMlUrlsInTextToOfficialShortlinks(text: string): Promise<{
+  text: string;
+  hasUnconvertedMlUrl: boolean;
+}> {
+  const mlUrlRegex =
+    /https?:\/\/(?:www\.|produto\.|lista\.|ofertas\.)?mercadolivre\.com\.br\/[^\s<>"'\])]+/gi;
+  const matches = Array.from(new Set(text.match(mlUrlRegex) || []));
+  if (matches.length === 0) {
+    return {text, hasUnconvertedMlUrl: false};
+  }
+
+  let updatedText = text;
+  let hasUnconvertedMlUrl = false;
+
+  for (const rawMatch of matches) {
+    const cleanMatch = rawMatch.replace(/[.,;:!?)]+$/, '');
+    if (isOfficialMlShortUrl(cleanMatch)) continue;
+
+    let shortUrl = getCachedMlShortUrl(cleanMatch);
+    if (!shortUrl && isMlSessionConnected()) {
+      try {
+        const gen = await generateMlAffiliateLinkWithSession(cleanMatch);
+        if (gen.ok && gen.shortUrl) {
+          shortUrl = gen.shortUrl;
+        }
+      } catch {
+        // Handled below
+      }
+    }
+
+    if (shortUrl && isOfficialMlShortUrl(shortUrl)) {
+      updatedText = updatedText.split(cleanMatch).join(shortUrl);
+    } else {
+      hasUnconvertedMlUrl = true;
+    }
+  }
+
+  return {text: updatedText, hasUnconvertedMlUrl};
+}
+
 async function dispatchMirroredPromoToWhatsappGroup(opts: {
   mirrorEntryId: string;
   message: string;
@@ -3904,7 +3964,18 @@ async function dispatchMirroredPromoToWhatsappGroup(opts: {
   const groupJid = String(state.botConfig.whatsappGroupJid || '').trim();
   const groupName = (state.botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027').trim();
   const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
-  const {message: messageToSend, periodKeyToCommit} = applyFirstPeriodGreeting(opts.message);
+
+  const upgraded = await upgradeMlUrlsInTextToOfficialShortlinks(opts.message);
+  if (upgraded.hasUnconvertedMlUrl) {
+    updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
+      status: 'failed',
+      detail:
+        'Bloqueado: link do Mercado Livre sem prefixo oficial meli.la (verifique a conexão do Gerador Oficial Mercado Livre na aba Lojas & Afiliados)',
+    });
+    return false;
+  }
+
+  const {message: messageToSend, periodKeyToCommit} = applyFirstPeriodGreeting(upgraded.text);
 
   if (canAutoHealWhatsappDirect() && groupJid) {
     const directRes = await sendWhatsappDirectToGroup(groupJid, messageToSend, {
@@ -10151,6 +10222,20 @@ function refreshAffiliateLinksForStore(store: StoreConfig) {
       affiliateUrl: buildAffiliateUrl(deal.rawUrl, store),
     };
   });
+
+  if (Array.isArray(state.groupForwardLog) && state.groupForwardLog.length > 0) {
+    const dealById = new Map(state.announcedDeals.map((d) => [d.id, d]));
+    const groupName = (state.botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027').trim();
+    state.groupForwardLog = state.groupForwardLog.map((entry) => {
+      const matchedDeal = dealById.get(entry.dealId);
+      if (!matchedDeal || matchedDeal.storeId !== store.id) return entry;
+      return {
+        ...entry,
+        affiliateUrl: matchedDeal.affiliateUrl,
+        message: buildGroupDealMessage(matchedDeal, groupName),
+      };
+    });
+  }
 }
 
 interface StoredLocalSavedDeal {
@@ -12275,6 +12360,37 @@ async function startServer() {
       refreshAffiliateLinksForStore(mlStore);
       saveState(state);
       broadcast('state:synced', getPublicStatePayload());
+
+      // Re-queue any Mercado Livre deals in groupForwardLog that were waiting for the official meli.la shortlink
+      const dealById = new Map(state.announcedDeals.map((d) => [d.id, d]));
+      let requeuedAny = false;
+      for (const entry of state.groupForwardLog || []) {
+        if (entry.status !== 'ready_for_group') continue;
+        const deal = dealById.get(entry.dealId);
+        if (
+          deal &&
+          deal.storeId === 'mercadolivre' &&
+          isOfficialMlShortUrl(deal.affiliateUrl) &&
+          !whatsappGroupQueueIds.has(deal.id)
+        ) {
+          whatsappGroupQueueIds.add(deal.id);
+          whatsappGroupQueue.push({
+            kind: 'deal',
+            queueKey: deal.id,
+            deal,
+            entryId: entry.id,
+          });
+          requeuedAny = true;
+        }
+      }
+      if (requeuedAny) {
+        whatsappQueueStatus = {
+          ...whatsappQueueStatus,
+          pendingCount: whatsappGroupQueue.length,
+        };
+        broadcastWhatsappQueueStatus();
+        void runWhatsappGroupQueueWorker();
+      }
     }
 
     return {convertedCount, totalChecked};
