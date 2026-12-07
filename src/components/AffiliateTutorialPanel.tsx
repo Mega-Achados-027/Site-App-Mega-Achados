@@ -298,7 +298,7 @@ export const AffiliateTutorialPanel: React.FC<AffiliateTutorialPanelProps> = ({
 
               <ol className="space-y-2.5 text-xs sm:text-sm text-zinc-700 dark:text-zinc-300 leading-relaxed">
                 {activeGuide.steps.map((step, index) => (
-                  <li key={index} className="flex items-start gap-2.5">
+                  <li key={`${activeGuide.id}-step-${index}`} className="flex items-start gap-2.5">
                     <span className="font-mono-num font-bold text-red-600 dark:text-yellow-400 shrink-0 w-5">
                       0{index + 1}.
                     </span>

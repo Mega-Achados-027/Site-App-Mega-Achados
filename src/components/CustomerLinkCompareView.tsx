@@ -28,7 +28,6 @@ import {
   RefreshCw,
   Search,
   Sparkles,
-  Store,
   Ticket,
   Trash2,
   TrendingDown,
@@ -245,8 +244,8 @@ const StoreHistoryChartCard: React.FC<StoreHistoryChartCardProps> = ({
           )}
         </div>
 
-        <div className="h-[168px] w-full">
-          <ResponsiveContainer width="100%" height="100%">
+        <div className="h-[168px] w-full min-w-0">
+          <ResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
             <AreaChart data={offer.history} margin={{top: 8, right: 8, left: -12, bottom: 0}}>
               <defs>
                 <linearGradient id={chartGradientId} x1="0" y1="0" x2="0" y2="1">
@@ -494,14 +493,6 @@ export const CustomerLinkCompareView: React.FC<CustomerLinkCompareViewProps> = (
     () =>
       (result?.results || []).filter(
         (r) => r.foundLivePrice && r.price !== null && r.price > 0 && r.history.length > 0,
-      ),
-    [result],
-  );
-
-  const fallbackOffers = useMemo(
-    () =>
-      (result?.results || []).filter(
-        (r) => !r.foundLivePrice || r.price === null || r.price <= 0,
       ),
     [result],
   );

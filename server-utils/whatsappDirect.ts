@@ -332,18 +332,68 @@ async function resolveLatestWhatsappWebVersion(
   return best;
 }
 
-let cachedWaVaultSecret: string | null = null;
-let cachedWaVaultKey: Buffer | null = null;
+const SESSION_SECRET_FILE = path.join(DATA_DIR, '.session-secret');
 
-function getOptionalSessionCipherKey(): Buffer | null {
-  const secret = (process.env.WHATSAPP_SESSION_SECRET || '').trim();
-  if (!secret) return null;
-  if (cachedWaVaultSecret === secret && cachedWaVaultKey) {
-    return cachedWaVaultKey;
+function cleanEnvSecretCandidate(raw: string | undefined): string {
+  if (!raw) return '';
+  return raw
+    .replace(/[\r\n\u200B-\u200D\uFEFF]/g, '')
+    .trim()
+    .replace(/^(?:WHATSAPP_SESSION_SECRET|ML_SESSION_SECRET|SESSION_SECRET)\s*=\s*/i, '')
+    .trim()
+    .replace(/^["'`]+|["'`]+$/g, '')
+    .trim();
+}
+
+function getCandidateSessionCipherKeys(): Buffer[] {
+  const secrets = new Set<string>();
+  const addCandidate = (val: string | undefined) => {
+    if (!val) return;
+    const trimmed = val.trim();
+    if (trimmed) secrets.add(trimmed);
+    const cleaned = cleanEnvSecretCandidate(val);
+    if (cleaned) secrets.add(cleaned);
+  };
+
+  addCandidate(process.env.WHATSAPP_SESSION_SECRET);
+  addCandidate(process.env.SESSION_SECRET);
+  addCandidate(process.env.ML_SESSION_SECRET);
+  try {
+    if (fs.existsSync(SESSION_SECRET_FILE)) {
+      addCandidate(fs.readFileSync(SESSION_SECRET_FILE, 'utf8'));
+    }
+  } catch {
+    // Ignore file read error
   }
-  cachedWaVaultSecret = secret;
-  cachedWaVaultKey = crypto.scryptSync(secret, 'megaachados027-wa-vault-v1', 32);
-  return cachedWaVaultKey;
+
+  const keys: Buffer[] = [];
+  for (const secret of secrets) {
+    try {
+      keys.push(crypto.scryptSync(secret, 'megaachados027-wa-vault-v1', 32));
+    } catch {
+      // Ignore scrypt error
+    }
+  }
+  return keys;
+}
+
+function decryptWae1BundlePayload(base64Payload: string): Buffer | null {
+  const raw = Buffer.from(base64Payload, 'base64');
+  if (raw.length < 29) return null;
+  const iv = raw.subarray(0, 12);
+  const tag = raw.subarray(12, 28);
+  const ciphertext = raw.subarray(28);
+  const candidateKeys = getCandidateSessionCipherKeys();
+  for (const key of candidateKeys) {
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    } catch {
+      // Try next candidate key
+    }
+  }
+  return null;
 }
 
 function bumpSessionRevisionDebounced(immediate = false) {
@@ -671,16 +721,9 @@ function restoreAuthFilesFromLastKnownGoodBundle(): boolean {
   try {
     let gzBuffer: Buffer;
     if (bundle.startsWith('WAE1:')) {
-      const cipherKey = getOptionalSessionCipherKey();
-      if (!cipherKey) return false;
-      const raw = Buffer.from(bundle.slice(5), 'base64');
-      if (raw.length < 29) return false;
-      const iv = raw.subarray(0, 12);
-      const tag = raw.subarray(12, 28);
-      const ciphertext = raw.subarray(28);
-      const decipher = crypto.createDecipheriv('aes-256-gcm', cipherKey, iv);
-      decipher.setAuthTag(tag);
-      gzBuffer = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+      const decrypted = decryptWae1BundlePayload(bundle.slice(5));
+      if (!decrypted) return false;
+      gzBuffer = decrypted;
     } else if (bundle.startsWith('WAZ1:')) {
       gzBuffer = Buffer.from(bundle.slice(5), 'base64');
     } else {
@@ -1362,17 +1405,9 @@ export function exportWhatsappDirectSessionBundle(
     const compressed = zlib.gzipSync(Buffer.from(JSON.stringify(payloadObj), 'utf8'), {
       level: 9,
     });
-    const cipherKey = getOptionalSessionCipherKey();
-    let bundle: string;
-    if (cipherKey) {
-      const iv = crypto.randomBytes(12);
-      const cipher = crypto.createCipheriv('aes-256-gcm', cipherKey, iv);
-      const encrypted = Buffer.concat([cipher.update(compressed), cipher.final()]);
-      const tag = cipher.getAuthTag();
-      bundle = `WAE1:${Buffer.concat([iv, tag, encrypted]).toString('base64')}`;
-    } else {
-      bundle = `WAZ1:${compressed.toString('base64')}`;
-    }
+    // Always export in portable WAZ1 format so sessions synced to Firestore work across
+    // both AI Studio and Render regardless of environment-specific WHATSAPP_SESSION_SECRET values.
+    let bundle = `WAZ1:${compressed.toString('base64')}`;
 
     if (bundle.length > MAX_BACKUP_BUNDLE_CHARS) {
       // Fallback: pack only creds.json + pre-keys + app-state-sync-key + lid-mapping to stay strictly under 1MB cap
@@ -1394,15 +1429,7 @@ export function exportWhatsappDirectSessionBundle(
         Buffer.from(JSON.stringify(compactPayload), 'utf8'),
         {level: 9},
       );
-      if (cipherKey) {
-        const iv = crypto.randomBytes(12);
-        const cipher = crypto.createCipheriv('aes-256-gcm', cipherKey, iv);
-        const encrypted = Buffer.concat([cipher.update(compactCompressed), cipher.final()]);
-        const tag = cipher.getAuthTag();
-        bundle = `WAE1:${Buffer.concat([iv, tag, encrypted]).toString('base64')}`;
-      } else {
-        bundle = `WAZ1:${compactCompressed.toString('base64')}`;
-      }
+      bundle = `WAZ1:${compactCompressed.toString('base64')}`;
     }
 
     return {
@@ -1432,6 +1459,7 @@ export async function importWhatsappDirectSessionBundle(
   ok: boolean;
   status: WhatsappDirectPublicStatus;
   alreadyActive?: boolean;
+  incompatibleBundle?: boolean;
   restoredMeta?: WhatsappSessionBundleMeta;
   error?: string;
 }> {
@@ -1476,30 +1504,35 @@ export async function importWhatsappDirectSessionBundle(
   let gzBuffer: Buffer;
   try {
     if (trimmed.startsWith('WAE1:')) {
-      const cipherKey = getOptionalSessionCipherKey();
-      if (!cipherKey) {
+      const decrypted = decryptWae1BundlePayload(trimmed.slice(5));
+      if (!decrypted) {
+        // Legacy WAE1 bundle encrypted with an old WHATSAPP_SESSION_SECRET from another instance.
+        // 1. Check if we already have valid local auth files or a valid local snapshot on disk:
+        if (hasSavedWhatsappAuthCreds() || restoreAuthFilesFromLastKnownGoodBundle()) {
+          const status = await startWhatsappDirectConnection({forceFresh: false});
+          return {
+            ok: true,
+            status,
+          };
+        }
+        // 2. Otherwise clear any corrupt snapshot and automatically start a fresh QR code so the user can scan immediately!
+        clearLastKnownGoodBundleSnapshot();
+        const status = await startWhatsappDirectConnection({forceFresh: true});
         return {
           ok: false,
-          status: getWhatsappDirectStatus(),
+          incompatibleBundle: true,
+          status,
           error:
-            'Sessão criptografada requer a variável WHATSAPP_SESSION_SECRET configurada no servidor.',
+            'A sessão antiga na nuvem foi criptografada com uma chave anterior incompatível e foi limpa automaticamente. Escaneie o novo QR Code gerado ao lado para sincronizar no formato universal.',
         };
       }
-      const raw = Buffer.from(trimmed.slice(5), 'base64');
-      if (raw.length < 29) {
-        throw new Error('Pacote criptografado incompleto.');
-      }
-      const iv = raw.subarray(0, 12);
-      const tag = raw.subarray(12, 28);
-      const ciphertext = raw.subarray(28);
-      const decipher = crypto.createDecipheriv('aes-256-gcm', cipherKey, iv);
-      decipher.setAuthTag(tag);
-      gzBuffer = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+      gzBuffer = decrypted;
     } else if (trimmed.startsWith('WAZ1:')) {
       gzBuffer = Buffer.from(trimmed.slice(5), 'base64');
     } else {
       return {
         ok: false,
+        incompatibleBundle: true,
         status: getWhatsappDirectStatus(),
         error: 'Formato de backup da sessão do WhatsApp não reconhecido.',
       };
@@ -1552,12 +1585,14 @@ export async function importWhatsappDirectSessionBundle(
     consecutiveReconnectFailures = 0;
     loggedOutRecoveryAttempts = 0;
     groupMetadataCache.clear();
-    saveLastKnownGoodBundleSnapshot(trimmed);
+    // Save snapshot in portable WAZ1 format
+    saveLastKnownGoodBundleSnapshot();
     const status = await startWhatsappDirectConnection({forceFresh: false});
     return {ok: true, status, restoredMeta};
   } catch (err) {
     return {
       ok: false,
+      incompatibleBundle: true,
       status: getWhatsappDirectStatus(),
       error:
         err instanceof Error

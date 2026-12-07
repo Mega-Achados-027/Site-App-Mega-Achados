@@ -654,6 +654,7 @@ export default function App() {
               <img
                 src={BRAND_LOGO}
                 alt="Mega Achados 027"
+                decoding="async"
                 className="w-9 h-9 rounded-lg object-cover border border-yellow-400/40 shrink-0"
               />
               <span className="font-display text-sm sm:text-base font-extrabold tracking-normal text-zinc-950 dark:text-white">
@@ -1000,6 +1001,7 @@ export default function App() {
             <img
               src={BRAND_LOGO}
               alt="Mega Achados 027"
+              decoding="async"
               className="w-9 h-9 rounded-lg object-cover border border-yellow-400/40 shrink-0"
             />
             <span className="font-display text-base font-extrabold tracking-normal text-zinc-950 dark:text-white">
@@ -1077,6 +1079,7 @@ export default function App() {
             <img
               src={BRAND_LOGO}
               alt="Mega Achados 027"
+              decoding="async"
               className="lg:hidden w-8 h-8 rounded-lg object-cover border border-yellow-400/40 shrink-0"
             />
             <span className="lg:hidden font-display text-sm font-extrabold tracking-normal text-zinc-950 dark:text-white whitespace-nowrap shrink-0">

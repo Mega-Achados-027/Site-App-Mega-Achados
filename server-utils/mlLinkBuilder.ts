@@ -71,8 +71,6 @@ export function isOfficialMlShortUrl(url: string | null | undefined): boolean {
 
 let cachedPersistenceSecret: string | null = null;
 let cachedPersistenceKey: Buffer | null = null;
-let cachedCloudSecret: string | null = null;
-let cachedCloudKey: Buffer | null = null;
 let shortlinkPersistTimer: ReturnType<typeof setTimeout> | null = null;
 
 function setBoundedShortlinkCache(key: string, value: string) {
@@ -745,15 +743,39 @@ export async function generateMlAffiliateLinkWithSession(
   };
 }
 
-function getOptionalMlCloudCipherKey(): Buffer | null {
-  const secret = (process.env.ML_SESSION_SECRET || '').trim();
-  if (!secret) return null;
-  if (cachedCloudSecret === secret && cachedCloudKey) {
-    return cachedCloudKey;
+function getCandidateMlCloudCipherKeys(): Buffer[] {
+  let localSecret = '';
+  try {
+    if (fs.existsSync(SESSION_SECRET_FILE)) {
+      localSecret = fs.readFileSync(SESSION_SECRET_FILE, 'utf8').trim();
+    }
+  } catch {
+    // ignore
   }
-  cachedCloudSecret = secret;
-  cachedCloudKey = crypto.scryptSync(secret, 'megaachados027-ml-vault-v1', 32);
-  return cachedCloudKey;
+  const rawCandidates = [
+    process.env.ML_SESSION_SECRET || '',
+    process.env.WHATSAPP_SESSION_SECRET || '',
+    process.env.SESSION_SECRET || '',
+    localSecret,
+  ];
+
+  const seenSecrets = new Set<string>();
+  const keys: Buffer[] = [];
+  for (const raw of rawCandidates) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) continue;
+    const stripped = trimmed
+      .replace(/^(?:ML_SESSION_SECRET|WHATSAPP_SESSION_SECRET|SESSION_SECRET)\s*=\s*/i, '')
+      .trim()
+      .replace(/^["'`]+|["'`]+$/g, '')
+      .trim();
+    for (const candidate of [trimmed, stripped]) {
+      if (!candidate || seenSecrets.has(candidate)) continue;
+      seenSecrets.add(candidate);
+      keys.push(crypto.scryptSync(candidate, 'megaachados027-ml-vault-v1', 32));
+    }
+  }
+  return keys;
 }
 
 export function exportMlSessionBundle(): {
@@ -787,17 +809,8 @@ export function exportMlSessionBundle(): {
       ),
       {level: 9},
     );
-    const cipherKey = getOptionalMlCloudCipherKey();
-    let bundle: string;
-    if (cipherKey) {
-      const iv = crypto.randomBytes(12);
-      const cipher = crypto.createCipheriv('aes-256-gcm', cipherKey, iv);
-      const encrypted = Buffer.concat([cipher.update(compressed), cipher.final()]);
-      const authTag = cipher.getAuthTag();
-      bundle = `MLE1:${Buffer.concat([iv, authTag, encrypted]).toString('base64')}`;
-    } else {
-      bundle = `MLZ1:${compressed.toString('base64')}`;
-    }
+    // Export portable MLZ1 format so cloud backups in Firestore work across AI Studio and Render
+    const bundle = `MLZ1:${compressed.toString('base64')}`;
 
     return {
       ok: true,
@@ -822,6 +835,7 @@ export function exportMlSessionBundle(): {
 export function importMlSessionBundle(bundle: string): {
   ok: boolean;
   status: MlSessionPublicStatus;
+  incompatibleBundle?: boolean;
   error?: string;
 } {
   const trimmed = String(bundle || '').trim();
@@ -836,14 +850,7 @@ export function importMlSessionBundle(bundle: string): {
   try {
     let gzBuffer: Buffer;
     if (trimmed.startsWith('MLE1:')) {
-      const cipherKey = getOptionalMlCloudCipherKey();
-      if (!cipherKey) {
-        return {
-          ok: false,
-          status: getMlSessionStatus(),
-          error: 'Backup criptografado requer ML_SESSION_SECRET configurado no servidor.',
-        };
-      }
+      const candidateKeys = getCandidateMlCloudCipherKeys();
       const raw = Buffer.from(trimmed.slice(5), 'base64');
       if (raw.length < 29) {
         throw new Error('Pacote criptografado incompleto.');
@@ -851,9 +858,27 @@ export function importMlSessionBundle(bundle: string): {
       const iv = raw.subarray(0, 12);
       const authTag = raw.subarray(12, 28);
       const ciphertext = raw.subarray(28);
-      const decipher = crypto.createDecipheriv('aes-256-gcm', cipherKey, iv);
-      decipher.setAuthTag(authTag);
-      gzBuffer = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+      let decrypted: Buffer | null = null;
+      for (const key of candidateKeys) {
+        try {
+          const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+          decipher.setAuthTag(authTag);
+          decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+          break;
+        } catch {
+          // Try next candidate key
+        }
+      }
+      if (!decrypted) {
+        return {
+          ok: false,
+          incompatibleBundle: true,
+          status: getMlSessionStatus(),
+          error:
+            'O backup anterior na nuvem foi criptografado com uma chave incompatível e foi descartado.',
+        };
+      }
+      gzBuffer = decrypted;
     } else if (trimmed.startsWith('MLZ1:')) {
       gzBuffer = Buffer.from(trimmed.slice(5), 'base64');
     } else {

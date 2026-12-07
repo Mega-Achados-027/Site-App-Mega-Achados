@@ -88,14 +88,6 @@ function formatRemainingTtl(expiresAtIso: string, nowMs: number): string {
   return `${mins}m`;
 }
 
-function normalizeSearchText(value: string): string {
-  return value
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .trim();
-}
-
 export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
   announcedDeals,
   dealFeedMeta,

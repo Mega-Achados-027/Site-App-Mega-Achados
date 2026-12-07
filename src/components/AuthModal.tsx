@@ -327,6 +327,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             <img
               src={BRAND_LOGO}
               alt="Mega Achados 027"
+              loading="lazy"
+              decoding="async"
               className="w-9 h-9 rounded-lg object-cover border border-yellow-400/40 shrink-0"
             />
             <div className="min-w-0">
@@ -701,6 +703,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   <img
                     src={user.photoURL}
                     alt={profile?.displayName || 'Avatar'}
+                    loading="lazy"
+                    decoding="async"
                     referrerPolicy="no-referrer"
                     className="w-11 h-11 rounded-full object-cover border border-yellow-400/40 shrink-0"
                   />

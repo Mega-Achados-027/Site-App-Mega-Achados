@@ -36,44 +36,47 @@ function buildImageCandidateChain(rawSrc?: string): string[] {
   return Array.from(new Set(candidates));
 }
 
-export const ProductImage: React.FC<ProductImageProps> = ({src, alt, className = ''}) => {
-  const candidates = useMemo(() => buildImageCandidateChain(src), [src]);
-  const [attemptIndex, setAttemptIndex] = useState(0);
+export const ProductImage: React.FC<ProductImageProps> = React.memo(
+  ({src, alt, className = ''}) => {
+    const candidates = useMemo(() => buildImageCandidateChain(src), [src]);
+    const [attemptIndex, setAttemptIndex] = useState(0);
 
-  useEffect(() => {
-    setAttemptIndex(0);
-  }, [src]);
+    useEffect(() => {
+      setAttemptIndex(0);
+    }, [src]);
 
-  const currentSrc = candidates[attemptIndex] || '';
+    const currentSrc = candidates[attemptIndex] || '';
 
-  const handleImageError = () => {
-    setAttemptIndex((prev) => prev + 1);
-  };
+    const handleImageError = () => {
+      setAttemptIndex((prev) => prev + 1);
+    };
 
-  if (!currentSrc) {
+    if (!currentSrc) {
+      return (
+        <div
+          className={`flex flex-col items-center justify-center bg-slate-100 dark:bg-slate-800/80 text-slate-400 dark:text-slate-500 ${className}`}
+          aria-label={alt}
+        >
+          <Package className="w-7 h-7 stroke-[1.5]" />
+        </div>
+      );
+    }
+
     return (
-      <div
-        className={`flex flex-col items-center justify-center bg-slate-100 dark:bg-slate-800/80 text-slate-400 dark:text-slate-500 ${className}`}
-        aria-label={alt}
-      >
-        <Package className="w-7 h-7 stroke-[1.5]" />
-      </div>
+      <img
+        src={currentSrc}
+        alt={alt}
+        loading="lazy"
+        decoding="async"
+        referrerPolicy="no-referrer"
+        onError={handleImageError}
+        onLoad={(e) => {
+          if (e.currentTarget.naturalWidth < 10 || e.currentTarget.naturalHeight < 10) {
+            handleImageError();
+          }
+        }}
+        className={className || 'object-cover'}
+      />
     );
-  }
-
-  return (
-    <img
-      src={currentSrc}
-      alt={alt}
-      loading="lazy"
-      referrerPolicy="no-referrer"
-      onError={handleImageError}
-      onLoad={(e) => {
-        if (e.currentTarget.naturalWidth < 10 || e.currentTarget.naturalHeight < 10) {
-          handleImageError();
-        }
-      }}
-      className={className || 'object-cover'}
-    />
-  );
-};
+  },
+);

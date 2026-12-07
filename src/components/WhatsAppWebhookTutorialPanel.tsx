@@ -285,7 +285,7 @@ export const WhatsAppWebhookTutorialPanel: React.FC<WhatsAppWebhookTutorialPanel
 
               <ol className="space-y-3 text-xs sm:text-sm text-zinc-700 dark:text-zinc-300 leading-relaxed">
                 {activeTab.steps.map((step, idx) => (
-                  <li key={idx} className="flex items-start gap-2.5">
+                  <li key={`${activeTab.id}-step-${idx}`} className="flex items-start gap-2.5">
                     <span className="font-mono-num font-bold text-red-600 dark:text-yellow-400 shrink-0 w-6">
                       0{idx + 1}.
                     </span>

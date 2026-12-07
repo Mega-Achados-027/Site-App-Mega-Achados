@@ -108,7 +108,7 @@ export async function readWhatsappSessionFromCloud(): Promise<CloudWhatsappBacku
 export async function restoreWhatsappSessionFromCloud(
   authHeaders: Record<string, string>,
   options?: {force?: boolean},
-): Promise<{restored: boolean; groupJid?: string; error?: string}> {
+): Promise<{restored: boolean; incompatiblePurged?: boolean; groupJid?: string; error?: string}> {
   const saved = await readWhatsappSessionFromCloud();
   if (!saved) return {restored: false};
 
@@ -126,9 +126,28 @@ export async function restoreWhatsappSessionFromCloud(
         force: Boolean(options?.force),
       }),
     });
-    const data = (await res.json()) as {ok?: boolean; error?: string};
+    const data = (await res.json()) as {
+      ok?: boolean;
+      incompatibleBundle?: boolean;
+      error?: string;
+    };
     if (!res.ok || !data.ok) {
-      return {restored: false, error: data.error || `HTTP ${res.status}`};
+      const errMsg = String(data.error || `HTTP ${res.status}`);
+      const isIncompatibleCipher =
+        Boolean(data.incompatibleBundle) ||
+        /Unsupported state or unable to authenticate data|chave anterior incompat[ií]vel|requer WHATSAPP_SESSION_SECRET/i.test(
+          errMsg,
+        );
+      if (isIncompatibleCipher) {
+        await clearWhatsappSessionFromCloud().catch(() => {});
+        return {
+          restored: false,
+          incompatiblePurged: true,
+          error:
+            'O backup antigo na nuvem estava com criptografia incompatível e foi limpo automaticamente. Um novo QR Code já está sendo preparado.',
+        };
+      }
+      return {restored: false, error: errMsg};
     }
     return {restored: true, groupJid: saved.groupJid};
   } catch (err) {
@@ -219,7 +238,7 @@ export async function readMlSessionFromCloud(): Promise<CloudMlBackupRecord | nu
 
 export async function restoreMlSessionFromCloud(
   authHeaders: Record<string, string>,
-): Promise<{restored: boolean; error?: string}> {
+): Promise<{restored: boolean; incompatiblePurged?: boolean; error?: string}> {
   const saved = await readMlSessionFromCloud();
   if (!saved) return {restored: false};
 
@@ -234,9 +253,23 @@ export async function restoreMlSessionFromCloud(
         bundle: saved.sessionBundle,
       }),
     });
-    const data = (await res.json()) as {ok?: boolean; error?: string};
+    const data = (await res.json()) as {
+      ok?: boolean;
+      incompatibleBundle?: boolean;
+      error?: string;
+    };
     if (!res.ok || !data.ok) {
-      return {restored: false, error: data.error || `HTTP ${res.status}`};
+      const errMsg = String(data.error || `HTTP ${res.status}`);
+      if (
+        data.incompatibleBundle ||
+        /Unsupported state or unable to authenticate data|chave incompat[ií]vel|requer ML_SESSION_SECRET/i.test(
+          errMsg,
+        )
+      ) {
+        await clearMlSessionFromCloud().catch(() => {});
+        return {restored: false, incompatiblePurged: true, error: errMsg};
+      }
+      return {restored: false, error: errMsg};
     }
     return {restored: true};
   } catch (err) {

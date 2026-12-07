@@ -129,6 +129,7 @@ const customerWatchesDb = loadCustomerWatchesDb();
 let whatsappRestoreInFlight: Promise<{
   ok: boolean;
   alreadyActive?: boolean;
+  incompatibleBundle?: boolean;
   status: ReturnType<typeof getWhatsappDirectStatus>;
   restoredMeta?: {groupJid?: string; groupName?: string};
   error?: string;
@@ -8842,6 +8843,151 @@ async function fetchLivePromobitCouponsForStore(
       });
     }
 
+    if (results.length < 5) {
+      const cuponomiaResults = await fetchLiveCuponomiaCouponsForStore(
+        store,
+        slug,
+        landingUrl,
+        cleanDomain,
+        verifiedAt,
+        nextRefreshAt,
+        seenCodes,
+        5 - results.length,
+        nowMs,
+      );
+      results.push(...cuponomiaResults);
+    }
+
+    return results;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchLiveCuponomiaCouponsForStore(
+  store: StoreConfig,
+  slug: string,
+  landingUrl: string,
+  cleanDomain: string,
+  verifiedAt: string,
+  nextRefreshAt: string,
+  seenCodes: Set<string>,
+  maxCount: number,
+  nowMs: number,
+): Promise<StoreCoupon[]> {
+  if (!slug || maxCount <= 0) return [];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
+  try {
+    const sourceUrl = `https://www.cuponomia.com.br/desconto/${slug}`;
+    const resp = await fetch(sourceUrl, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'pt-BR,pt;q=0.9',
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) return [];
+
+    const html = await resp.text();
+    const activeSection = html.split(/cupons expirados|old-coupons|js-expired/i)[0] || html;
+    const blocks = [
+      ...activeSection.matchAll(/<li\s+class="([^"]*\bitem-code\b[^"]*)"[^>]*>([\s\S]*?)<\/li>/gi),
+    ];
+
+    const candidates: Array<{
+      code: string;
+      discountLabel: string;
+      title: string;
+      description: string;
+      isVerifiedBadge: boolean;
+    }> = [];
+
+    for (const match of blocks) {
+      const cls = match[1] || '';
+      const body = match[2] || '';
+      if (/expired|disabled|inactive/i.test(cls)) continue;
+
+      const rawCode = stripHtmlTags(body.match(/js-itemCode[^>]*>([\s\S]*?)<\/span>/i)?.[1] || '');
+      if (!rawCode || /resgate|ative|ativar|link|sem cupom|esgotad|expirad|acabou/i.test(rawCode)) {
+        continue;
+      }
+      const code = rawCode.toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+      if (code.length < 3 || code.length > 26 || seenCodes.has(code)) continue;
+      if (deadCouponKeys.has(`${store.id}:${code}`)) continue;
+
+      const discountRaw = stripHtmlTags(
+        body.match(/js-couponSmallText[^>]*>([\s\S]*?)<\/span>/i)?.[1] || 'Desconto',
+      );
+      const titleRaw = stripHtmlTags(
+        body.match(/js-itemTitle[^>]*>([\s\S]*?)<\/h3>/i)?.[1] || `Cupom ativo ${store.name}`,
+      );
+      const descRaw = stripHtmlTags(body.match(/<div class="item-desc">([\s\S]*?)<\/div>/i)?.[1] || '');
+      const statusRaw = stripHtmlTags(
+        body.match(/couponStatus-item[^>]*>([\s\S]*?)<\/span>/i)?.[1] || '',
+      );
+
+      const title = (titleRaw || `Cupom ativo ${store.name}`).slice(0, 110);
+      const description = (
+        descRaw || `Cupom verificado em tempo real para compras no site oficial ${cleanDomain}.`
+      ).slice(0, 180);
+
+      if (isCouponTextExpired(`${title} ${description}`, nowMs)) continue;
+
+      candidates.push({
+        code,
+        discountLabel: (discountRaw || 'Desconto').slice(0, 26),
+        title,
+        description,
+        isVerifiedBadge: Boolean(statusRaw && /verificado|usados hoje/i.test(statusRaw)),
+      });
+    }
+
+    // Prioritize explicitly verified / used-today badges first
+    candidates.sort((a, b) => Number(b.isVerifiedBadge) - Number(a.isVerifiedBadge));
+
+    const results: StoreCoupon[] = [];
+    for (const item of candidates) {
+      if (results.length >= maxCount) break;
+      if (seenCodes.has(item.code)) continue;
+      seenCodes.add(item.code);
+
+      const minMatch = `${item.title} ${item.description}`.match(
+        /(?:acima de|a partir de|compra m[ií]nima(?: de)?|m[ií]nim[oa](?: de)?)\s*(R\$\s*[0-9.,]+)/i,
+      );
+      const maxMatch = `${item.title} ${item.description}`.match(
+        /(?:compras?|pedidos?)\s+(?:de\s+)?at[eé]\s*(R\$\s*[0-9.,]+)/i,
+      );
+      const minPurchaseLabel = minMatch
+        ? `Acima de ${minMatch[1].replace(/\s+/g, ' ')}`
+        : maxMatch
+          ? `Compras até ${maxMatch[1].replace(/\s+/g, ' ')}`
+          : 'Itens selecionados';
+
+      results.push({
+        id: `cpn-live-${store.id}-${item.code.toLowerCase()}`,
+        storeId: store.id,
+        storeName: store.name,
+        storeDomain: cleanDomain,
+        storeAccentHex: store.accentHex || '#EAB308',
+        code: item.code,
+        title: item.title,
+        description: item.description,
+        discountLabel: item.discountLabel || 'Desconto',
+        minPurchaseLabel,
+        category: 'Verificado ao vivo',
+        affiliateUrl: buildAffiliateUrl(landingUrl, store),
+        verifiedAt,
+        nextRefreshAt,
+        verificationSource: 'google_search',
+        sourceUrl: landingUrl,
+        active: true,
+      });
+    }
+
     return results;
   } catch {
     return [];
@@ -9834,8 +9980,10 @@ async function runPriceScan(forceDropForProductId?: string): Promise<{
   pruneExpiredAndInvalidDeals(false);
   saveState(state);
 
-  for (const prod of updatedProducts) {
-    broadcast('price:updated', prod);
+  if (updatedProducts.length === 1) {
+    broadcast('price:updated', updatedProducts[0]);
+  } else if (updatedProducts.length > 1) {
+    broadcast('products:synced', state.products);
   }
   for (const alert of newAlerts) {
     broadcast('alert:triggered', alert);
@@ -13442,6 +13590,7 @@ async function startServer() {
       if (!imported.ok) {
         res.status(400).json({
           ok: false,
+          incompatibleBundle: Boolean(imported.incompatibleBundle),
           error: imported.error,
           status: {...imported.status, serverBootId: SERVER_BOOT_ID},
         });

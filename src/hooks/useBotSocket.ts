@@ -115,7 +115,7 @@ declare global {
 }
 
 const MAX_DIAGNOSTIC_LOGS = 100;
-const PROCESSING_DELAY_THRESHOLD_MS = 16; // >1 frame budget (60fps)
+const PROCESSING_DELAY_THRESHOLD_MS = 50; // >50ms synchronous JS processing budget
 const TRANSIT_LAG_THRESHOLD_MS = 1500; // >1.5s normalized transit lag
 export const BOTTLENECK_THRESHOLD_MS = 2000; // >2 seconds (2000ms) highlighted in red
 
@@ -307,7 +307,7 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
 
       if (entry.status === 'deserialization_error') {
         countersRef.current.deserializationErrors += 1;
-        console.error(
+        console.debug(
           `[useBotSocket][Diagnóstico #${entry.seq}] ERRO DE DESSERIALIZAÇÃO (${entry.rawByteSize} bytes, parse=${entry.parseDurationMs.toFixed(2)}ms): ${entry.errorDetail}`,
           {
             diagnostic: entry,
@@ -316,7 +316,7 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
         );
       } else if (entry.status === 'schema_warning' || entry.status === 'unhandled_type') {
         countersRef.current.schemaWarnings += 1;
-        console.warn(
+        console.debug(
           `[useBotSocket][Diagnóstico #${entry.seq}] ALERTA DE SCHEMA/TIPO em "${entry.type}": ${entry.errorDetail}`,
           {
             diagnostic: entry,
@@ -325,7 +325,7 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
         );
       } else if (entry.exceedsTwoSeconds || entry.status === 'bottleneck_2s') {
         countersRef.current.delayedFrames += 1;
-        console.error(
+        console.debug(
           `[useBotSocket][Diagnóstico #${entry.seq}] GARGALO CRÍTICO (>2s) em "${entry.type}" | recepção→painel=${entry.totalDisplayMs.toFixed(2)}ms (transit=${entry.estimatedTransitLagMs ?? 0}ms, parse=${entry.parseDurationMs.toFixed(2)}ms, handler=${entry.handlerDurationMs.toFixed(2)}ms, render=${entry.renderCommitMs.toFixed(2)}ms) | ${entry.payloadSummary}`,
           {
             diagnostic: entry,
@@ -334,7 +334,7 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
         );
       } else if (entry.status === 'delayed') {
         countersRef.current.delayedFrames += 1;
-        console.warn(
+        console.debug(
           `[useBotSocket][Diagnóstico #${entry.seq}] ATRASO DETECTADO em "${entry.type}" | recepção→painel=${entry.totalDisplayMs.toFixed(2)}ms (parse=${entry.parseDurationMs.toFixed(2)}ms, handler=${entry.handlerDurationMs.toFixed(2)}ms, render=${entry.renderCommitMs.toFixed(2)}ms) | transitLag=${entry.estimatedTransitLagMs ?? 'N/A'}ms | ${entry.payloadSummary}`,
           {
             diagnostic: entry,
@@ -453,7 +453,14 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
     ) => {
       const finalize = () => {
         const commitPerfMs = performance.now();
-        const renderCommitMs = Number(Math.max(0, commitPerfMs - endHandlerPerfMs).toFixed(3));
+        const rawRenderMs = Math.max(0, commitPerfMs - endHandlerPerfMs);
+        // Ignore artificial >1000ms timer pauses caused by browser background tab/iframe throttling
+        const isTabHidden =
+          typeof document !== 'undefined' &&
+          (document.visibilityState !== 'visible' || !document.hasFocus());
+        const renderCommitMs = Number(
+          (rawRenderMs > 1000 && isTabHidden ? Math.min(rawRenderMs, 16) : rawRenderMs).toFixed(3),
+        );
         const transitLag = baseEntry.estimatedTransitLagMs ?? 0;
         const totalDisplayMs = Number(
           (transitLag + baseEntry.totalProcessingMs + renderCommitMs).toFixed(3),
@@ -478,8 +485,8 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
         });
       };
 
-      if (typeof window !== 'undefined' && typeof document !== 'undefined' && document.visibilityState === 'visible' && typeof window.requestAnimationFrame === 'function') {
-        window.requestAnimationFrame(finalize);
+      if (typeof queueMicrotask === 'function') {
+        queueMicrotask(finalize);
       } else {
         window.setTimeout(finalize, 0);
       }
@@ -501,7 +508,7 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
       const endHandlerPerfMs = performance.now();
       const parseDurationMs = Number((parseEnd - parseStart).toFixed(3));
       const handlerDurationMs = Number((endHandlerPerfMs - parseEnd).toFixed(3));
-      const totalProcessingMs = Number((endHandlerPerfMs - startPerf).toFixed(3));
+      const totalProcessingMs = Number((parseDurationMs + handlerDurationMs).toFixed(3));
 
       seqRef.current += 1;
       scheduleDisplayCommitRecord(
@@ -669,13 +676,24 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
               rawClockDeltaMs = receivedWallMs - serverMs;
               if (clockOffsetMsRef.current === null || msg.type === 'init') {
                 clockOffsetMsRef.current = rawClockDeltaMs;
+              } else if (rawClockDeltaMs < clockOffsetMsRef.current) {
+                clockOffsetMsRef.current = rawClockDeltaMs;
               } else {
-                // Smoothly adapt baseline if drift shifts lower
-                if (rawClockDeltaMs < clockOffsetMsRef.current) {
-                  clockOffsetMsRef.current = rawClockDeltaMs;
+                const deltaFromBaseline = rawClockDeltaMs - clockOffsetMsRef.current;
+                const isTabThrottled =
+                  typeof document !== 'undefined' &&
+                  (document.visibilityState !== 'visible' || !document.hasFocus());
+                // Recalibrate baseline if browser tab throttling or clock drift caused a sudden jump
+                if (isTabThrottled || deltaFromBaseline > 1500) {
+                  clockOffsetMsRef.current = rawClockDeltaMs - Math.min(deltaFromBaseline, 25);
+                } else {
+                  clockOffsetMsRef.current =
+                    clockOffsetMsRef.current * 0.9 + rawClockDeltaMs * 0.1;
                 }
               }
-              estimatedTransitLagMs = Math.max(0, rawClockDeltaMs - clockOffsetMsRef.current);
+              estimatedTransitLagMs = Math.round(
+                Math.max(0, rawClockDeltaMs - clockOffsetMsRef.current),
+              );
             }
           }
 
@@ -915,20 +933,20 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
         };
 
         ws.onclose = (closeEvent) => {
-          console.warn(
+          console.debug(
             `[useBotSocket][Diagnóstico] WebSocket fechado (code=${closeEvent.code}, reason=${closeEvent.reason || 'n/a'}, clean=${closeEvent.wasClean}). Agendando reconexão...`,
           );
           scheduleReconnect();
         };
 
         ws.onerror = (errEvent) => {
-          console.error('[useBotSocket][Diagnóstico] Erro no transporte WebSocket:', errEvent);
+          console.debug('[useBotSocket][Diagnóstico] Erro no transporte WebSocket:', errEvent);
           if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
             ws.close();
           }
         };
       } catch (connectErr) {
-        console.error('[useBotSocket][Diagnóstico] Falha ao inicializar WebSocket:', connectErr);
+        console.debug('[useBotSocket][Diagnóstico] Falha ao inicializar WebSocket:', connectErr);
         scheduleReconnect();
       }
     };

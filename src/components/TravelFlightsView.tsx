@@ -1054,8 +1054,8 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
               <p className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
                 Tendência de preços da rota (últimos 30 dias)
               </p>
-              <div className="h-24 w-full">
-                <ResponsiveContainer width="100%" height="100%">
+              <div className="h-24 w-full min-w-0">
+                <ResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
                   <AreaChart data={result.priceHistory} margin={{top: 4, right: 4, left: 0, bottom: 0}}>
                     <defs>
                       <linearGradient id="flightTrendFill" x1="0" y1="0" x2="0" y2="1">

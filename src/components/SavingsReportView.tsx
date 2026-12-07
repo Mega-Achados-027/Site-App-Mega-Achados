@@ -268,8 +268,8 @@ export const SavingsReportView: React.FC<SavingsReportViewProps> = ({
           </span>
         </div>
 
-        <div className="h-80 w-full">
-          <ResponsiveContainer width="100%" height="100%">
+        <div className="h-80 w-full min-w-0">
+          <ResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
             <BarChart
               data={filteredMonths}
               margin={{top: 14, right: 16, left: 4, bottom: 4}}

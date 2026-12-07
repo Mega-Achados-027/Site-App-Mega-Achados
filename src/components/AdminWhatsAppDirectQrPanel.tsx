@@ -244,6 +244,13 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
                   text: 'Sessão do WhatsApp restaurada automaticamente a partir da última sincronização na nuvem!',
                 });
                 await fetchStatus();
+              } else if (restored.incompatiblePurged) {
+                setHasCloudBackup(false);
+                await fetchStatus();
+                setFeedback({
+                  type: 'success',
+                  text: 'Um backup antigo com chave incompatível foi limpo automaticamente da nuvem. Escaneie o novo QR Code abaixo uma vez para sincronizar.',
+                });
               }
             } finally {
               setRestoringFromCloud(false);
@@ -416,6 +423,15 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
       const headers = await getAdminAuthHeaders();
       const result = await restoreWhatsappSessionFromCloud(headers, {force: true});
       if (!result.restored) {
+        if (result.incompatiblePurged) {
+          setHasCloudBackup(false);
+          await fetchStatus();
+          setFeedback({
+            type: 'success',
+            text: 'O backup antigo na nuvem estava com criptografia incompatível e foi limpo automaticamente. Um novo QR Code já está sendo gerado ao lado!',
+          });
+          return;
+        }
         setFeedback({
           type: 'error',
           text:
@@ -1013,6 +1029,7 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
                     <img
                       src={status.qrDataUrl}
                       alt="QR Code para vincular WhatsApp no Mega Achados 027"
+                      decoding="async"
                       className="w-48 h-48 sm:w-52 sm:h-52 object-contain"
                     />
                   </div>

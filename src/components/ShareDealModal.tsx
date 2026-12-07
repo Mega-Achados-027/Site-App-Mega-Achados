@@ -236,6 +236,8 @@ export const ShareDealModal: React.FC<ShareDealModalProps> = ({
                 <img
                   src={BRAND_LOGO}
                   alt="Mega Achados 027"
+                  loading="lazy"
+                  decoding="async"
                   className="w-6 h-6 rounded-md object-cover shrink-0"
                 />
                 <p className="text-[11px] font-semibold text-yellow-400">
