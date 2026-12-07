@@ -8634,9 +8634,48 @@ async function searchProductAcrossConfiguredStores(
   };
 }
 
+let lastRejectedGeminiKey: string | null = null;
+
+function resolveCleanGeminiApiKey(): string | null {
+  const candidates = [
+    process.env.GEMINI_API_KEY,
+    process.env.GOOGLE_API_KEY,
+    process.env.API_KEY,
+  ];
+
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue;
+    const cleaned = raw
+      .replace(/[\r\n\u200B-\u200D\uFEFF]/g, '')
+      .trim()
+      // Remove prefixo acidental caso tenham colado "GEMINI_API_KEY=AIza..." no campo de valor do Render
+      .replace(/^(?:GEMINI_API_KEY|GOOGLE_API_KEY|API_KEY)\s*=\s*/i, '')
+      .trim()
+      // Remove aspas simples, duplas ou crases acidentais ao redor do valor
+      .replace(/^["'`]+|["'`]+$/g, '')
+      .trim();
+
+    if (!cleaned) continue;
+
+    // Ignora valores de placeholder comuns ou strings inválidas
+    if (
+      cleaned.length < 20 ||
+      /^(undefined|null|false|none|your[_-]?api[_-]?key.*|sua[_-]?chave.*|placeholder.*|changeme|todo|<.*>)$/i.test(
+        cleaned,
+      )
+    ) {
+      continue;
+    }
+
+    return cleaned;
+  }
+
+  return null;
+}
+
 function getGeminiClient(): GoogleGenAI | null {
-  const key = process.env.GEMINI_API_KEY?.trim();
-  if (!key) return null;
+  const key = resolveCleanGeminiApiKey();
+  if (!key || key === lastRejectedGeminiKey) return null;
   return new GoogleGenAI({
     apiKey: key,
     httpOptions: {
@@ -8940,7 +8979,15 @@ async function refreshStoreCoupons(): Promise<{
           }
         }
       } catch (err) {
-        console.warn('Gemini coupon search fell back to verified store campaigns:', err);
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (errMsg.includes('API_KEY_INVALID') || errMsg.includes('API key not valid')) {
+          lastRejectedGeminiKey = resolveCleanGeminiApiKey();
+          console.warn(
+            '[Gemini] Chave GEMINI_API_KEY inválida (API_KEY_INVALID). Usando apenas cupons verificados diretamente nas lojas até que uma chave válida seja configurada.',
+          );
+        } else {
+          console.warn('Gemini coupon search fell back to verified store campaigns:', errMsg);
+        }
       }
     }
 
