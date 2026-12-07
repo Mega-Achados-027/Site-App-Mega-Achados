@@ -4,6 +4,7 @@ import {
   Bot,
   Check,
   Clock,
+  Download,
   Mail,
   MessageCircle,
   Play,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react';
 import type {BotConfig, ParsedTelegramRule, SoundAlertTone, WhatsappQueueStatus} from '../types.ts';
 import {DEFAULT_WHATSAPP_TEMPLATE} from '../utils/affiliate.ts';
+import {exportDiagnosticLogsAsTxt} from '../utils/diagnosticReport.ts';
 import {formatBRL} from '../utils/format.ts';
 import {playCustomAlertSound, SOUND_ALERT_TONES} from '../utils/soundAlerts.ts';
 import {AdminWhatsAppDirectQrPanel} from './AdminWhatsAppDirectQrPanel.tsx';
@@ -239,7 +241,14 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   const [diagnosticLogRetentionHours, setDiagnosticLogRetentionHours] = useState<number>(
     botConfig.diagnosticLogRetentionHours || 24,
   );
+  const [performanceAlertThresholdMs, setPerformanceAlertThresholdMs] = useState<string>(
+    String(botConfig.performanceAlertThresholdMs || 2000),
+  );
+  const [maxAcceptablePingMs, setMaxAcceptablePingMs] = useState<string>(
+    String(botConfig.maxAcceptablePingMs || 300),
+  );
   const [cleaningLogsNow, setCleaningLogsNow] = useState(false);
+  const [exportingDiagTxt, setExportingDiagTxt] = useState(false);
   const [cleanupFeedback, setCleanupFeedback] = useState<{
     ok: boolean;
     message: string;
@@ -281,6 +290,12 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
     if (typeof botConfig.diagnosticLogRetentionHours === 'number') {
       setDiagnosticLogRetentionHours(botConfig.diagnosticLogRetentionHours);
     }
+    if (typeof botConfig.performanceAlertThresholdMs === 'number') {
+      setPerformanceAlertThresholdMs(String(botConfig.performanceAlertThresholdMs));
+    }
+    if (typeof botConfig.maxAcceptablePingMs === 'number') {
+      setMaxAcceptablePingMs(String(botConfig.maxAcceptablePingMs));
+    }
   }, [
     botConfig.botScheduleMode,
     botConfig.botScheduleStart,
@@ -297,6 +312,8 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
     botConfig.emailOnlyTargetPrice,
     botConfig.emailWebhookUrl,
     botConfig.diagnosticLogRetentionHours,
+    botConfig.performanceAlertThresholdMs,
+    botConfig.maxAcceptablePingMs,
   ]);
 
   const toggleScheduleDay = (day: number) => {
@@ -353,6 +370,14 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
         emailOnlyTargetPrice,
         emailWebhookUrl: emailWebhookUrl.trim(),
         diagnosticLogRetentionHours: Number(diagnosticLogRetentionHours) || 24,
+        performanceAlertThresholdMs: Math.max(
+          100,
+          Math.min(30000, Math.round(Number(performanceAlertThresholdMs) || 2000)),
+        ),
+        maxAcceptablePingMs: Math.max(
+          20,
+          Math.min(15000, Math.round(Number(maxAcceptablePingMs) || 300)),
+        ),
         quietHoursStart: quietStart,
         quietHoursEnd: quietEnd,
         botScheduleMode: scheduleMode,
@@ -586,6 +611,26 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
     setTemplate((prev) => `${prev} ${variable}`);
   };
 
+  const handleExportDiagnosticTxt = async () => {
+    if (exportingDiagTxt) return;
+    setExportingDiagTxt(true);
+    setCleanupFeedback(null);
+    try {
+      const result = await exportDiagnosticLogsAsTxt({botConfig});
+      setCleanupFeedback({
+        ok: true,
+        message: `Relatório de diagnóstico exportado com sucesso: ${result.fileName} (${result.totalEntries} registros no arquivo .txt).`,
+      });
+    } catch {
+      setCleanupFeedback({
+        ok: false,
+        message: 'Falha ao exportar o relatório de diagnóstico em .txt.',
+      });
+    } finally {
+      setExportingDiagTxt(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
@@ -598,21 +643,42 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void onUpdateBotConfig({enabled: !botConfig.enabled})}
-          className={`min-h-[42px] px-4 rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
-            botConfig.enabled
-              ? 'bg-red-600 hover:bg-red-700 text-white'
-              : 'bg-zinc-200 dark:bg-zinc-800 text-zinc-800 dark:text-zinc-200 hover:opacity-90'
-          }`}
-        >
-          {botConfig.enabled ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-          <span>{botConfig.enabled ? 'Robô Ativo (Pausar)' : 'Robô Pausado (Ativar)'}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={exportingDiagTxt}
+            onClick={() => void handleExportDiagnosticTxt()}
+            className="min-h-[42px] px-3.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#13141A] text-xs font-semibold text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap disabled:opacity-50"
+            title="Exportar relatório completo de diagnóstico do bot em formato .txt para suporte técnico"
+          >
+            <Download className="w-4 h-4 text-amber-600 dark:text-yellow-400" />
+            <span>
+              {exportingDiagTxt ? 'Exportando .txt...' : 'Exportar Log de Diagnóstico (.txt)'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void onUpdateBotConfig({enabled: !botConfig.enabled})}
+            className={`min-h-[42px] px-4 rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
+              botConfig.enabled
+                ? 'bg-red-600 hover:bg-red-700 text-white'
+                : 'bg-zinc-200 dark:bg-zinc-800 text-zinc-800 dark:text-zinc-200 hover:opacity-90'
+            }`}
+          >
+            {botConfig.enabled ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+            <span>{botConfig.enabled ? 'Robô Ativo (Pausar)' : 'Robô Pausado (Ativar)'}</span>
+          </button>
+        </div>
       </div>
 
-      <BotSyncStatusMonitor />
+      <BotSyncStatusMonitor
+        maxAcceptablePingMs={Number(maxAcceptablePingMs) || botConfig.maxAcceptablePingMs || 300}
+        onUpdateMaxAcceptablePingMs={async (nextMs) => {
+          setMaxAcceptablePingMs(String(nextMs));
+          await onUpdateBotConfig({maxAcceptablePingMs: nextMs});
+        }}
+      />
 
       <WhatsAppConnectionHealthMonitor />
 
@@ -1388,15 +1454,30 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                   </p>
                 </div>
 
-                <button
-                  type="button"
-                  disabled={cleaningLogsNow}
-                  onClick={() => void handleRunLogCleanupNow()}
-                  className="min-h-[32px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 text-xs font-semibold text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50"
-                >
-                  <RotateCcw className={`w-3.5 h-3.5 text-amber-600 dark:text-yellow-400 ${cleaningLogsNow ? 'animate-spin' : ''}`} />
-                  <span>{cleaningLogsNow ? 'Limpando...' : 'Limpar Expirados Agora'}</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={exportingDiagTxt}
+                    onClick={() => void handleExportDiagnosticTxt()}
+                    className="min-h-[32px] px-3 rounded-xl border border-amber-500/40 dark:border-yellow-400/40 bg-amber-500/10 dark:bg-yellow-400/10 text-xs font-semibold text-amber-800 dark:text-yellow-300 hover:bg-amber-500/20 dark:hover:bg-yellow-400/20 transition-colors inline-flex items-center gap-1.5 disabled:opacity-50"
+                    title="Baixar arquivo .txt com o relatório técnico completo de diagnóstico atual"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>
+                      {exportingDiagTxt ? 'Exportando...' : 'Exportar Diagnóstico (.txt)'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={cleaningLogsNow}
+                    onClick={() => void handleRunLogCleanupNow()}
+                    className="min-h-[32px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 text-xs font-semibold text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+                  >
+                    <RotateCcw className={`w-3.5 h-3.5 text-amber-600 dark:text-yellow-400 ${cleaningLogsNow ? 'animate-spin' : ''}`} />
+                    <span>{cleaningLogsNow ? 'Limpando...' : 'Limpar Expirados Agora'}</span>
+                  </button>
+                </div>
               </div>
 
               <div className="p-3.5 rounded-xl bg-zinc-50/80 dark:bg-zinc-900/50 border border-zinc-200/80 dark:border-zinc-800 space-y-3">
@@ -1459,6 +1540,169 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                     {cleanupFeedback.message}
                   </div>
                 )}
+
+                {/* Performance Red Alert Threshold (in ms) */}
+                <div className="pt-3 border-t border-zinc-200/70 dark:border-zinc-800 space-y-2.5">
+                  <div>
+                    <label className="block text-xs font-semibold text-zinc-900 dark:text-white">
+                      Limiar de Alerta de Performance em Vermelho (ms)
+                    </label>
+                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                      Define o tempo máximo de processamento fim-a-fim (em milissegundos) antes que a mensagem seja destacada em vermelho no monitor de performance. Ajuste conforme a latência da sua rede.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {[
+                      {ms: 500, label: '500 ms (Estrito)'},
+                      {ms: 1000, label: '1000 ms (1,0s)'},
+                      {ms: 2000, label: '2000 ms (Padrão)'},
+                      {ms: 3500, label: '3500 ms (Rede Lenta)'},
+                    ].map((preset) => {
+                      const active = Number(performanceAlertThresholdMs) === preset.ms;
+                      return (
+                        <button
+                          key={preset.ms}
+                          type="button"
+                          onClick={async () => {
+                            setPerformanceAlertThresholdMs(String(preset.ms));
+                            window.__BOT_SOCKET_DIAGNOSTICS__?.setThresholdMs(preset.ms);
+                            await onUpdateBotConfig({
+                              performanceAlertThresholdMs: preset.ms,
+                            });
+                          }}
+                          className={`min-h-[34px] px-2.5 rounded-xl text-xs font-semibold border transition-colors ${
+                            active
+                              ? 'bg-red-600 text-white border-red-600'
+                              : 'bg-white dark:bg-[#13141A] text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                    <div className="flex-1 flex items-center gap-2">
+                      <input
+                        type="number"
+                        min={100}
+                        max={30000}
+                        step={50}
+                        value={performanceAlertThresholdMs}
+                        onChange={(e) => {
+                          setPerformanceAlertThresholdMs(e.target.value);
+                          const parsed = Number(e.target.value);
+                          if (Number.isFinite(parsed) && parsed >= 100) {
+                            window.__BOT_SOCKET_DIAGNOSTICS__?.setThresholdMs(parsed);
+                          }
+                        }}
+                        className="w-full sm:w-44 min-h-[36px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#13141A] text-xs font-mono-num text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
+                        placeholder="Ex: 2000"
+                      />
+                      <span className="text-xs font-mono-num text-zinc-500 dark:text-zinc-400">
+                        ms ({((Number(performanceAlertThresholdMs) || 2000) / 1000).toFixed(2)}s)
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const safeMs = Math.max(
+                          100,
+                          Math.min(30000, Math.round(Number(performanceAlertThresholdMs) || 2000)),
+                        );
+                        setPerformanceAlertThresholdMs(String(safeMs));
+                        window.__BOT_SOCKET_DIAGNOSTICS__?.setThresholdMs(safeMs);
+                        await onUpdateBotConfig({
+                          performanceAlertThresholdMs: safeMs,
+                        });
+                      }}
+                      className="min-h-[34px] px-3 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold transition-colors shrink-0"
+                    >
+                      Aplicar Limiar ({Number(performanceAlertThresholdMs) || 2000}ms)
+                    </button>
+                  </div>
+                </div>
+
+                {/* Max Acceptable Ping (Slow Connection Notification) */}
+                <div className="pt-3 border-t border-zinc-200 dark:border-zinc-800 space-y-2.5">
+                  <div>
+                    <p className="text-xs font-semibold text-zinc-900 dark:text-white">
+                      Latência (Ping) Máxima Aceitável — Alerta de &quot;Conexão Lenta&quot; (ms)
+                    </p>
+                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                      Define o tempo máximo de ping entre o servidor e o bot antes de disparar uma notificação visual de <span className="font-semibold text-red-600 dark:text-red-400">Conexão Lenta</span> no painel para monitoramento proativo da rede.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-4 gap-2">
+                    {[
+                      {ms: 150, label: '150 ms (Fibra)'},
+                      {ms: 300, label: '300 ms (Padrão)'},
+                      {ms: 500, label: '500 ms (4G/Wi-Fi)'},
+                      {ms: 800, label: '800 ms (Tolerante)'},
+                    ].map((preset) => {
+                      const active = Number(maxAcceptablePingMs) === preset.ms;
+                      return (
+                        <button
+                          key={preset.ms}
+                          type="button"
+                          onClick={async () => {
+                            setMaxAcceptablePingMs(String(preset.ms));
+                            await onUpdateBotConfig({
+                              maxAcceptablePingMs: preset.ms,
+                            });
+                          }}
+                          className={`min-h-[34px] px-2.5 rounded-xl text-xs font-semibold border transition-colors ${
+                            active
+                              ? 'bg-red-600 text-white border-red-600'
+                              : 'bg-white dark:bg-[#13141A] text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                    <div className="flex-1 flex items-center gap-2">
+                      <input
+                        id="bot-config-max-acceptable-ping-input"
+                        type="number"
+                        min={20}
+                        max={15000}
+                        step={10}
+                        value={maxAcceptablePingMs}
+                        onChange={(e) => setMaxAcceptablePingMs(e.target.value)}
+                        className="w-full sm:w-44 min-h-[36px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#13141A] text-xs font-mono-num text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
+                        placeholder="Ex: 300"
+                      />
+                      <span className="text-xs font-mono-num text-zinc-500 dark:text-zinc-400">
+                        ms (Alerta visual &quot;Conexão Lenta&quot; acima de {Number(maxAcceptablePingMs) || 300}ms)
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const safeMs = Math.max(
+                          20,
+                          Math.min(15000, Math.round(Number(maxAcceptablePingMs) || 300)),
+                        );
+                        setMaxAcceptablePingMs(String(safeMs));
+                        await onUpdateBotConfig({
+                          maxAcceptablePingMs: safeMs,
+                        });
+                      }}
+                      className="min-h-[34px] px-3 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold transition-colors shrink-0"
+                    >
+                      Aplicar Ping Máx. ({Number(maxAcceptablePingMs) || 300}ms)
+                    </button>
+                  </div>
+                </div>
               </div>
             </div>
           </div>

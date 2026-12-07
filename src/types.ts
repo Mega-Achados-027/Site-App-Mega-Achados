@@ -197,6 +197,8 @@ export interface BotConfig {
   diagnosticLogRetentionHours?: number;
   lastDiagnosticCleanupAt?: string;
   lastDiagnosticPrunedCount?: number;
+  performanceAlertThresholdMs?: number;
+  maxAcceptablePingMs?: number;
   quietHoursStart: string;
   quietHoursEnd: string;
   autoDispatchWhatsApp: boolean;

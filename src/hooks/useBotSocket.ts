@@ -60,6 +60,7 @@ export interface SocketDiagnosticsSummary {
   bottleneckTwoSecFrames: number;
   avgDisplayMs: number;
   maxDisplayMs: number;
+  thresholdMs: number;
   estimatedClockOffsetMs: number | null;
   lastFrameAt: string | null;
   recentLogs: SocketDiagnosticEntry[];
@@ -76,6 +77,7 @@ let latestGlobalSummary: SocketDiagnosticsSummary = {
   bottleneckTwoSecFrames: 0,
   avgDisplayMs: 0,
   maxDisplayMs: 0,
+  thresholdMs: 2000,
   estimatedClockOffsetMs: null,
   lastFrameAt: null,
   recentLogs: [],
@@ -107,6 +109,7 @@ declare global {
       getLogs: () => SocketDiagnosticEntry[];
       clear: () => void;
       simulateMessage: (opts?: {simulatedDelayMs?: number; type?: string}) => void;
+      setThresholdMs: (thresholdMs: number) => void;
     };
   }
 }
@@ -197,6 +200,7 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
   const seqRef = useRef(0);
   const clockOffsetMsRef = useRef<number | null>(null);
   const retentionHoursRef = useRef<number>(24);
+  const thresholdMsRef = useRef<number>(BOTTLENECK_THRESHOLD_MS);
   const diagnosticLogsRef = useRef<SocketDiagnosticEntry[]>([]);
   const countersRef = useRef({
     totalFrames: 0,
@@ -209,6 +213,59 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
     lastFrameAt: null as string | null,
   });
 
+  const buildSummary = useCallback((): SocketDiagnosticsSummary => {
+    const total = countersRef.current.totalFrames;
+    const currentThreshold = thresholdMsRef.current;
+    const bottleneckCount = diagnosticLogsRef.current.filter(
+      (entry) => entry.totalDisplayMs > currentThreshold,
+    ).length;
+    return {
+      totalFrames: total,
+      deserializationErrors: countersRef.current.deserializationErrors,
+      schemaWarnings: countersRef.current.schemaWarnings,
+      delayedFrames: countersRef.current.delayedFrames,
+      bottleneckTwoSecFrames: bottleneckCount,
+      avgDisplayMs: total > 0 ? Number((countersRef.current.totalDisplayMsSum / total).toFixed(2)) : 0,
+      maxDisplayMs: Number(countersRef.current.maxDisplayMs.toFixed(2)),
+      thresholdMs: currentThreshold,
+      estimatedClockOffsetMs: clockOffsetMsRef.current,
+      lastFrameAt: countersRef.current.lastFrameAt,
+      recentLogs: diagnosticLogsRef.current,
+    };
+  }, []);
+
+  const applyThresholdMs = useCallback(
+    (nextThresholdMs: number) => {
+      const safeThreshold = Math.max(100, Math.min(30000, Math.round(Number(nextThresholdMs) || BOTTLENECK_THRESHOLD_MS)));
+      thresholdMsRef.current = safeThreshold;
+      diagnosticLogsRef.current = diagnosticLogsRef.current.map((entry) => {
+        const overThreshold = entry.totalDisplayMs > safeThreshold;
+        let nextStatus = entry.status;
+        if (
+          nextStatus !== 'deserialization_error' &&
+          nextStatus !== 'schema_warning' &&
+          nextStatus !== 'unhandled_type'
+        ) {
+          nextStatus = overThreshold
+            ? 'bottleneck_2s'
+            : entry.totalProcessingMs > PROCESSING_DELAY_THRESHOLD_MS
+              ? 'delayed'
+              : 'ok';
+        }
+        return {
+          ...entry,
+          status: nextStatus,
+          exceedsTwoSeconds: overThreshold,
+        };
+      });
+      countersRef.current.bottleneckTwoSecFrames = diagnosticLogsRef.current.filter(
+        (e) => e.exceedsTwoSeconds,
+      ).length;
+      notifyDiagnosticsListeners(buildSummary());
+    },
+    [buildSummary],
+  );
+
   useEffect(() => {
     const cfgHours = state?.botConfig?.diagnosticLogRetentionHours;
     if (typeof cfgHours === 'number' && cfgHours > 0) {
@@ -219,23 +276,15 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
         return Number.isNaN(ts) || ts >= cutoffMs;
       });
     }
-  }, [state?.botConfig?.diagnosticLogRetentionHours]);
-
-  const buildSummary = useCallback((): SocketDiagnosticsSummary => {
-    const total = countersRef.current.totalFrames;
-    return {
-      totalFrames: total,
-      deserializationErrors: countersRef.current.deserializationErrors,
-      schemaWarnings: countersRef.current.schemaWarnings,
-      delayedFrames: countersRef.current.delayedFrames,
-      bottleneckTwoSecFrames: countersRef.current.bottleneckTwoSecFrames,
-      avgDisplayMs: total > 0 ? Number((countersRef.current.totalDisplayMsSum / total).toFixed(2)) : 0,
-      maxDisplayMs: Number(countersRef.current.maxDisplayMs.toFixed(2)),
-      estimatedClockOffsetMs: clockOffsetMsRef.current,
-      lastFrameAt: countersRef.current.lastFrameAt,
-      recentLogs: diagnosticLogsRef.current,
-    };
-  }, []);
+    const cfgThreshold = state?.botConfig?.performanceAlertThresholdMs;
+    if (typeof cfgThreshold === 'number' && cfgThreshold >= 100) {
+      applyThresholdMs(cfgThreshold);
+    }
+  }, [
+    state?.botConfig?.diagnosticLogRetentionHours,
+    state?.botConfig?.performanceAlertThresholdMs,
+    applyThresholdMs,
+  ]);
 
   const recordDiagnostic = useCallback(
     (entry: SocketDiagnosticEntry) => {
@@ -328,7 +377,8 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
 
   const simulateDiagnosticMessage = useCallback(
     (opts?: {simulatedDelayMs?: number; type?: string}) => {
-      const delayMs = opts?.simulatedDelayMs ?? 2450;
+      const currentThreshold = thresholdMsRef.current;
+      const delayMs = opts?.simulatedDelayMs ?? Math.round(currentThreshold * 1.25);
       const msgType = opts?.type ?? 'price:updated';
       seqRef.current += 1;
       const seq = seqRef.current;
@@ -343,7 +393,7 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
       const totalDisplayMs = Number(
         (transitLagMs + parseDurationMs + handlerDurationMs + renderCommitMs).toFixed(2),
       );
-      const exceedsTwoSeconds = totalDisplayMs > BOTTLENECK_THRESHOLD_MS;
+      const exceedsTwoSeconds = totalDisplayMs > currentThreshold;
       const samplePayload = {
         id: `sim-${seq}`,
         name: 'Smart TV 55" 4K QLED (Teste de Performance)',
@@ -351,6 +401,7 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
         targetMaxPrice: 2299.0,
         simulatedDiagnostic: true,
         measuredPipelineMs: totalDisplayMs,
+        configuredThresholdMs: currentThreshold,
       };
 
       recordDiagnostic({
@@ -387,9 +438,10 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
         getLogs: () => diagnosticLogsRef.current,
         clear: clearDiagnostics,
         simulateMessage: simulateDiagnosticMessage,
+        setThresholdMs: applyThresholdMs,
       };
     }
-  }, [getDiagnosticsSummary, clearDiagnostics, simulateDiagnosticMessage]);
+  }, [getDiagnosticsSummary, clearDiagnostics, simulateDiagnosticMessage, applyThresholdMs]);
 
   const scheduleDisplayCommitRecord = useCallback(
     (
@@ -406,7 +458,7 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
         const totalDisplayMs = Number(
           (transitLag + baseEntry.totalProcessingMs + renderCommitMs).toFixed(3),
         );
-        const exceedsTwoSeconds = totalDisplayMs > BOTTLENECK_THRESHOLD_MS;
+        const exceedsTwoSeconds = totalDisplayMs > thresholdMsRef.current;
         let finalStatus = baseEntry.status;
         if (
           exceedsTwoSeconds &&
@@ -488,7 +540,7 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
         renderCommitMs: 0,
         totalProcessingMs: totalMs,
         totalDisplayMs: totalMs,
-        exceedsTwoSeconds: totalMs > BOTTLENECK_THRESHOLD_MS,
+        exceedsTwoSeconds: totalMs > thresholdMsRef.current,
         rawClockDeltaMs: null,
         estimatedTransitLagMs: null,
         payloadSummary: 'HTTP Snapshot Error',
@@ -569,7 +621,7 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
               renderCommitMs: 0,
               totalProcessingMs: parseDurationMs,
               totalDisplayMs: parseDurationMs,
-              exceedsTwoSeconds: parseDurationMs > BOTTLENECK_THRESHOLD_MS,
+              exceedsTwoSeconds: parseDurationMs > thresholdMsRef.current,
               rawClockDeltaMs: null,
               estimatedTransitLagMs: null,
               payloadSummary: `Frame JSON inválido (${rawByteSize} bytes)`,
@@ -598,7 +650,7 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
               renderCommitMs: 0,
               totalProcessingMs: parseDurationMs,
               totalDisplayMs: parseDurationMs,
-              exceedsTwoSeconds: parseDurationMs > BOTTLENECK_THRESHOLD_MS,
+              exceedsTwoSeconds: parseDurationMs > thresholdMsRef.current,
               rawClockDeltaMs: null,
               estimatedTransitLagMs: null,
               payloadSummary: 'Envelope WebSocket sem campo "type" válido',
@@ -809,7 +861,7 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
               renderCommitMs: 0,
               totalProcessingMs,
               totalDisplayMs,
-              exceedsTwoSeconds: totalDisplayMs > BOTTLENECK_THRESHOLD_MS,
+              exceedsTwoSeconds: totalDisplayMs > thresholdMsRef.current,
               rawClockDeltaMs,
               estimatedTransitLagMs,
               payloadSummary: summarizePayload(msg.type, msg.payload),

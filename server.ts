@@ -1482,6 +1482,8 @@ function createInitialState(): AppStateSnapshot {
     diagnosticLogRetentionHours: 24,
     lastDiagnosticCleanupAt: '',
     lastDiagnosticPrunedCount: 0,
+    performanceAlertThresholdMs: 2000,
+    maxAcceptablePingMs: 300,
     quietHoursStart: '23:00',
     quietHoursEnd: '07:00',
     botScheduleMode: '24h',
@@ -1860,6 +1862,16 @@ function loadState(): AppStateSnapshot {
             Number.isFinite(rawBotConfig.lastDiagnosticPrunedCount)
               ? Math.max(0, Math.round(rawBotConfig.lastDiagnosticPrunedCount))
               : 0,
+          performanceAlertThresholdMs:
+            typeof rawBotConfig.performanceAlertThresholdMs === 'number' &&
+            Number.isFinite(rawBotConfig.performanceAlertThresholdMs)
+              ? Math.max(100, Math.min(30000, Math.round(rawBotConfig.performanceAlertThresholdMs)))
+              : 2000,
+          maxAcceptablePingMs:
+            typeof rawBotConfig.maxAcceptablePingMs === 'number' &&
+            Number.isFinite(rawBotConfig.maxAcceptablePingMs)
+              ? Math.max(20, Math.min(15000, Math.round(rawBotConfig.maxAcceptablePingMs)))
+              : 300,
         };
 
         const groupForwardLog: GroupForwardEntry[] = Array.isArray(parsed.groupForwardLog)
@@ -12577,6 +12589,16 @@ async function startServer() {
         Number.isFinite(body.diagnosticLogRetentionHours)
           ? Math.max(1, Math.min(720, Math.round(body.diagnosticLogRetentionHours)))
           : state.botConfig.diagnosticLogRetentionHours || 24,
+      performanceAlertThresholdMs:
+        typeof body.performanceAlertThresholdMs === 'number' &&
+        Number.isFinite(body.performanceAlertThresholdMs)
+          ? Math.max(100, Math.min(30000, Math.round(body.performanceAlertThresholdMs)))
+          : state.botConfig.performanceAlertThresholdMs || 2000,
+      maxAcceptablePingMs:
+        typeof body.maxAcceptablePingMs === 'number' &&
+        Number.isFinite(body.maxAcceptablePingMs)
+          ? Math.max(20, Math.min(15000, Math.round(body.maxAcceptablePingMs)))
+          : state.botConfig.maxAcceptablePingMs || 300,
       quietHoursStart:
         typeof body.quietHoursStart === 'string'
           ? body.quietHoursStart

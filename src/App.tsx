@@ -88,6 +88,50 @@ const TAB_META: Record<ActiveTab, {title: string; shortLabel: string}> = {
   forwarder: {title: 'Encaminhador WhatsApp (Admin)', shortLabel: 'Encaminhador'},
 };
 
+type RadarPriceRange =
+  | 'all'
+  | 'up_to_50'
+  | '50_to_200'
+  | 'above_200'
+  | '200_to_1000'
+  | 'above_1000'
+  | 'in_target';
+
+const RADAR_PRICE_RANGE_OPTIONS: Array<{
+  id: RadarPriceRange;
+  label: string;
+  shortLabel: string;
+}> = [
+  {id: 'all', label: 'Todas as faixas de preço', shortLabel: 'Todos'},
+  {id: 'up_to_50', label: 'Até R$ 50', shortLabel: 'Até R$ 50'},
+  {id: '50_to_200', label: 'R$ 50 - R$ 200', shortLabel: 'R$ 50-200'},
+  {id: 'above_200', label: 'Acima de R$ 200', shortLabel: 'Acima de R$ 200'},
+  {id: '200_to_1000', label: 'R$ 200 - R$ 1.000', shortLabel: 'R$ 200-1.000'},
+  {id: 'above_1000', label: 'Acima de R$ 1.000', shortLabel: 'Acima de R$ 1.000'},
+  {id: 'in_target', label: 'Dentro do Preço Alvo', shortLabel: 'No Preço Alvo'},
+];
+
+function matchesRadarPriceRange(product: MonitoredProduct, range: RadarPriceRange): boolean {
+  const price = Number(product.bestPrice) || 0;
+  switch (range) {
+    case 'up_to_50':
+      return price <= 50;
+    case '50_to_200':
+      return price > 50 && price <= 200;
+    case 'above_200':
+      return price > 200;
+    case '200_to_1000':
+      return price > 200 && price <= 1000;
+    case 'above_1000':
+      return price > 1000;
+    case 'in_target':
+      return price <= product.targetMaxPrice;
+    case 'all':
+    default:
+      return true;
+  }
+}
+
 export default function App() {
   const {user, profile, isAdmin, savedDeals, whatsappSubscription, adminSubscribers} = useAuth();
   useCloudSessionSync();
@@ -98,6 +142,7 @@ export default function App() {
   const [selectedProductId, setSelectedProductId] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
+  const [priceRangeFilter, setPriceRangeFilter] = useState<RadarPriceRange>('all');
   const [showAddModal, setShowAddModal] = useState(false);
   const [shareTarget, setShareTarget] = useState<{
     product: MonitoredProduct;
@@ -229,10 +274,27 @@ export default function App() {
     return Array.from(set);
   }, [products]);
 
+  const priceRangeCounts = useMemo(() => {
+    const baseByCategory = products.filter(
+      (p) => categoryFilter === 'all' || p.category === categoryFilter,
+    );
+    return {
+      all: baseByCategory.length,
+      up_to_50: baseByCategory.filter((p) => matchesRadarPriceRange(p, 'up_to_50')).length,
+      '50_to_200': baseByCategory.filter((p) => matchesRadarPriceRange(p, '50_to_200')).length,
+      above_200: baseByCategory.filter((p) => matchesRadarPriceRange(p, 'above_200')).length,
+      '200_to_1000': baseByCategory.filter((p) => matchesRadarPriceRange(p, '200_to_1000')).length,
+      above_1000: baseByCategory.filter((p) => matchesRadarPriceRange(p, 'above_1000')).length,
+      in_target: baseByCategory.filter((p) => matchesRadarPriceRange(p, 'in_target')).length,
+    };
+  }, [products, categoryFilter]);
+
   const filteredProducts = useMemo(() => {
     const q = searchQuery.trim();
     const candidates = products.filter(
-      (p) => categoryFilter === 'all' || p.category === categoryFilter,
+      (p) =>
+        (categoryFilter === 'all' || p.category === categoryFilter) &&
+        matchesRadarPriceRange(p, priceRangeFilter),
     );
     if (!q) return candidates;
     return candidates
@@ -247,10 +309,13 @@ export default function App() {
       .filter((item) => item.evalRes.matches)
       .sort((a, b) => b.evalRes.score - a.evalRes.score)
       .map((item) => item.product);
-  }, [products, searchQuery, categoryFilter]);
+  }, [products, searchQuery, categoryFilter, priceRangeFilter]);
 
   const selectedProduct =
-    products.find((p) => p.id === selectedProductId) || filteredProducts[0] || products[0];
+    filteredProducts.find((p) => p.id === selectedProductId) ||
+    filteredProducts[0] ||
+    products.find((p) => p.id === selectedProductId) ||
+    products[0];
 
   const unreadAlertsCount = useMemo(() => alerts.filter((a) => !a.read).length, [alerts]);
   const activeStoresCount = useMemo(() => stores.filter((s) => s.active).length, [stores]);
@@ -1247,7 +1312,7 @@ export default function App() {
                   <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                     {/* Left Column: Monitored Products Feed */}
                     <div className="lg:col-span-5 space-y-3">
-                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                      <div className="flex flex-col gap-2">
                         <div className="relative flex-1 min-w-0">
                           <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                           <input
@@ -1258,19 +1323,79 @@ export default function App() {
                             className="w-full min-h-[42px] pl-10 pr-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#13141A] text-sm text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
                           />
                         </div>
-                        <select
-                          aria-label="Filtrar categoria"
-                          value={categoryFilter}
-                          onChange={(e) => setCategoryFilter(e.target.value)}
-                          className="min-h-[42px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#13141A] text-xs font-medium text-zinc-700 dark:text-zinc-300 shrink-0 sm:max-w-[150px]"
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <select
+                            aria-label="Filtrar categoria"
+                            value={categoryFilter}
+                            onChange={(e) => setCategoryFilter(e.target.value)}
+                            className="min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#13141A] text-xs font-medium text-zinc-700 dark:text-zinc-300"
+                          >
+                            <option value="all">Todas as categorias</option>
+                            {categories.map((cat) => (
+                              <option key={cat} value={cat}>
+                                {cat}
+                              </option>
+                            ))}
+                          </select>
+
+                          <select
+                            id="radar-price-range-select"
+                            aria-label="Filtrar por faixa de preço"
+                            value={priceRangeFilter}
+                            onChange={(e) => setPriceRangeFilter(e.target.value as RadarPriceRange)}
+                            className="min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#13141A] text-xs font-medium text-zinc-700 dark:text-zinc-300"
+                          >
+                            {RADAR_PRICE_RANGE_OPTIONS.map((opt) => (
+                              <option key={opt.id} value={opt.id}>
+                                {opt.label} ({priceRangeCounts[opt.id]})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        {/* Quick Budget Filter Buttons */}
+                        <div
+                          role="group"
+                          aria-label="Atalhos de faixa de preço"
+                          className="flex flex-wrap items-center gap-1.5"
                         >
-                          <option value="all">Todas</option>
-                          {categories.map((cat) => (
-                            <option key={cat} value={cat}>
-                              {cat}
-                            </option>
-                          ))}
-                        </select>
+                          {(
+                            [
+                              {id: 'all', label: 'Todos'},
+                              {id: 'up_to_50', label: 'Até R$ 50'},
+                              {id: '50_to_200', label: 'R$ 50-200'},
+                              {id: 'above_200', label: 'Acima de R$ 200'},
+                              {id: 'in_target', label: 'No Preço Alvo'},
+                            ] as Array<{id: RadarPriceRange; label: string}>
+                          ).map((chip) => {
+                            const active = priceRangeFilter === chip.id;
+                            const count = priceRangeCounts[chip.id];
+                            return (
+                              <button
+                                key={chip.id}
+                                type="button"
+                                onClick={() => setPriceRangeFilter(chip.id)}
+                                className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors inline-flex items-center gap-1.5 ${
+                                  active
+                                    ? 'bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 border-zinc-950 dark:border-yellow-400'
+                                    : 'bg-white dark:bg-[#13141A] text-zinc-600 dark:text-zinc-300 border-zinc-200 dark:border-zinc-800 hover:border-zinc-400 dark:hover:border-zinc-700'
+                                }`}
+                              >
+                                <span>{chip.label}</span>
+                                <span
+                                  className={`font-mono-num text-[10px] ${
+                                    active
+                                      ? 'text-yellow-400 dark:text-zinc-900 font-bold'
+                                      : 'text-zinc-400 dark:text-zinc-500'
+                                  }`}
+                                >
+                                  ({count})
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
 
                       <div className="flex items-center justify-between gap-2 text-xs text-zinc-500 dark:text-zinc-400">
@@ -1301,6 +1426,19 @@ export default function App() {
                               Nenhum produto encontrado para este filtro
                             </p>
                             <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                              {(priceRangeFilter !== 'all' || categoryFilter !== 'all' || searchQuery.trim()) && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPriceRangeFilter('all');
+                                    setCategoryFilter('all');
+                                    setSearchQuery('');
+                                  }}
+                                  className="min-h-[38px] px-4 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 text-zinc-800 dark:text-zinc-200 text-xs font-semibold whitespace-nowrap"
+                                >
+                                  Limpar filtros
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => void handleRefreshRadarItems()}

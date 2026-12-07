@@ -42,11 +42,27 @@ interface BotPingResponse {
 const PING_INTERVAL_MS = 10000;
 const MAX_SAMPLES = 16;
 
-export const BotSyncStatusMonitor: React.FC = () => {
+interface BotSyncStatusMonitorProps {
+  maxAcceptablePingMs?: number;
+  onUpdateMaxAcceptablePingMs?: (nextMs: number) => Promise<void> | void;
+}
+
+export const BotSyncStatusMonitor: React.FC<BotSyncStatusMonitorProps> = ({
+  maxAcceptablePingMs = 300,
+  onUpdateMaxAcceptablePingMs,
+}) => {
   const [samples, setSamples] = useState<PingSample[]>([]);
-  const [expectedThresholdMs, setExpectedThresholdMs] = useState<number>(300);
+  const [expectedThresholdMs, setExpectedThresholdMs] = useState<number>(maxAcceptablePingMs || 300);
+  const [inputPingMs, setInputPingMs] = useState<string>(String(maxAcceptablePingMs || 300));
   const [isPinging, setIsPinging] = useState(false);
   const [socketSummary, setSocketSummary] = useState<SocketDiagnosticsSummary | null>(null);
+
+  useEffect(() => {
+    if (typeof maxAcceptablePingMs === 'number' && maxAcceptablePingMs >= 20) {
+      setExpectedThresholdMs(maxAcceptablePingMs);
+      setInputPingMs(String(maxAcceptablePingMs));
+    }
+  }, [maxAcceptablePingMs]);
 
   useEffect(() => {
     return subscribeSocketDiagnostics((summary) => {
@@ -147,22 +163,31 @@ export const BotSyncStatusMonitor: React.FC = () => {
   }, [samples]);
 
   const avgProcessingMs = socketSummary?.avgDisplayMs ?? 0;
+  const isSlowConnectionPing =
+    metrics.avgPingMs > expectedThresholdMs || metrics.lastPingMs > expectedThresholdMs;
   const hasCriticalBottleneck =
     (socketSummary?.bottleneckTwoSecFrames ?? 0) > 0 ||
     metrics.lastPingMs > expectedThresholdMs * 2.5 ||
     (metrics.lastSample !== null && !metrics.lastSample.ok);
 
   const isAboveExpectedLimit =
-    hasCriticalBottleneck ||
-    metrics.avgPingMs > expectedThresholdMs ||
-    metrics.lastPingMs > expectedThresholdMs ||
-    avgProcessingMs > expectedThresholdMs;
+    hasCriticalBottleneck || isSlowConnectionPing || avgProcessingMs > expectedThresholdMs;
 
   const statusLevel: 'normal' | 'warning' | 'critical' = hasCriticalBottleneck
     ? 'critical'
     : isAboveExpectedLimit
       ? 'warning'
       : 'normal';
+
+  const handleCommitPingThreshold = async (rawValue: string) => {
+    const parsed = Number(rawValue);
+    const safeMs = Number.isFinite(parsed)
+      ? Math.max(20, Math.min(15000, Math.round(parsed)))
+      : 300;
+    setExpectedThresholdMs(safeMs);
+    setInputPingMs(String(safeMs));
+    await onUpdateMaxAcceptablePingMs?.(safeMs);
+  };
 
   return (
     <section
@@ -200,14 +225,21 @@ export const BotSyncStatusMonitor: React.FC = () => {
               Status de Sincronização (Servidor ↔ Bot)
             </h2>
 
-            {statusLevel === 'critical' && (
+            {isSlowConnectionPing && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-[11px] font-bold bg-red-600 text-white animate-pulse">
+                <AlertTriangle className="w-3.5 h-3.5" />
+                Conexão Lenta ({metrics.lastPingMs}ms &gt; {expectedThresholdMs}ms)
+              </span>
+            )}
+
+            {!isSlowConnectionPing && statusLevel === 'critical' && (
               <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-[11px] font-bold bg-red-600 text-white">
                 <AlertOctagon className="w-3.5 h-3.5" />
                 Alerta Crítico: Latência Acima do Limite
               </span>
             )}
 
-            {statusLevel === 'warning' && (
+            {!isSlowConnectionPing && statusLevel === 'warning' && (
               <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-[11px] font-bold bg-amber-500 text-zinc-950">
                 <AlertTriangle className="w-3.5 h-3.5" />
                 Atenção: Acima do Limite Esperado ({expectedThresholdMs}ms)
@@ -223,25 +255,42 @@ export const BotSyncStatusMonitor: React.FC = () => {
           </div>
 
           <p className="text-xs text-zinc-500 dark:text-zinc-400">
-            Monitora continuamente o tempo médio de resposta (ping RTT) entre o servidor e o motor do bot, exibindo alertas visuais sempre que o ping ou o processamento ultrapassarem o limite esperado.
+            Monitora continuamente o tempo médio de resposta (ping RTT) entre o servidor e o motor do bot, disparando uma notificação visual de <strong>Conexão Lenta</strong> sempre que o ping ultrapassar o limite configurado.
           </p>
         </div>
 
         {/* Controls */}
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 text-xs">
-            <span className="text-zinc-500 dark:text-zinc-400 font-medium">Limite esperado:</span>
-            <select
-              value={expectedThresholdMs}
-              onChange={(e) => setExpectedThresholdMs(Number(e.target.value))}
-              className="bg-transparent font-mono-num font-semibold text-zinc-900 dark:text-white focus:outline-none cursor-pointer"
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 text-xs">
+            <label
+              htmlFor="sync-max-ping-input"
+              className="text-zinc-500 dark:text-zinc-400 font-medium whitespace-nowrap"
             >
-              <option value={100}>100 ms</option>
-              <option value={200}>200 ms</option>
-              <option value={300}>300 ms</option>
-              <option value={500}>500 ms</option>
-              <option value={1000}>1000 ms</option>
-            </select>
+              Ping máx. aceitável (ms):
+            </label>
+            <input
+              id="sync-max-ping-input"
+              type="number"
+              min={20}
+              max={15000}
+              step={10}
+              value={inputPingMs}
+              onChange={(e) => {
+                setInputPingMs(e.target.value);
+                const val = Number(e.target.value);
+                if (Number.isFinite(val) && val >= 20) {
+                  setExpectedThresholdMs(Math.min(15000, Math.round(val)));
+                }
+              }}
+              onBlur={(e) => void handleCommitPingThreshold(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void handleCommitPingThreshold(inputPingMs);
+                }
+              }}
+              className="w-20 px-2 py-0.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#13141A] font-mono-num font-semibold text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
+            />
           </div>
 
           <button
@@ -259,38 +308,48 @@ export const BotSyncStatusMonitor: React.FC = () => {
             disabled={isPinging}
             onClick={() => void executePing(expectedThresholdMs + 420)}
             className="min-h-[34px] px-3 rounded-xl border border-amber-500/40 bg-amber-500/10 text-xs font-semibold text-amber-700 dark:text-yellow-300 hover:bg-amber-500/20 transition-colors inline-flex items-center gap-1.5 disabled:opacity-50"
-            title="Simula um pico de ping acima do limite esperado para testar os ícones de alerta visual"
+            title="Simula um pico de ping acima do limite aceitável para testar a notificação de Conexão Lenta"
           >
             <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />
-            <span>Simular Ping Alto</span>
+            <span>Simular Conexão Lenta</span>
           </button>
         </div>
       </div>
 
-      {/* Visual Alert Banner when above expected limit */}
+      {/* Visual Alert Notification when Slow Connection or Above Limit */}
       {isAboveExpectedLimit && (
         <div
           className={`p-3.5 rounded-xl border flex items-start gap-3 ${
-            statusLevel === 'critical'
-              ? 'bg-red-500/12 border-red-500/50 text-red-900 dark:text-red-200'
+            statusLevel === 'critical' || isSlowConnectionPing
+              ? 'bg-red-500/12 border-red-500/60 text-red-900 dark:text-red-200'
               : 'bg-amber-500/12 border-amber-500/50 text-amber-900 dark:text-yellow-200'
           }`}
         >
-          {statusLevel === 'critical' ? (
-            <AlertOctagon className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+          {statusLevel === 'critical' || isSlowConnectionPing ? (
+            <AlertOctagon className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5 animate-pulse" />
           ) : (
             <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-yellow-400 shrink-0 mt-0.5" />
           )}
           <div className="text-xs space-y-0.5">
-            <div className="font-bold">
-              {statusLevel === 'critical'
-                ? 'Tempo de resposta/processamento em nível crítico!'
-                : `Tempo de sincronização acima do limite configurado (${expectedThresholdMs}ms)`}
+            <div className="font-bold flex flex-wrap items-center gap-2">
+              <span>
+                {isSlowConnectionPing
+                  ? `Notificação de Conexão Lenta: Latência do servidor acima de ${expectedThresholdMs} ms!`
+                  : statusLevel === 'critical'
+                    ? 'Tempo de resposta/processamento em nível crítico!'
+                    : `Tempo de sincronização acima do limite configurado (${expectedThresholdMs}ms)`}
+              </span>
+              {isSlowConnectionPing && (
+                <span className="px-2 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold uppercase tracking-wider">
+                  Conexão Lenta
+                </span>
+              )}
             </div>
             <p className="opacity-90">
               Ping médio atual: <strong className="font-mono-num">{metrics.avgPingMs}ms</strong> (último:{' '}
-              <strong className="font-mono-num">{metrics.lastPingMs}ms</strong>) · Processamento médio no painel:{' '}
-              <strong className="font-mono-num">{avgProcessingMs.toFixed(1)}ms</strong>. Verifique a estabilidade da conexão ou os logs detalhados no monitor de performance abaixo.
+              <strong className="font-mono-num">{metrics.lastPingMs}ms</strong> · limite máximo aceitável:{' '}
+              <strong className="font-mono-num">{expectedThresholdMs}ms</strong>) · Processamento médio no painel:{' '}
+              <strong className="font-mono-num">{avgProcessingMs.toFixed(1)}ms</strong>.
             </p>
           </div>
         </div>
@@ -345,7 +404,7 @@ export const BotSyncStatusMonitor: React.FC = () => {
         {/* Message Pipeline Processing */}
         <div
           className={`p-3.5 rounded-xl border ${
-            avgProcessingMs > BOTTLENECK_THRESHOLD_MS
+            avgProcessingMs > (socketSummary?.thresholdMs || BOTTLENECK_THRESHOLD_MS)
               ? 'bg-red-500/10 border-red-500/50'
               : avgProcessingMs > expectedThresholdMs
                 ? 'bg-amber-500/10 border-amber-500/40'
@@ -354,7 +413,7 @@ export const BotSyncStatusMonitor: React.FC = () => {
         >
           <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400 flex items-center justify-between">
             <span>Processamento Médio (Bot)</span>
-            {avgProcessingMs > BOTTLENECK_THRESHOLD_MS ? (
+            {avgProcessingMs > (socketSummary?.thresholdMs || BOTTLENECK_THRESHOLD_MS) ? (
               <AlertOctagon className="w-3.5 h-3.5 text-red-500" />
             ) : avgProcessingMs > expectedThresholdMs ? (
               <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />
@@ -364,7 +423,7 @@ export const BotSyncStatusMonitor: React.FC = () => {
           </div>
           <div
             className={`mt-1 text-lg font-bold font-mono-num ${
-              avgProcessingMs > BOTTLENECK_THRESHOLD_MS
+              avgProcessingMs > (socketSummary?.thresholdMs || BOTTLENECK_THRESHOLD_MS)
                 ? 'text-red-600 dark:text-red-400'
                 : avgProcessingMs > expectedThresholdMs
                   ? 'text-amber-600 dark:text-yellow-400'
@@ -374,7 +433,7 @@ export const BotSyncStatusMonitor: React.FC = () => {
             {avgProcessingMs.toFixed(1)} ms
           </div>
           <div className="text-[10px] text-zinc-500 dark:text-zinc-400 mt-0.5">
-            Limite esperado: &le; {expectedThresholdMs} ms
+            Alerta vermelho: &gt; {socketSummary?.thresholdMs || BOTTLENECK_THRESHOLD_MS} ms
           </div>
         </div>
 

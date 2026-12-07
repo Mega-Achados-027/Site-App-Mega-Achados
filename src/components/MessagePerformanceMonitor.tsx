@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Download,
   Flame,
   Gauge,
   Trash2,
@@ -17,6 +18,7 @@ import {
   type SocketDiagnosticEntry,
   type SocketDiagnosticsSummary,
 } from '../hooks/useBotSocket.ts';
+import {exportDiagnosticLogsAsTxt} from '../utils/diagnosticReport.ts';
 
 type FilterMode = 'all' | 'bottlenecks' | 'errors';
 
@@ -46,6 +48,7 @@ export function MessagePerformanceMonitor() {
     bottleneckTwoSecFrames: 0,
     avgDisplayMs: 0,
     maxDisplayMs: 0,
+    thresholdMs: BOTTLENECK_THRESHOLD_MS,
     estimatedClockOffsetMs: null,
     lastFrameAt: null,
     recentLogs: [],
@@ -53,6 +56,8 @@ export function MessagePerformanceMonitor() {
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
   const [expandedSeq, setExpandedSeq] = useState<number | null>(null);
   const [isCollapsed, setIsCollapsed] = useState(false);
+  const [exportingTxt, setExportingTxt] = useState(false);
+  const [exportedFeedback, setExportedFeedback] = useState<string | null>(null);
 
   useEffect(() => {
     return subscribeSocketDiagnostics((nextSummary) => {
@@ -63,15 +68,18 @@ export function MessagePerformanceMonitor() {
     });
   }, []);
 
+  const activeThresholdMs = summary.thresholdMs || BOTTLENECK_THRESHOLD_MS;
+
   const filteredLogs = useMemo(() => {
     return summary.recentLogs.filter((entry) => {
-      const isOver2s = entry.exceedsTwoSeconds || entry.totalDisplayMs > BOTTLENECK_THRESHOLD_MS;
+      const isOverThreshold =
+        entry.exceedsTwoSeconds || entry.totalDisplayMs > activeThresholdMs;
       if (filterMode === 'bottlenecks') {
-        return isOver2s;
+        return isOverThreshold;
       }
       if (filterMode === 'errors') {
         return (
-          isOver2s ||
+          isOverThreshold ||
           entry.status === 'deserialization_error' ||
           entry.status === 'schema_warning' ||
           entry.status === 'unhandled_type' ||
@@ -80,18 +88,18 @@ export function MessagePerformanceMonitor() {
       }
       return true;
     });
-  }, [summary.recentLogs, filterMode]);
+  }, [summary.recentLogs, filterMode, activeThresholdMs]);
 
   const handleSimulateBottleneck = () => {
     window.__BOT_SOCKET_DIAGNOSTICS__?.simulateMessage({
-      simulatedDelayMs: 2480,
+      simulatedDelayMs: Math.round(activeThresholdMs * 1.25),
       type: 'price:updated',
     });
   };
 
   const handleSimulateFast = () => {
     window.__BOT_SOCKET_DIAGNOSTICS__?.simulateMessage({
-      simulatedDelayMs: 42,
+      simulatedDelayMs: Math.max(15, Math.min(80, Math.round(activeThresholdMs * 0.15))),
       type: 'alert:triggered',
     });
   };
@@ -99,6 +107,18 @@ export function MessagePerformanceMonitor() {
   const handleClearLogs = () => {
     window.__BOT_SOCKET_DIAGNOSTICS__?.clear();
     setExpandedSeq(null);
+  };
+
+  const handleExportTxt = async () => {
+    if (exportingTxt) return;
+    setExportingTxt(true);
+    try {
+      const result = await exportDiagnosticLogsAsTxt();
+      setExportedFeedback(`Exportado (${result.totalEntries} logs)`);
+      window.setTimeout(() => setExportedFeedback(null), 3500);
+    } finally {
+      setExportingTxt(false);
+    }
   };
 
   const hasActiveBottlenecks = summary.bottleneckTwoSecFrames > 0;
@@ -131,18 +151,23 @@ export function MessagePerformanceMonitor() {
               <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-[11px] font-bold bg-red-600 text-white">
                 <Flame className="w-3 h-3" />
                 {summary.bottleneckTwoSecFrames}{' '}
-                {summary.bottleneckTwoSecFrames === 1 ? 'Gargalo > 2s' : 'Gargalos > 2s'}
+                {summary.bottleneckTwoSecFrames === 1
+                  ? `Gargalo > ${activeThresholdMs}ms`
+                  : `Gargalos > ${activeThresholdMs}ms`}
               </span>
             ) : (
               <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
                 <CheckCircle2 className="w-3 h-3" />
-                Latência Normal (&lt; 2s)
+                Latência Normal (&le; {activeThresholdMs}ms)
               </span>
             )}
           </div>
           <p className="text-xs text-zinc-500 dark:text-zinc-400">
-            Mede o tempo completo de cada mensagem WebSocket desde a recepção, desserialização JSON, aplicação no estado até a renderização no painel. Mensagens acima de{' '}
-            <strong className="text-red-600 dark:text-red-400">2,0 segundos (2000ms)</strong> são destacadas em vermelho para depuração imediata.
+            Mede o tempo completo de cada mensagem WebSocket desde a recepção, desserialização JSON, aplicação no estado até a renderização no painel. Mensagens acima do limiar configurado de{' '}
+            <strong className="text-red-600 dark:text-red-400">
+              {activeThresholdMs} ms ({(activeThresholdMs / 1000).toFixed(2)}s)
+            </strong>{' '}
+            são destacadas em vermelho para depuração imediata.
           </p>
         </div>
 
@@ -151,7 +176,7 @@ export function MessagePerformanceMonitor() {
             type="button"
             onClick={handleSimulateFast}
             className="min-h-[34px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors inline-flex items-center gap-1.5"
-            title="Registra uma mensagem rápida de teste (< 100ms)"
+            title="Registra uma mensagem rápida abaixo do limiar configurado"
           >
             <Zap className="w-3.5 h-3.5 text-emerald-500" />
             <span>Testar Rápida</span>
@@ -161,10 +186,21 @@ export function MessagePerformanceMonitor() {
             type="button"
             onClick={handleSimulateBottleneck}
             className="min-h-[34px] px-3 rounded-xl border border-red-500/40 bg-red-500/10 text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-500/20 transition-colors inline-flex items-center gap-1.5"
-            title="Simula uma mensagem com latência > 2 segundos para testar o alerta vermelho"
+            title={`Simula uma mensagem com latência > ${activeThresholdMs}ms para testar o alerta vermelho`}
           >
             <AlertTriangle className="w-3.5 h-3.5 text-red-500" />
-            <span>Simular Gargalo (&gt; 2s)</span>
+            <span>Simular Gargalo (&gt; {activeThresholdMs}ms)</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleExportTxt()}
+            disabled={exportingTxt}
+            className="min-h-[34px] px-3 rounded-xl border border-amber-500/40 dark:border-yellow-400/40 bg-amber-500/10 dark:bg-yellow-400/10 text-xs font-semibold text-amber-800 dark:text-yellow-300 hover:bg-amber-500/20 dark:hover:bg-yellow-400/20 transition-colors inline-flex items-center gap-1.5 disabled:opacity-50"
+            title="Exporta o relatório completo de diagnóstico atual como um arquivo .txt para suporte técnico ou análise externa"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>{exportingTxt ? 'Exportando...' : exportedFeedback || 'Exportar Log (.txt)'}</span>
           </button>
 
           <button
@@ -211,7 +247,7 @@ export function MessagePerformanceMonitor() {
           </div>
           <div
             className={`mt-1 text-lg font-bold font-mono-num ${
-              summary.avgDisplayMs > BOTTLENECK_THRESHOLD_MS
+              summary.avgDisplayMs > activeThresholdMs
                 ? 'text-red-600 dark:text-red-400'
                 : 'text-zinc-900 dark:text-white'
             }`}
@@ -225,7 +261,7 @@ export function MessagePerformanceMonitor() {
 
         <div
           className={`p-3.5 rounded-xl border ${
-            summary.maxDisplayMs > BOTTLENECK_THRESHOLD_MS
+            summary.maxDisplayMs > activeThresholdMs
               ? 'bg-red-500/10 border-red-500/40'
               : 'bg-zinc-50 dark:bg-[#0B0C10] border-zinc-200/80 dark:border-zinc-800'
           }`}
@@ -234,13 +270,13 @@ export function MessagePerformanceMonitor() {
             <span>Pico de Processamento</span>
             <Gauge
               className={`w-3.5 h-3.5 ${
-                summary.maxDisplayMs > BOTTLENECK_THRESHOLD_MS ? 'text-red-500' : 'text-zinc-400'
+                summary.maxDisplayMs > activeThresholdMs ? 'text-red-500' : 'text-zinc-400'
               }`}
             />
           </div>
           <div
             className={`mt-1 text-lg font-bold font-mono-num ${
-              summary.maxDisplayMs > BOTTLENECK_THRESHOLD_MS
+              summary.maxDisplayMs > activeThresholdMs
                 ? 'text-red-600 dark:text-red-400'
                 : 'text-zinc-900 dark:text-white'
             }`}
@@ -248,7 +284,7 @@ export function MessagePerformanceMonitor() {
             {formatDurationLabel(summary.maxDisplayMs)}
           </div>
           <div className="text-[10px] text-zinc-500 dark:text-zinc-400 mt-0.5">
-            Limite crítico: 2,00s (2000ms)
+            Limiar vermelho: {activeThresholdMs} ms ({(activeThresholdMs / 1000).toFixed(2)}s)
           </div>
         </div>
 
@@ -260,7 +296,7 @@ export function MessagePerformanceMonitor() {
           }`}
         >
           <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400 flex items-center justify-between">
-            <span>Gargalos (&gt; 2 Segundos)</span>
+            <span>Gargalos (&gt; {activeThresholdMs}ms)</span>
             <AlertTriangle
               className={`w-3.5 h-3.5 ${
                 hasActiveBottlenecks ? 'text-red-500' : 'text-emerald-500'
@@ -312,7 +348,7 @@ export function MessagePerformanceMonitor() {
                 }`}
               >
                 <Flame className="w-3.5 h-3.5" />
-                <span>Acima de 2s ({summary.bottleneckTwoSecFrames})</span>
+                <span>Acima de {activeThresholdMs}ms ({summary.bottleneckTwoSecFrames})</span>
               </button>
               <button
                 type="button"
@@ -337,13 +373,13 @@ export function MessagePerformanceMonitor() {
             {filteredLogs.length === 0 ? (
               <div className="p-6 rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800 text-center text-xs text-zinc-500 dark:text-zinc-400">
                 {filterMode === 'bottlenecks'
-                  ? 'Nenhum log ultrapassou 2 segundos até o momento. Clique em "Simular Gargalo (> 2s)" acima para testar o destaque vermelho.'
+                  ? `Nenhum log ultrapassou o limiar configurado de ${activeThresholdMs}ms até o momento. Clique em "Simular Gargalo (> ${activeThresholdMs}ms)" acima para testar o destaque vermelho.`
                   : 'Nenhuma mensagem registrada neste filtro.'}
               </div>
             ) : (
               filteredLogs.map((entry: SocketDiagnosticEntry) => {
                 const isOverTwoSec =
-                  entry.exceedsTwoSeconds || entry.totalDisplayMs > BOTTLENECK_THRESHOLD_MS;
+                  entry.exceedsTwoSeconds || entry.totalDisplayMs > activeThresholdMs;
                 const isError =
                   entry.status === 'deserialization_error' ||
                   entry.status === 'schema_warning' ||
@@ -386,7 +422,7 @@ export function MessagePerformanceMonitor() {
                         {isOverTwoSec && (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold uppercase tracking-wider">
                             <AlertTriangle className="w-3 h-3" />
-                            Gargalo &gt; 2s
+                            Gargalo &gt; {activeThresholdMs}ms
                           </span>
                         )}
 

@@ -113,6 +113,57 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    build: {
+      chunkSizeWarningLimit: 600,
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'vendor-react',
+                test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+                priority: 50,
+              },
+              {
+                name: 'vendor-firestore',
+                test: /node_modules[\\/]@firebase[\\/]firestore/,
+                priority: 45,
+              },
+              {
+                name: 'vendor-firebase',
+                test: /node_modules[\\/](@firebase|firebase)[\\/]/,
+                priority: 40,
+              },
+              {
+                name: 'vendor-charts',
+                test: /node_modules[\\/](recharts|d3-|victory-vendor|internmap|decimal\.js-light)[\\/]/,
+                priority: 35,
+              },
+              {
+                name: 'vendor-ui',
+                test: /node_modules[\\/](lucide-react|motion|framer-motion)[\\/]/,
+                priority: 30,
+              },
+              {
+                name: 'vendor',
+                test: /node_modules[\\/]/,
+                priority: 20,
+              },
+              {
+                name: 'app-bot-automation',
+                test: /src[\\/]components[\\/](BotAutomationView|AdminWhatsAppDirectQrPanel|AdminWhatsAppForwarderView|AdminWhatsAppGroupMirrorPanel|AdminWhatsAppChannelMirrorPanel|AdminMercadoLivreConnector|WhatsAppWebhookTutorialPanel|WhatsAppConnectionHealthMonitor|MessagePerformanceMonitor|BotSyncStatusMonitor)/,
+                priority: 15,
+              },
+              {
+                name: 'app-comparison-views',
+                test: /src[\\/]components[\\/](TravelFlightsView|CustomerLinkCompareView|QuickCompareView|CouponsView|MemberDealsView|StoresAffiliatesView|SavingsReportView|AlertsInboxView)/,
+                priority: 12,
+              },
+            ],
+          },
+        },
+      },
+    },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
