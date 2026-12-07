@@ -75,6 +75,7 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
   const {isAdmin, getAdminAuthHeaders} = useAuth();
   const [status, setStatus] = useState<WhatsappDirectStatusPayload | null>(null);
   const [loadingInitial, setLoadingInitial] = useState(true);
+  const [refreshingStatus, setRefreshingStatus] = useState(false);
   const [busyConnect, setBusyConnect] = useState(false);
   const [busyDisconnect, setBusyDisconnect] = useState(false);
 
@@ -122,6 +123,16 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
       setLoadingInitial(false);
     }
   }, [isAdmin, getAdminAuthHeaders, onConnectionChange]);
+
+  const handleManualRefreshStatus = useCallback(async () => {
+    if (!isAdmin || refreshingStatus) return;
+    setRefreshingStatus(true);
+    try {
+      await fetchStatus();
+    } finally {
+      setRefreshingStatus(false);
+    }
+  }, [isAdmin, refreshingStatus, fetchStatus]);
 
   const loadGroups = useCallback(async () => {
     if (!isAdmin) return;
@@ -626,6 +637,18 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
                         ? '· Conectando aos servidores...'
                         : '· Desconectado'}
               </span>
+              <button
+                type="button"
+                disabled={refreshingStatus || loadingInitial}
+                onClick={() => void handleManualRefreshStatus()}
+                title="Verificar status da conexão no servidor agora"
+                className="min-h-[26px] px-2.5 py-0.5 rounded-lg border border-emerald-500/35 bg-white/80 dark:bg-[#0B0C10] hover:bg-emerald-50 dark:hover:bg-zinc-900 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 inline-flex items-center gap-1 transition-colors disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`w-3 h-3 ${refreshingStatus || loadingInitial ? 'animate-spin' : ''}`}
+                />
+                <span>{refreshingStatus ? 'Verificando...' : 'Atualizar Status'}</span>
+              </button>
             </div>
             <p className="mt-0.5 text-xs text-zinc-600 dark:text-zinc-400">
               Conecte seu WhatsApp escaneando o QR Code aqui no site — o servidor envia todas as promoções direto no grupo e no privado automaticamente, sem precisar de n8n, Evolution API ou Webhook.

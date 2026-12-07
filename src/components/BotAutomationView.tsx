@@ -1,4 +1,4 @@
-import React, {useEffect, useState} from 'react';
+import React, {useCallback, useEffect, useState} from 'react';
 import {
   Bell,
   Bot,
@@ -9,6 +9,7 @@ import {
   MessageCircle,
   Play,
   Pause,
+  RefreshCw,
   RotateCcw,
   Save,
   Send,
@@ -138,7 +139,7 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   onTestPush,
   onImportTelegram,
 }) => {
-  const {getAdminAuthHeaders} = useAuth();
+  const {isAdmin, getAdminAuthHeaders} = useAuth();
   const [phone, setPhone] = useState(botConfig.whatsappPhone);
   const [groupName, setGroupName] = useState(botConfig.whatsappGroupName);
   const [webhookUrl, setWebhookUrl] = useState(botConfig.whatsappWebhookUrl);
@@ -146,6 +147,47 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   const [scanInterval, setScanInterval] = useState(String(botConfig.scanIntervalSec));
   const [autoDispatchWA, setAutoDispatchWA] = useState(botConfig.autoDispatchWhatsApp);
   const [queueRemainingSec, setQueueRemainingSec] = useState<number | null>(null);
+
+  // Live server-side WhatsApp connection status & manual refresh state
+  const [waServerStatus, setWaServerStatus] = useState<
+    'disconnected' | 'connecting' | 'qr_ready' | 'connected' | 'error'
+  >('disconnected');
+  const [waServerConnected, setWaServerConnected] = useState<boolean>(false);
+  const [waConnectedPhone, setWaConnectedPhone] = useState<string | null>(null);
+  const [refreshingWaStatus, setRefreshingWaStatus] = useState<boolean>(false);
+
+  const handleRefreshWhatsappStatus = useCallback(
+    async (notifyChildren = true) => {
+      if (!isAdmin) return;
+      setRefreshingWaStatus(true);
+      try {
+        const headers = await getAdminAuthHeaders();
+        const res = await fetch('/api/admin/whatsapp-direct/status', {headers});
+        if (res.ok) {
+          const data = (await res.json()) as {
+            status?: 'disconnected' | 'connecting' | 'qr_ready' | 'connected' | 'error';
+            connected?: boolean;
+            connectedPhone?: string | null;
+          };
+          setWaServerConnected(Boolean(data.connected));
+          setWaServerStatus(data.status || (data.connected ? 'connected' : 'disconnected'));
+          setWaConnectedPhone(data.connectedPhone || null);
+        }
+        if (notifyChildren) {
+          window.dispatchEvent(new CustomEvent('megaachados:whatsapp-session-restored'));
+        }
+      } catch {
+        // Ignore transient network errors
+      } finally {
+        setRefreshingWaStatus(false);
+      }
+    },
+    [isAdmin, getAdminAuthHeaders],
+  );
+
+  useEffect(() => {
+    void handleRefreshWhatsappStatus(false);
+  }, [handleRefreshWhatsappStatus]);
 
   // Telegram Group/Channel auto-dispatch config (receives same offers as WhatsApp)
   const [tgGroupEnabled, setTgGroupEnabled] = useState(Boolean(botConfig.telegramGroupEnabled));
@@ -687,6 +729,13 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
       <AdminWhatsAppDirectQrPanel
         currentGroupJid={botConfig.whatsappGroupJid || ''}
         currentSenderPhone={phone || botConfig.whatsappPhone || ''}
+        onConnectionChange={(connected, connectedPhoneVal) => {
+          setWaServerConnected(connected);
+          setWaServerStatus(connected ? 'connected' : 'disconnected');
+          if (connectedPhoneVal !== undefined) {
+            setWaConnectedPhone(connectedPhoneVal);
+          }
+        }}
         onSelectGroup={async (picked) => {
           setGroupName(picked.subject);
           await onUpdateBotConfig({
@@ -708,13 +757,53 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
       <form onSubmit={handleSaveSettings} className="grid grid-cols-1 xl:grid-cols-12 gap-6">
         {/* WhatsApp Dispatch Config */}
         <section className="xl:col-span-7 rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 p-5 sm:p-6 space-y-4">
-          <div className="flex items-start justify-between gap-3">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
             <div>
-              <h2 className="text-base font-semibold text-zinc-950 dark:text-white flex items-center gap-2">
-                <MessageCircle className="w-4 h-4 text-amber-600 dark:text-yellow-400" />
-                Integração WhatsApp Exclusiva
-              </h2>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-base font-semibold text-zinc-950 dark:text-white flex items-center gap-2">
+                  <MessageCircle className="w-4 h-4 text-amber-600 dark:text-yellow-400" />
+                  <span>Integração WhatsApp Exclusiva</span>
+                </h2>
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-[11px] font-semibold border ${
+                    waServerConnected
+                      ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/30'
+                      : waServerStatus === 'connecting' || waServerStatus === 'qr_ready'
+                        ? 'bg-amber-500/10 text-amber-700 dark:text-yellow-400 border-amber-500/30'
+                        : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-700'
+                  }`}
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      waServerConnected
+                        ? 'bg-emerald-500'
+                        : waServerStatus === 'connecting' || waServerStatus === 'qr_ready'
+                          ? 'bg-amber-400 animate-pulse'
+                          : 'bg-zinc-400'
+                    }`}
+                  />
+                  <span>
+                    {waServerConnected
+                      ? `Conectado${waConnectedPhone ? ` (${waConnectedPhone})` : ''}`
+                      : waServerStatus === 'qr_ready'
+                        ? 'QR Code Pronto'
+                        : waServerStatus === 'connecting'
+                          ? 'Conectando...'
+                          : 'Desconectado'}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  disabled={refreshingWaStatus}
+                  onClick={() => void handleRefreshWhatsappStatus(true)}
+                  title="Verificar novamente o status da conexão WhatsApp direto no servidor"
+                  className="min-h-[28px] px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] hover:bg-zinc-100 dark:hover:bg-zinc-800 text-[11px] font-semibold text-zinc-700 dark:text-zinc-200 inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3 h-3 ${refreshingWaStatus ? 'animate-spin' : ''}`} />
+                  <span>{refreshingWaStatus ? 'Verificando...' : 'Atualizar Status'}</span>
+                </button>
+              </div>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
                 Define número ou grupo destino, webhook da API WhatsApp (opcional) e o modelo de mensagem com {'{link}'} de afiliado.
               </p>
             </div>
