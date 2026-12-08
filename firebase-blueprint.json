@@ -354,6 +354,94 @@
         }
       },
       "required": ["sessionBundle", "tag", "verified", "updatedByUid", "updatedAt"]
+    },
+    "WhatsappMirrorVault": {
+      "title": "WhatsappMirrorVault",
+      "description": "Strictly admin-only cloud persistence for WhatsApp Promo Group Mirror and Channel Mirror settings so monitored groups, channels, and conversion rules survive server restarts.",
+      "type": "object",
+      "properties": {
+        "groupMirror": {
+          "type": "object",
+          "description": "Group mirror configuration with enabled toggle, up to 15 monitored @g.us groups, and conversion rules.",
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "sourceGroups": {
+              "type": "array",
+              "description": "Up to 15 monitored source group objects ({jid, subject})."
+            },
+            "onlyWithConvertedAffiliateLink": {"type": "boolean"},
+            "replaceCompetitorInvites": {"type": "boolean"},
+            "appendFooter": {"type": "boolean"},
+            "preserveImage": {"type": "boolean"}
+          },
+          "required": [
+            "enabled",
+            "sourceGroups",
+            "onlyWithConvertedAffiliateLink",
+            "replaceCompetitorInvites",
+            "appendFooter",
+            "preserveImage"
+          ]
+        },
+        "channelMirror": {
+          "type": "object",
+          "description": "Channel mirror configuration with enabled toggle, up to 15 monitored @newsletter channels, and conversion rules.",
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "sourceChannels": {
+              "type": "array",
+              "description": "Up to 15 monitored source channel objects ({jid, name, inviteCode?, subscribers?, verified?})."
+            },
+            "onlyWithConvertedAffiliateLink": {"type": "boolean"},
+            "replaceCompetitorInvites": {"type": "boolean"},
+            "appendFooter": {"type": "boolean"},
+            "preserveImage": {"type": "boolean"}
+          },
+          "required": [
+            "enabled",
+            "sourceChannels",
+            "onlyWithConvertedAffiliateLink",
+            "replaceCompetitorInvites",
+            "appendFooter",
+            "preserveImage"
+          ]
+        },
+        "targetGroupJid": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Destination official WhatsApp group JID."
+        },
+        "targetGroupName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Destination official WhatsApp group display name."
+        },
+        "revision": {
+          "type": "number",
+          "description": "Monotonic revision number for mirror configuration saves."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Verified administrator UID who saved the mirror vault."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest mirror cloud backup."
+        }
+      },
+      "required": [
+        "groupMirror",
+        "channelMirror",
+        "targetGroupJid",
+        "targetGroupName",
+        "revision",
+        "updatedByUid",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -404,6 +492,12 @@
         "$ref": "#/entities/MlSessionVault"
       },
       "description": "Strictly admin-only cloud backup of the Mercado Livre Link Builder session (document id 'primary')."
+    },
+    "/whatsappMirrorVault/{docId}": {
+      "schema": {
+        "$ref": "#/entities/WhatsappMirrorVault"
+      },
+      "description": "Strictly admin-only cloud backup of WhatsApp group & channel mirror settings (document id 'primary')."
     }
   }
 }

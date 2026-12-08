@@ -23,6 +23,10 @@ export interface ExtractedUrlProductMetadata {
   searchQuery: string;
   imageUrl?: string;
   extractedPrice: number | null;
+  referencePrice?: number | null;
+  installments?: string;
+  couponCode?: string;
+  couponLabel?: string;
   brand?: string;
   sku?: string;
   model?: string;
@@ -138,7 +142,21 @@ async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
 }
 
 function unwrapEmbeddedDestinationUrl(urlObj: URL): string | null {
-  const EMBEDDED_PARAMS = ['go', 'next', 'url', 'redirect', 'redirect_url', 'target', 'ulp', 'deep_link_value', 'af_dp', 'u'];
+  const EMBEDDED_PARAMS = [
+    'go',
+    'next',
+    'url',
+    'redirect',
+    'redirect_url',
+    'redir',
+    'original_link',
+    'dl_target_url',
+    'target',
+    'ulp',
+    'deep_link_value',
+    'af_dp',
+    'u',
+  ];
   for (const param of EMBEDDED_PARAMS) {
     const val = urlObj.searchParams.get(param);
     if (!val) continue;
@@ -523,6 +541,7 @@ function extractProductFromJsonLd(html: string): {
   title?: string;
   imageUrl?: string;
   price?: number | null;
+  referencePrice?: number | null;
   brand?: string;
   sku?: string;
   model?: string;
@@ -533,6 +552,7 @@ function extractProductFromJsonLd(html: string): {
   let foundTitle: string | undefined;
   let foundImage: string | undefined;
   let foundPrice: number | null = null;
+  let foundReferencePrice: number | null = null;
   let foundBrand: string | undefined;
   let foundSku: string | undefined;
   let foundModel: string | undefined;
@@ -600,6 +620,12 @@ function extractProductFromJsonLd(html: string): {
             parseNumericPrice((offObj.priceSpecification as Record<string, unknown> | undefined)?.price);
           if (candidate !== null) {
             foundPrice = candidate;
+            const highCand =
+              parseNumericPrice(offObj.highPrice) ??
+              parseNumericPrice(offObj.listPrice);
+            if (highCand && highCand > candidate * 1.02) {
+              foundReferencePrice = highCand;
+            }
             break;
           }
         }
@@ -624,6 +650,7 @@ function extractProductFromJsonLd(html: string): {
     title: foundTitle,
     imageUrl: foundImage,
     price: foundPrice,
+    referencePrice: foundReferencePrice,
     brand: foundBrand,
     sku: foundSku,
     model: foundModel,
@@ -631,40 +658,309 @@ function extractProductFromJsonLd(html: string): {
   };
 }
 
+function extractStoreSpecificDomDetails(
+  html: string,
+  sourceDomain: string,
+): {
+  title?: string;
+  imageUrl?: string;
+  price?: number | null;
+  referencePrice?: number | null;
+  installments?: string;
+  couponCode?: string;
+  couponLabel?: string;
+} {
+  let title: string | undefined;
+  let imageUrl: string | undefined;
+  let price: number | null = null;
+  let referencePrice: number | null = null;
+  let installments: string | undefined;
+  let couponCode: string | undefined;
+  let couponLabel: string | undefined;
+
+  const isAmazon = sourceDomain.includes('amazon.') || sourceDomain === 'amzn.to';
+  const isMl =
+    sourceDomain.includes('mercadolivre.') ||
+    sourceDomain.includes('mercadolibre.') ||
+    sourceDomain === 'meli.la';
+
+  // 1. Amazon BR / Global DOM patterns
+  if (isAmazon) {
+    const amzTitleMatch =
+      html.match(/<span[^>]+id=["']productTitle["'][^>]*>([\s\S]*?)<\/span>/i) ||
+      html.match(/<h1[^>]+id=["']title["'][^>]*>([\s\S]*?)<\/h1>/i);
+    if (amzTitleMatch?.[1]) {
+      const cleaned = cleanProductTitle(amzTitleMatch[1]);
+      if (cleaned.length >= 4 && !BOT_WALL_TITLE_RE.test(cleaned)) {
+        title = cleaned;
+      }
+    }
+
+    const amzImgMatch =
+      html.match(/data-old-hires=["'](https:\/\/m\.media-amazon\.com\/images\/I\/[^"']+)["']/i) ||
+      html.match(/"hiRes"\s*:\s*"(https:\/\/m\.media-amazon\.com\/images\/I\/[^"]+)"/i) ||
+      html.match(/id=["']landingImage["'][^>]+src=["'](https:\/\/m\.media-amazon\.com\/images\/I\/[^"']+)["']/i) ||
+      html.match(/(https:\/\/m\.media-amazon\.com\/images\/I\/[A-Za-z0-9._+-]+\.jpg)/i);
+    if (amzImgMatch?.[1]) {
+      imageUrl = amzImgMatch[1];
+    }
+
+    const twisterPrice = html.match(/id=["']twister-plus-price-data-price["'][^>]+value=["']([0-9.,]+)["']/i);
+    const priceToPayMatch = html.match(
+      /priceToPay[\s\S]{0,650}?a-offscreen">\s*R\$[\s\u00a0]*([0-9.]+,[0-9]{2})<\/span>/i,
+    );
+    const corePriceMatch = html.match(
+      /id=["']corePrice(?:Display_desktop)?_feature_div["'][\s\S]{0,900}?a-offscreen">\s*R\$[\s\u00a0]*([0-9.]+,[0-9]{2})<\/span>/i,
+    );
+    const wholeFractionMatch = html.match(
+      /class=["'][^"']*a-price-whole[^"']*["'][^>]*>([0-9.]+)(?:<span[^>]*>[^<]*<\/span>)?<\/span>\s*<span[^>]+class=["'][^"']*a-price-fraction[^"']*["'][^>]*>([0-9]{2})<\/span>/i,
+    );
+    const anyOffscreenMatch = html.match(
+      /class=["']a-offscreen["']>\s*R\$[\s\u00a0]*([0-9.]+,[0-9]{2})<\/span>/i,
+    );
+
+    price =
+      parseNumericPrice(priceToPayMatch?.[1]) ??
+      parseNumericPrice(corePriceMatch?.[1]) ??
+      parseNumericPrice(twisterPrice?.[1]) ??
+      (wholeFractionMatch ? parseNumericPrice(`${wholeFractionMatch[1]},${wholeFractionMatch[2]}`) : null) ??
+      parseNumericPrice(anyOffscreenMatch?.[1]);
+
+    const basisPriceMatch =
+      html.match(
+        /(?:basisPrice|data-a-strike=["']true["'])[\s\S]{0,600}?a-offscreen">\s*(?:De:\s*)?R\$[\s\u00a0]*([0-9.]+,[0-9]{2})<\/span>/i,
+      ) || html.match(/De:\s*R\$[\s\u00a0]*([0-9.]+,[0-9]{2})/i);
+    const parsedBasis = parseNumericPrice(basisPriceMatch?.[1]);
+    if (parsedBasis && (!price || parsedBasis > price * 1.02)) {
+      referencePrice = parsedBasis;
+    }
+
+    const amzInstallmentsMatch = html.match(
+      /em\s+at[ée]\s+(\d{1,2}x\s+de\s+R\$[\s\u00a0]*[0-9.]+,[0-9]{2}(?:\s+sem\s+juros)?)/i,
+    );
+    if (amzInstallmentsMatch?.[1]) {
+      installments = amzInstallmentsMatch[1].replace(/\s+/g, ' ').trim();
+    }
+
+    // Check Amazon on-page coupon badge or promo code
+    const amzCodeMatch = html.match(
+      /(?:use\s+o\s+cupom|c[óo]digo\s+promocional|insira\s+o\s+c[óo]digo)\s*[:\-]?\s*([A-Z0-9]{4,20})\b/i,
+    );
+    const amzBadgeMatch = html.match(
+      /Aplicar\s+cupom\s+de\s+(R\$[\s\u00a0]*[0-9.]+(?:,[0-9]{2})?|\d+%)/i,
+    );
+    if (amzCodeMatch?.[1]) {
+      couponCode = amzCodeMatch[1].toUpperCase();
+      couponLabel = 'Cupom detectado na página da Amazon';
+    } else if (amzBadgeMatch?.[1]) {
+      const cleanVal = amzBadgeMatch[1].replace(/\s+/g, ' ').trim();
+      couponCode = `ATIVAR NA PÁGINA (${cleanVal} OFF)`;
+      couponLabel = `Cupom de ${cleanVal} para ativar na página da Amazon`;
+    }
+  }
+
+  // 2. Mercado Livre DOM & __PRELOADED_STATE__ patterns
+  if (isMl) {
+    const mlTitleMatch = html.match(/<h1[^>]+class=["'][^"']*ui-pdp-title[^"']*["'][^>]*>([\s\S]*?)<\/h1>/i);
+    if (mlTitleMatch?.[1]) {
+      const cleaned = cleanProductTitle(mlTitleMatch[1]);
+      if (cleaned.length >= 4 && !BOT_WALL_TITLE_RE.test(cleaned)) {
+        title = cleaned;
+      }
+    }
+
+    // Main price via itemprop="price" or ui-pdp-price__second-line or JSON state
+    const itempropPrices = [...html.matchAll(/<meta[^>]+itemprop=["']price["'][^>]+content=["']([0-9.,]+)["']/gi)]
+      .map((m) => parseNumericPrice(m[1]))
+      .filter((n): n is number => n !== null && n > 1);
+    if (itempropPrices.length > 0) {
+      price = itempropPrices[0];
+    }
+
+    if (price === null) {
+      const secondLineMatch = html.match(
+        /ui-pdp-price__second-line[\s\S]{0,650}?andes-money-amount__fraction[^>]*>([0-9.]+)<\/span>(?:[\s\S]{0,220}?andes-money-amount__cents[^>]*>([0-9]{2})<\/span>)?/i,
+      );
+      if (secondLineMatch?.[1]) {
+        price = parseNumericPrice(`${secondLineMatch[1]},${secondLineMatch[2] || '00'}`);
+      }
+    }
+
+    if (price === null) {
+      const jsonPriceMatch =
+        html.match(/"price"\s*:\s*([0-9]{1,6}(?:\.[0-9]{1,2})?)\s*,\s*"currency_id"\s*:\s*"BRL"/i) ||
+        html.match(/"price"\s*:\s*{"amount"\s*:\s*([0-9]{1,6}(?:\.[0-9]{1,2})?)/i);
+      if (jsonPriceMatch?.[1]) {
+        price = parseNumericPrice(jsonPriceMatch[1]);
+      }
+    }
+
+    // Old / previous price on Mercado Livre
+    const prevAmountMatch = html.match(
+      /andes-money-amount--previous[\s\S]{0,550}?andes-money-amount__fraction[^>]*>([0-9.]+)<\/span>(?:[\s\S]{0,220}?andes-money-amount__cents[^>]*>([0-9]{2})<\/span>)?/i,
+    );
+    if (prevAmountMatch?.[1]) {
+      const candPrev = parseNumericPrice(`${prevAmountMatch[1]},${prevAmountMatch[2] || '00'}`);
+      if (candPrev && (!price || candPrev > price * 1.02)) {
+        referencePrice = candPrev;
+      }
+    }
+    if (referencePrice === null) {
+      const origJsonMatch =
+        html.match(/"original_price"\s*:\s*([0-9]{1,6}(?:\.[0-9]{1,2})?)/i) ||
+        html.match(/"originalPrice"\s*:\s*([0-9]{1,6}(?:\.[0-9]{1,2})?)/i);
+      const candOrig = parseNumericPrice(origJsonMatch?.[1]);
+      if (candOrig && (!price || candOrig > price * 1.02)) {
+        referencePrice = candOrig;
+      }
+    }
+
+    // Installments on Mercado Livre
+    const mlInstMatch =
+      html.match(/(\d{1,2}x\s+(?:de\s+)?R\$[\s\u00a0]*[0-9.]+(?:,[0-9]{2})?\s+sem\s+juros)/i) ||
+      html.match(/em\s+(\d{1,2}x\s+R\$[\s\u00a0]*[0-9.]+(?:\s*,\s*[0-9]{2})?(?:\s+sem\s+juros)?)/i);
+    if (mlInstMatch?.[1]) {
+      installments = mlInstMatch[1].replace(/\s+/g, ' ').trim();
+    }
+
+    // On-page coupon on Mercado Livre
+    const mlCouponBadge = html.match(
+      /(?:Aplicar\s+cupom\s+de|Cupom\s+de)\s+(R\$[\s\u00a0]*[0-9.]+(?:,[0-9]{2})?|\d+%)\s*(?:OFF|de\s+desconto)?/i,
+    );
+    if (mlCouponBadge?.[1]) {
+      const cleanVal = mlCouponBadge[1].replace(/\s+/g, ' ').trim();
+      couponCode = `ATIVAR NA PÁGINA (${cleanVal} OFF)`;
+      couponLabel = `Cupom de ${cleanVal} disponível na página do Mercado Livre`;
+    }
+  }
+
+  // 3. Universal Next.js / Inline JSON / Brazilian e-commerce fallbacks (Magalu, Casas Bahia, KaBuM, Shopee, etc.)
+  if (price === null) {
+    const itempropAny = html.match(/itemprop=["']price["'][^>]+content=["']([0-9.,]+)["']/i);
+    const jsonBestPrice =
+      html.match(/"(?:bestPrice|priceWithDiscount|discountPrice|pixPrice|salePrice|lowPrice|spotPrice)"\s*:\s*"?([0-9]{1,6}(?:\.[0-9]{1,2})?)"?/i) ||
+      html.match(/"price"\s*:\s*"?([0-9]{2,6}\.[0-9]{2})"?/i);
+    const brlPorMatch = html.match(/(?:por|à\s+vista|no\s+pix)\s*:?\s*R\$[\s\u00a0]*([0-9.]+,[0-9]{2})/i);
+    price =
+      parseNumericPrice(itempropAny?.[1]) ??
+      parseNumericPrice(jsonBestPrice?.[1]) ??
+      parseNumericPrice(brlPorMatch?.[1]);
+  }
+
+  if (referencePrice === null) {
+    const jsonOldPrice = html.match(
+      /"(?:listPrice|oldPrice|originalPrice|old_price|original_price|regularPrice|highPrice)"\s*:\s*"?([0-9]{1,6}(?:\.[0-9]{1,2})?)"?/i,
+    );
+    const brlDeMatch = html.match(/\bDe\s*:?\s*R\$[\s\u00a0]*([0-9.]+,[0-9]{2})/i);
+    const candOld = parseNumericPrice(jsonOldPrice?.[1]) ?? parseNumericPrice(brlDeMatch?.[1]);
+    if (candOld && (!price || candOld > price * 1.02)) {
+      referencePrice = candOld;
+    }
+  }
+
+  if (!installments) {
+    const genericInstMatch = html.match(
+      /(\d{1,2}x\s+(?:sem\s+juros\s+de\s+|de\s+)R\$[\s\u00a0]*[0-9.]+,[0-9]{2}(?:\s+sem\s+juros)?)/i,
+    );
+    if (genericInstMatch?.[1]) {
+      installments = genericInstMatch[1].replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  if (!couponCode) {
+    const genericCouponMatch = html.match(
+      /(?:use\s+o\s+cupom|cupom\s+de\s+desconto|c[óo]digo\s+do\s+cupom)\s*[:\-]?\s*([A-Z0-9]{4,20})\b/i,
+    );
+    if (
+      genericCouponMatch?.[1] &&
+      !/^(HTML|HTTP|HTTPS|JSON|UTF8|TRUE|FALSE|NULL|BRASIL|OFERTA|PROMO)$/i.test(genericCouponMatch[1])
+    ) {
+      couponCode = genericCouponMatch[1].toUpperCase();
+      couponLabel = 'Cupom detectado na página do produto';
+    }
+  }
+
+  return {
+    title,
+    imageUrl,
+    price,
+    referencePrice,
+    installments,
+    couponCode,
+    couponLabel,
+  };
+}
+
 async function fetchKabumProductDetailsById(productId: string): Promise<{
   title?: string;
   price?: number | null;
+  referencePrice?: number | null;
   imageUrl?: string;
   brand?: string;
+  couponCode?: string;
 } | null> {
   try {
+    const headers = {
+      Accept: 'application/json',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36',
+    };
     const apiUrl = `https://servicespub.prod.api.aws.grupokabum.com.br/catalog/v2/products/${encodeURIComponent(productId)}`;
     const res = await fetch(apiUrl, {
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36',
-      },
+      headers,
       signal: AbortSignal.timeout(5000),
     });
-    if (!res.ok) return null;
-    const data = (await res.json()) as Record<string, any>;
-    const title = cleanProductTitle(String(data?.name || data?.attributes?.title || ''));
-    const price =
-      parseNumericPrice(data?.price?.priceWithDiscount) ??
-      parseNumericPrice(data?.price?.discountPrice) ??
-      parseNumericPrice(data?.price?.oldPrice) ??
-      parseNumericPrice(data?.attributes?.price_with_discount) ??
-      parseNumericPrice(data?.attributes?.price);
-    const photos = data?.photos?.g || data?.photos?.m || data?.attributes?.photos?.g || [];
-    const imageUrl = Array.isArray(photos) && typeof photos[0] === 'string' ? photos[0] : undefined;
-    const brand =
-      typeof data?.manufacturer?.name === 'string'
-        ? data.manufacturer.name
-        : typeof data?.attributes?.manufacturer?.name === 'string'
-        ? data.attributes.manufacturer.name
-        : undefined;
-    if (title && title.length >= 4) {
-      return { title, price, imageUrl, brand };
+    if (res.ok) {
+      const data = (await res.json()) as Record<string, any>;
+      const title = cleanProductTitle(String(data?.name || data?.attributes?.title || ''));
+      const price =
+        parseNumericPrice(data?.price?.priceWithDiscount) ??
+        parseNumericPrice(data?.price?.discountPrice) ??
+        parseNumericPrice(data?.attributes?.offer?.price_with_discount) ??
+        parseNumericPrice(data?.attributes?.price_with_discount) ??
+        parseNumericPrice(data?.price?.oldPrice) ??
+        parseNumericPrice(data?.attributes?.price);
+      const rawOld =
+        parseNumericPrice(data?.price?.oldPrice) ??
+        parseNumericPrice(data?.attributes?.old_price) ??
+        parseNumericPrice(data?.attributes?.price);
+      const referencePrice = rawOld && price && rawOld > price * 1.02 ? rawOld : null;
+      const photos = data?.photos?.g || data?.photos?.m || data?.attributes?.photos?.g || [];
+      const imageUrl = Array.isArray(photos) && typeof photos[0] === 'string' ? photos[0] : undefined;
+      const brand =
+        typeof data?.manufacturer?.name === 'string'
+          ? data.manufacturer.name
+          : typeof data?.attributes?.manufacturer?.name === 'string'
+          ? data.attributes.manufacturer.name
+          : undefined;
+      if (title && title.length >= 4) {
+        return { title, price, referencePrice, imageUrl, brand };
+      }
+    }
+
+    // Fallback to KaBuM catalog search endpoint by product ID
+    const searchUrl = `https://servicespub.prod.api.aws.grupokabum.com.br/catalog/v2/products?query=${encodeURIComponent(productId)}&page_number=1&page_size=4`;
+    const searchRes = await fetch(searchUrl, {
+      headers,
+      signal: AbortSignal.timeout(5000),
+    });
+    if (searchRes.ok) {
+      const payload = (await searchRes.json()) as {data?: Array<Record<string, any>>};
+      const item = (payload.data || []).find((it) => String(it?.id) === String(productId)) || payload.data?.[0];
+      const attrs = item?.attributes;
+      if (attrs) {
+        const title = cleanProductTitle(String(attrs.title || ''));
+        const price =
+          parseNumericPrice(attrs.offer?.price_with_discount) ??
+          parseNumericPrice(attrs.price_with_discount) ??
+          parseNumericPrice(attrs.price);
+        const rawOld = parseNumericPrice(attrs.old_price) ?? parseNumericPrice(attrs.price);
+        const referencePrice = rawOld && price && rawOld > price * 1.02 ? rawOld : null;
+        const imageUrl = attrs.photos?.g?.[0] || attrs.photos?.m?.[0] || undefined;
+        const brand = typeof attrs.manufacturer?.name === 'string' ? attrs.manufacturer.name : undefined;
+        if (title && title.length >= 4) {
+          return { title, price, referencePrice, imageUrl, brand };
+        }
+      }
     }
   } catch {
     // Ignore API fallback error
@@ -729,6 +1025,10 @@ export async function extractProductMetadataFromAnyUrl(
   let title = '';
   let imageUrl: string | undefined;
   let extractedPrice: number | null = null;
+  let referencePrice: number | null = null;
+  let installments: string | undefined;
+  let couponCode: string | undefined;
+  let couponLabel: string | undefined;
   let brand: string | undefined;
   let sku: string | undefined;
   let model: string | undefined;
@@ -739,10 +1039,26 @@ export async function extractProductMetadataFromAnyUrl(
     if (ld.title && ld.title.length >= 4) title = ld.title;
     if (ld.imageUrl) imageUrl = ld.imageUrl;
     if (ld.price !== null && ld.price !== undefined) extractedPrice = ld.price;
+    if (ld.referencePrice !== null && ld.referencePrice !== undefined) referencePrice = ld.referencePrice;
     if (ld.brand) brand = ld.brand;
     if (ld.sku) sku = ld.sku;
     if (ld.model) model = ld.model;
     if (ld.gtin) gtin = ld.gtin;
+
+    const domDetails = extractStoreSpecificDomDetails(html, sourceDomain);
+    if (!title && domDetails.title) title = domDetails.title;
+    if (!imageUrl && domDetails.imageUrl) imageUrl = domDetails.imageUrl;
+    if (extractedPrice === null && domDetails.price !== null && domDetails.price !== undefined) {
+      extractedPrice = domDetails.price;
+    }
+    if (referencePrice === null && domDetails.referencePrice !== null && domDetails.referencePrice !== undefined) {
+      referencePrice = domDetails.referencePrice;
+    }
+    if (domDetails.installments) installments = domDetails.installments;
+    if (domDetails.couponCode) {
+      couponCode = domDetails.couponCode;
+      couponLabel = domDetails.couponLabel;
+    }
 
     if (!title) {
       const ogTitle =
@@ -778,6 +1094,10 @@ export async function extractProductMetadataFromAnyUrl(
       title = '';
       imageUrl = undefined;
       extractedPrice = null;
+      referencePrice = null;
+      installments = undefined;
+      couponCode = undefined;
+      couponLabel = undefined;
     } else {
       if (!imageUrl) {
         const ogImg =
@@ -807,6 +1127,7 @@ export async function extractProductMetadataFromAnyUrl(
       if (kbData) {
         if (!title && kbData.title) title = kbData.title;
         if (extractedPrice === null && kbData.price) extractedPrice = kbData.price;
+        if (referencePrice === null && kbData.referencePrice) referencePrice = kbData.referencePrice;
         if (!imageUrl && kbData.imageUrl) imageUrl = kbData.imageUrl;
         if (!brand && kbData.brand) brand = kbData.brand;
       }
@@ -818,6 +1139,14 @@ export async function extractProductMetadataFromAnyUrl(
     const asinMatch = bestProductUrlObj.pathname.match(/(?:\/dp\/|\/gp\/product\/)(B0[A-Z0-9]{8})/i);
     if (asinMatch?.[1]) {
       sku = asinMatch[1].toUpperCase();
+    }
+  }
+
+  // Mercado Livre MLB ID extraction from URL
+  if (!sku && (sourceDomain.includes('mercadolivre.') || sourceDomain.includes('mercadolibre.'))) {
+    const mlbMatch = bestProductUrlObj.href.match(/\b(MLB-?\d{6,14})\b/i);
+    if (mlbMatch?.[1]) {
+      sku = mlbMatch[1].toUpperCase().replace('-', '');
     }
   }
 
@@ -859,6 +1188,10 @@ export async function extractProductMetadataFromAnyUrl(
     searchQuery,
     imageUrl,
     extractedPrice,
+    referencePrice,
+    installments,
+    couponCode,
+    couponLabel,
     brand: identity.brand || brand,
     sku,
     model: model || identity.modelCodes[0],

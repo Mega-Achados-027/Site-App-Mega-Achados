@@ -250,6 +250,128 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidGroupMirrorSourceItem(item) {
+      return item is map
+        && item.keys().hasAll(['jid', 'subject'])
+        && item.keys().hasOnly(['jid', 'subject'])
+        && item.jid is string
+        && item.jid.size() >= 6
+        && item.jid.size() <= 120
+        && item.jid.matches('^.+@g\\.us$')
+        && item.subject is string
+        && item.subject.size() >= 1
+        && item.subject.size() <= 120;
+    }
+
+    function isValidGroupMirrorConfig(cfg) {
+      return cfg is map
+        && cfg.keys().hasAll([
+          'enabled',
+          'sourceGroups',
+          'onlyWithConvertedAffiliateLink',
+          'replaceCompetitorInvites',
+          'appendFooter',
+          'preserveImage'
+        ])
+        && cfg.keys().hasOnly([
+          'enabled',
+          'sourceGroups',
+          'onlyWithConvertedAffiliateLink',
+          'replaceCompetitorInvites',
+          'appendFooter',
+          'preserveImage'
+        ])
+        && cfg.enabled is bool
+        && cfg.onlyWithConvertedAffiliateLink is bool
+        && cfg.replaceCompetitorInvites is bool
+        && cfg.appendFooter is bool
+        && cfg.preserveImage is bool
+        && cfg.sourceGroups is list
+        && cfg.sourceGroups.size() <= 15
+        && (cfg.sourceGroups.size() == 0
+          || (isValidGroupMirrorSourceItem(cfg.sourceGroups[0])
+            && isValidGroupMirrorSourceItem(cfg.sourceGroups[cfg.sourceGroups.size() - 1])));
+    }
+
+    function isValidChannelMirrorSourceItem(item) {
+      return item is map
+        && item.keys().hasAll(['jid', 'name'])
+        && item.keys().hasOnly(['jid', 'name', 'inviteCode', 'subscribers', 'verified'])
+        && item.jid is string
+        && item.jid.size() >= 12
+        && item.jid.size() <= 120
+        && item.jid.matches('^.+@newsletter$')
+        && item.name is string
+        && item.name.size() >= 1
+        && item.name.size() <= 120
+        && (!('inviteCode' in item) || (item.inviteCode is string && item.inviteCode.size() <= 80))
+        && (!('subscribers' in item) || (item.subscribers is number && item.subscribers >= 0 && item.subscribers <= 1000000000))
+        && (!('verified' in item) || item.verified is bool);
+    }
+
+    function isValidChannelMirrorConfig(cfg) {
+      return cfg is map
+        && cfg.keys().hasAll([
+          'enabled',
+          'sourceChannels',
+          'onlyWithConvertedAffiliateLink',
+          'replaceCompetitorInvites',
+          'appendFooter',
+          'preserveImage'
+        ])
+        && cfg.keys().hasOnly([
+          'enabled',
+          'sourceChannels',
+          'onlyWithConvertedAffiliateLink',
+          'replaceCompetitorInvites',
+          'appendFooter',
+          'preserveImage'
+        ])
+        && cfg.enabled is bool
+        && cfg.onlyWithConvertedAffiliateLink is bool
+        && cfg.replaceCompetitorInvites is bool
+        && cfg.appendFooter is bool
+        && cfg.preserveImage is bool
+        && cfg.sourceChannels is list
+        && cfg.sourceChannels.size() <= 15
+        && (cfg.sourceChannels.size() == 0
+          || (isValidChannelMirrorSourceItem(cfg.sourceChannels[0])
+            && isValidChannelMirrorSourceItem(cfg.sourceChannels[cfg.sourceChannels.size() - 1])));
+    }
+
+    function isValidWhatsappMirrorVault(data) {
+      return data.keys().hasAll([
+          'groupMirror',
+          'channelMirror',
+          'targetGroupJid',
+          'targetGroupName',
+          'revision',
+          'updatedByUid',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'groupMirror',
+          'channelMirror',
+          'targetGroupJid',
+          'targetGroupName',
+          'revision',
+          'updatedByUid',
+          'updatedAt'
+        ])
+        && isValidGroupMirrorConfig(data.groupMirror)
+        && isValidChannelMirrorConfig(data.channelMirror)
+        && data.targetGroupJid is string
+        && data.targetGroupJid.size() <= 120
+        && data.targetGroupName is string
+        && data.targetGroupName.size() <= 120
+        && data.revision is number
+        && data.revision >= 0
+        && data.revision <= 1000000000
+        && data.updatedByUid == request.auth.uid
+        && isValidId(data.updatedByUid)
+        && data.updatedAt is timestamp;
+    }
+
     // --- Collection: /admins/{uid} ---
     match /admins/{uid} {
       allow get: if isSignedIn() && isValidId(uid) && (isOwner(uid) || isAdmin());
@@ -464,6 +586,32 @@ service cloud.firestore {
           'sessionBundle',
           'tag',
           'verified',
+          'updatedByUid',
+          'updatedAt'
+        ]);
+      allow delete: if isVerified() && docId == 'primary' && isAdmin();
+    }
+
+    // --- Collection: /whatsappMirrorVault/{docId} (Strictly Admin-only cloud persistence for Group & Channel Mirror) ---
+    match /whatsappMirrorVault/{docId} {
+      allow get: if isVerified() && docId == 'primary' && isAdmin();
+      allow list: if false;
+      allow create: if isVerified()
+        && docId == 'primary'
+        && isValidWhatsappMirrorVault(incoming())
+        && incoming().updatedAt == request.time
+        && isAdmin();
+      allow update: if isVerified()
+        && docId == 'primary'
+        && isValidWhatsappMirrorVault(incoming())
+        && incoming().updatedAt == request.time
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'groupMirror',
+          'channelMirror',
+          'targetGroupJid',
+          'targetGroupName',
+          'revision',
           'updatedByUid',
           'updatedAt'
         ]);

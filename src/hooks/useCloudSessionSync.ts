@@ -1,17 +1,26 @@
 import {useEffect, useRef} from 'react';
 import {useAuth} from '../contexts/AuthContext.tsx';
 import {auth} from '../firebase.ts';
+import type {
+  WhatsappChannelMirrorConfig,
+  WhatsappGroupMirrorConfig,
+} from '../types.ts';
 import {
+  computeMirrorConfigSignature,
+  isMirrorConfigDefault,
+  readWhatsappMirrorFromCloud,
   restoreMlSessionFromCloud,
+  restoreWhatsappMirrorFromCloud,
   restoreWhatsappSessionFromCloud,
   saveMlSessionToCloud,
+  saveWhatsappMirrorToCloud,
   saveWhatsappSessionToCloud,
 } from '../utils/cloudSessionVault.ts';
 
 /**
- * Automatically keeps the admin's WhatsApp QR session and Mercado Livre Link Builder
- * session permanently backed up in Firestore and silently restored whenever an
- * ephemeral server container (like Render Free Tier) restarts or wakes from sleep.
+ * Automatically keeps the admin's WhatsApp QR session, Mercado Livre Link Builder
+ * session, and Group/Channel Mirror configs backed up in Firestore and silently
+ * restored whenever an ephemeral server container restarts or wakes from sleep.
  */
 export function useCloudSessionSync() {
   const {isAdmin, authReady, getAdminAuthHeaders} = useAuth();
@@ -22,6 +31,9 @@ export function useCloudSessionSync() {
   const lastBackedUpWaRevisionRef = useRef<number>(0);
   const lastBackedUpWaBootIdRef = useRef<string | null>(null);
   const backedUpMlBootIdRef = useRef<string | null>(null);
+  const syncedMirrorBootIdRef = useRef<string | null>(null);
+  const lastMirrorSignatureRef = useRef<string | null>(null);
+  const lastBootIdRef = useRef<string>('default-boot');
   const syncInFlightRef = useRef(false);
   const lastSyncStartRef = useRef(0);
 
@@ -34,10 +46,22 @@ export function useCloudSessionSync() {
       lastBackedUpWaRevisionRef.current = 0;
       lastBackedUpWaBootIdRef.current = null;
       backedUpMlBootIdRef.current = null;
+      syncedMirrorBootIdRef.current = null;
+      lastMirrorSignatureRef.current = null;
       return;
     }
 
     let cancelled = false;
+
+    const handleMirrorSyncedEvent = (event: Event) => {
+      const detail = (event as CustomEvent<{signature?: string}>).detail;
+      if (detail?.signature) {
+        lastMirrorSignatureRef.current = detail.signature;
+      }
+      syncedMirrorBootIdRef.current = lastBootIdRef.current;
+    };
+
+    window.addEventListener('megaachados:mirror-cloud-synced', handleMirrorSyncedEvent);
 
     const runSync = async (forceCheck = false) => {
       if (cancelled || syncInFlightRef.current) return;
@@ -65,6 +89,7 @@ export function useCloudSessionSync() {
             if (waStatus.serverBootId) {
               currentBootId = waStatus.serverBootId;
             }
+            lastBootIdRef.current = currentBootId;
 
             if (waStatus.connected) {
               localHealAttemptsRef.current = 0;
@@ -188,6 +213,82 @@ export function useCloudSessionSync() {
         } catch {
           // Non-fatal ML sync check
         }
+
+        // 3. WhatsApp Group & Channel Mirror Configs (once per serverBootId to keep Firestore quota minimal)
+        if (!cancelled && syncedMirrorBootIdRef.current !== currentBootId) {
+          try {
+            const mirrorStateRes = await fetch('/api/admin/whatsapp-mirror/cloud-state', {headers});
+            if (mirrorStateRes.ok && !cancelled) {
+              const serverState = (await mirrorStateRes.json()) as {
+                serverBootId?: string;
+                mirrorUpdatedOnServer?: boolean;
+                groupMirror?: WhatsappGroupMirrorConfig;
+                channelMirror?: WhatsappChannelMirrorConfig;
+                targetGroupJid?: string;
+                targetGroupName?: string;
+              };
+              const effectiveBootId = serverState.serverBootId || currentBootId;
+              lastBootIdRef.current = effectiveBootId;
+
+              if (serverState.groupMirror && serverState.channelMirror) {
+                const serverSnapshot = {
+                  groupMirror: serverState.groupMirror,
+                  channelMirror: serverState.channelMirror,
+                  targetGroupJid: serverState.targetGroupJid || '',
+                  targetGroupName: serverState.targetGroupName || '',
+                };
+                const serverIsDefault = isMirrorConfigDefault(
+                  serverSnapshot.groupMirror,
+                  serverSnapshot.channelMirror,
+                );
+                const serverSig = computeMirrorConfigSignature(serverSnapshot);
+
+                const cloudRecord = await readWhatsappMirrorFromCloud();
+                if (!cancelled) {
+                  if (cloudRecord) {
+                    const cloudIsDefault = isMirrorConfigDefault(
+                      cloudRecord.groupMirror,
+                      cloudRecord.channelMirror,
+                    );
+                    const cloudSig = computeMirrorConfigSignature(cloudRecord);
+
+                    if (!serverState.mirrorUpdatedOnServer && serverIsDefault && !cloudIsDefault) {
+                      const restored = await restoreWhatsappMirrorFromCloud(headers, cloudRecord);
+                      if (!cancelled && restored.restored) {
+                        syncedMirrorBootIdRef.current = effectiveBootId;
+                        lastMirrorSignatureRef.current = restored.signature || cloudSig;
+                      }
+                    } else if (
+                      serverState.mirrorUpdatedOnServer &&
+                      cloudSig !== serverSig &&
+                      lastMirrorSignatureRef.current !== serverSig
+                    ) {
+                      const saved = await saveWhatsappMirrorToCloud(headers, serverSnapshot);
+                      if (!cancelled && saved.ok) {
+                        syncedMirrorBootIdRef.current = effectiveBootId;
+                        lastMirrorSignatureRef.current = saved.signature || serverSig;
+                      }
+                    } else {
+                      syncedMirrorBootIdRef.current = effectiveBootId;
+                      lastMirrorSignatureRef.current = cloudSig;
+                    }
+                  } else if (!serverIsDefault || Boolean(serverSnapshot.targetGroupJid)) {
+                    const saved = await saveWhatsappMirrorToCloud(headers, serverSnapshot);
+                    if (!cancelled && saved.ok) {
+                      syncedMirrorBootIdRef.current = effectiveBootId;
+                      lastMirrorSignatureRef.current = saved.signature || serverSig;
+                    }
+                  } else {
+                    syncedMirrorBootIdRef.current = effectiveBootId;
+                    lastMirrorSignatureRef.current = serverSig;
+                  }
+                }
+              }
+            }
+          } catch {
+            // Non-fatal mirror sync check — next tick or boot will retry
+          }
+        }
       } catch {
         // Ignore transient sync error
       } finally {
@@ -213,6 +314,7 @@ export function useCloudSessionSync() {
 
     return () => {
       cancelled = true;
+      window.removeEventListener('megaachados:mirror-cloud-synced', handleMirrorSyncedEvent);
       window.removeEventListener('focus', handleVisibilityOrOnline);
       window.removeEventListener('online', handleVisibilityOrOnline);
       document.removeEventListener('visibilitychange', handleVisibilityOrOnline);

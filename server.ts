@@ -467,6 +467,14 @@ function buildValidStoreSearchUrl(store: StoreConfig, productNameOrSlug: string)
 
 function isFakeProductUrl(url: string): boolean {
   if (!url) return true;
+  if (
+    /337492810/i.test(url) ||
+    /\b(?:B09X1Y2Z3W|B07FMF7J8K|B07FMF3G2M|B08L5MN29P|B084G8K1R2|B084G9W2L5|B07V39K8M4|B0B8M9N1P3|B09K4L7M2N|B08H5J6K7L|B09M7P8Q9R|B07V48X7L9)\b/i.test(
+      url,
+    )
+  ) {
+    return true;
+  }
   // Real KaBuM! product URLs always have a numeric product ID: /produto/123456
   if (/kabum\.com\.br\/produto\/\d+/i.test(url)) return false;
   // Real Magazine Luiza / Magazine Você product URLs always contain /p/<sku>
@@ -1372,7 +1380,7 @@ function createInitialState(): AppStateSnapshot {
       brand: 'Monster',
       sku: 'MNSTR-473-6PK',
       slug: 'energetico-monster-energy-473ml',
-      imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
+      imageUrl: 'https://m.media-amazon.com/images/I/61zJofTCTnL._AC_UL320_.jpg',
       basePrice: 53.9,
       targetMinPrice: 36.9,
       targetMaxPrice: 47.9,
@@ -2243,6 +2251,283 @@ function getPublicStatePayload(): AppStateSnapshot {
   };
 }
 
+interface PromobitUrlValidationResult {
+  ok: boolean;
+  productExists: boolean;
+  title: string | null;
+  price: number | null;
+  oldPrice: number | null;
+  imageUrl: string | null;
+  couponCode: string | null;
+}
+
+const promobitValidationCache = new Map<
+  string,
+  {result: PromobitUrlValidationResult; cachedAt: number}
+>();
+
+async function fetchPromobitUrlValidation(
+  rawUrl: string,
+): Promise<PromobitUrlValidationResult | null> {
+  const clean = String(rawUrl || '').trim();
+  if (!clean || !/^https?:\/\//i.test(clean)) return null;
+
+  const cached = promobitValidationCache.get(clean);
+  if (cached && Date.now() - cached.cachedAt < 10 * 60 * 1000) {
+    return cached.result;
+  }
+
+  try {
+    const resp = await fetch(
+      `https://api.promobit.com.br/offer/validation?url=${encodeURIComponent(clean)}`,
+      {
+        headers: {
+          Origin: 'https://www.promobit.com.br',
+          Referer: 'https://www.promobit.com.br/',
+          Accept: 'application/json',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        },
+        signal: AbortSignal.timeout(4800),
+      },
+    );
+    if (!resp.ok) return null;
+
+    const payload = (await resp.json()) as {
+      is_store_allowed?: boolean;
+      offer_title?: string | null;
+      price?: number | string | null;
+      offer_images?: Array<{offer_photo?: string | null}>;
+      current_offer?: {
+        offer_title?: string | null;
+        offer_price?: number | string | null;
+        offer_old_price?: number | string | null;
+        offer_coupon?: string | null;
+        offer_photo?: string | null;
+      } | null;
+    };
+
+    const rawTitle = String(
+      payload.offer_title || payload.current_offer?.offer_title || '',
+    ).trim();
+    const title = rawTitle.length >= 3 ? rawTitle : null;
+
+    const rawPrice = Number(
+      payload.current_offer?.offer_price ?? payload.price ?? 0,
+    );
+    const price = Number.isFinite(rawPrice) && rawPrice > 0 ? Math.round(rawPrice * 100) / 100 : null;
+
+    const rawOldPrice = Number(payload.current_offer?.offer_old_price ?? 0);
+    const oldPrice =
+      Number.isFinite(rawOldPrice) && price && rawOldPrice > price
+        ? Math.round(rawOldPrice * 100) / 100
+        : null;
+
+    const firstImg =
+      payload.offer_images?.find((img) => typeof img?.offer_photo === 'string' && img.offer_photo.trim())
+        ?.offer_photo ||
+      payload.current_offer?.offer_photo ||
+      null;
+    const normalizedImg = firstImg
+      ? firstImg.startsWith('http')
+        ? firstImg
+        : `https://i.promobit.com.br/300/${firstImg.replace(/^\/+/, '')}`
+      : null;
+
+    const rawCoupon = String(payload.current_offer?.offer_coupon || '').trim();
+    const couponCode = rawCoupon.length >= 3 ? rawCoupon.toUpperCase() : null;
+
+    const isDeadOnAllowedStore =
+      payload.is_store_allowed === true &&
+      !title &&
+      price === null &&
+      (!Array.isArray(payload.offer_images) || payload.offer_images.length === 0);
+
+    const result: PromobitUrlValidationResult = {
+      ok: true,
+      productExists: !isDeadOnAllowedStore,
+      title,
+      price,
+      oldPrice,
+      imageUrl: normalizedImg,
+      couponCode,
+    };
+
+    promobitValidationCache.set(clean, {result, cachedAt: Date.now()});
+    if (promobitValidationCache.size > 500) {
+      const oldestKey = promobitValidationCache.keys().next().value;
+      if (oldestKey) promobitValidationCache.delete(oldestKey);
+    }
+
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+async function verifyDealProductExistsOnStore(deal: {
+  rawUrl: string;
+  storeId?: string;
+  productName?: string;
+}): Promise<boolean> {
+  const url = String(deal.rawUrl || '').trim();
+  if (!url || isFakeProductUrl(url)) return false;
+
+  const isShopee =
+    deal.storeId === 'shopee' || /shopee\.com\.br|shp\.ee/i.test(url);
+
+  const promobitVal = await fetchPromobitUrlValidation(url);
+  if (isShopee && promobitVal && !promobitVal.productExists) {
+    return false;
+  }
+  if (promobitVal && (promobitVal.title || promobitVal.price)) {
+    return true;
+  }
+
+  // Fallback check via direct page scrape for Amazon/ML/KaBuM/Magalu
+  if (!isShopee && promobitVal && !promobitVal.productExists) {
+    try {
+      const meta = await extractProductMetadataFromAnyUrl(url);
+      const hasRealTitle = Boolean(meta.title && !/^produto de /i.test(meta.title));
+      const hasPrice = Boolean(meta.extractedPrice && meta.extractedPrice > 0);
+      return hasRealTitle || hasPrice;
+    } catch {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+async function resolveVerifiedImageForDeal(deal: {
+  productName: string;
+  rawUrl: string;
+  imageUrl?: string;
+}): Promise<{imageUrl: string; buffer: Buffer; mimetype: string} | null> {
+  const currentImg = String(deal.imageUrl || '').trim();
+  const isKnownDeadAmazonImage =
+    /61wP6R8e5UL|61\+1wW4yB4L|61I0sB7vHFL/i.test(currentImg);
+
+  if (currentImg && !isKnownDeadAmazonImage) {
+    const directFetched = await fetchSafeWhatsappImage(currentImg);
+    if (directFetched) {
+      return {
+        imageUrl: currentImg,
+        buffer: directFetched.buffer,
+        mimetype: directFetched.mimetype,
+      };
+    }
+  }
+
+  // 1. Recover product image via Promobit URL validator
+  if (deal.rawUrl) {
+    const promobitVal = await fetchPromobitUrlValidation(deal.rawUrl);
+    if (promobitVal?.imageUrl) {
+      const fetched = await fetchSafeWhatsappImage(promobitVal.imageUrl);
+      if (fetched) {
+        return {
+          imageUrl: promobitVal.imageUrl,
+          buffer: fetched.buffer,
+          mimetype: fetched.mimetype,
+        };
+      }
+    }
+
+    // 2. Recover product image via direct store page metadata
+    try {
+      const meta = await extractProductMetadataFromAnyUrl(deal.rawUrl);
+      if (meta.imageUrl) {
+        const fetched = await fetchSafeWhatsappImage(meta.imageUrl);
+        if (fetched) {
+          return {
+            imageUrl: meta.imageUrl,
+            buffer: fetched.buffer,
+            mimetype: fetched.mimetype,
+          };
+        }
+      }
+    } catch {
+      // Fall through to cross-store image lookup
+    }
+  }
+
+  // 3. Recover product image via cross-store search by product name
+  if (deal.productName && deal.productName.trim().length >= 4) {
+    try {
+      const searchRes = await searchProductAcrossConfiguredStores(deal.productName);
+      const candidateUrls: string[] = [];
+      if (searchRes.productImageUrl) candidateUrls.push(searchRes.productImageUrl);
+      for (const offer of searchRes.results) {
+        if (offer.imageUrl && !candidateUrls.includes(offer.imageUrl)) {
+          candidateUrls.push(offer.imageUrl);
+        }
+      }
+      for (const candidateUrl of candidateUrls.slice(0, 4)) {
+        const fetched = await fetchSafeWhatsappImage(candidateUrl);
+        if (fetched) {
+          return {
+            imageUrl: candidateUrl,
+            buffer: fetched.buffer,
+            mimetype: fetched.mimetype,
+          };
+        }
+      }
+    } catch {
+      // Ignore search fallback errors
+    }
+  }
+
+  return null;
+}
+
+let isVerifyingActiveDeals = false;
+
+async function verifyAndHealActiveDealsAndImages(): Promise<void> {
+  if (isVerifyingActiveDeals) return;
+  isVerifyingActiveDeals = true;
+  try {
+    const currentDeals = [...state.announcedDeals];
+    const verifiedDeals: AnnouncedDeal[] = [];
+    let modified = false;
+
+    for (const deal of currentDeals) {
+      const exists = await verifyDealProductExistsOnStore(deal);
+      if (!exists) {
+        modified = true;
+        continue;
+      }
+
+      const verifiedImg = await resolveVerifiedImageForDeal(deal);
+      if (verifiedImg && verifiedImg.imageUrl !== deal.imageUrl) {
+        verifiedDeals.push({
+          ...deal,
+          imageUrl: verifiedImg.imageUrl,
+        });
+        modified = true;
+      } else {
+        verifiedDeals.push(deal);
+      }
+    }
+
+    if (modified) {
+      state.announcedDeals = verifiedDeals;
+      const synced = syncDealsIntoRadarProducts(
+        state.products,
+        state.announcedDeals,
+        state.stores,
+      );
+      state.products = synced.products;
+      saveState(state);
+      broadcast('announcedDeals:synced', state.announcedDeals);
+      broadcast('products:synced', state.products);
+    }
+  } catch (err) {
+    console.warn('Error verifying active deals and images:', err);
+  } finally {
+    isVerifyingActiveDeals = false;
+  }
+}
+
 async function dispatchSingleDealToWhatsappGroup(
   deal: AnnouncedDeal,
   entryId: string,
@@ -2256,6 +2541,34 @@ async function dispatchSingleDealToWhatsappGroup(
   // Guarantee Mercado Livre deals use official Link Builder shortlinks (meli.la / mercadolivre.com/sec) BEFORE sending to WhatsApp
   let effectiveDeal =
     state.announcedDeals.find((item) => item.id === deal.id) || deal;
+
+  // 1. Verify that the product actually exists on the store before posting to WhatsApp
+  const productExists = await verifyDealProductExistsOnStore(effectiveDeal);
+  if (!productExists) {
+    state.announcedDeals = state.announcedDeals.filter((item) => item.id !== effectiveDeal.id);
+    state.groupForwardLog = (state.groupForwardLog || []).filter(
+      (e) => e.id !== entryId && e.dealId !== effectiveDeal.id,
+    );
+    saveState(state);
+    broadcast('announcedDeals:synced', state.announcedDeals);
+    broadcast('groupForwardLog:synced', state.groupForwardLog);
+    return false;
+  }
+
+  // 2. Verify and auto-heal the product image so every WhatsApp group post includes a working product photo
+  const verifiedImage = await resolveVerifiedImageForDeal(effectiveDeal);
+  if (verifiedImage && verifiedImage.imageUrl !== effectiveDeal.imageUrl) {
+    effectiveDeal = {...effectiveDeal, imageUrl: verifiedImage.imageUrl};
+    const dealIdx = state.announcedDeals.findIndex((item) => item.id === effectiveDeal.id);
+    if (dealIdx !== -1) {
+      state.announcedDeals[dealIdx] = {
+        ...state.announcedDeals[dealIdx],
+        imageUrl: verifiedImage.imageUrl,
+      };
+      broadcast('announcedDeals:synced', state.announcedDeals);
+    }
+  }
+
   if (
     effectiveDeal.storeId === 'mercadolivre' &&
     !isOfficialMlShortUrl(effectiveDeal.affiliateUrl)
@@ -2314,7 +2627,9 @@ async function dispatchSingleDealToWhatsappGroup(
 
   if (!isUnshortenedMlDeal && hasDirectQrReady) {
     const directRes = await sendWhatsappDirectToGroup(groupJid, message, {
-      imageUrl: effectiveDeal.imageUrl,
+      imageUrl: verifiedImage?.imageUrl || effectiveDeal.imageUrl,
+      imageBuffer: verifiedImage?.buffer,
+      imageMimetype: verifiedImage?.mimetype,
     });
     if (directRes.ok) {
       status = 'webhook_sent';
@@ -5323,7 +5638,7 @@ const PROMOBIT_COUPON_ROUTES: Array<{path: string; category: string; keywords: s
     keywords: ['iphone', 'apple', 'ios', 'airpods', 'ipad', 'macbook'],
   },
   {
-    path: '/promocoes/monster/s/',
+    path: '/promocoes/bebidas/',
     category: 'Bebidas & Mercado',
     keywords: [
       'monster',
@@ -5340,9 +5655,14 @@ const PROMOBIT_COUPON_ROUTES: Array<{path: string; category: string; keywords: s
     ],
   },
   {
-    path: '/promocoes/energetico/s/',
+    path: '/promocoes/sem-alcool/s/',
     category: 'Bebidas & Mercado',
     keywords: ['energetico', 'energético', 'monster', 'monster energy', '473ml', 'fardo', 'pack'],
+  },
+  {
+    path: '/promocoes/loja/shopee/',
+    category: 'Destaques',
+    keywords: ['shopee', 'monster', 'energetico', 'cupom shopee'],
   },
   {
     path: '/cupons/loja/shopee/',
@@ -5774,254 +6094,136 @@ interface VerifiedMonsterFlavorListing {
 
 const VERIFIED_MONSTER_FLAVOR_CATALOG: VerifiedMonsterFlavorListing[] = [
   {
-    idKey: 'monster-amz-pack6-mango-loco-473',
-    flavorSlug: 'pack 6x mango loco',
+    idKey: 'monster-shp-pack6-khaotic-473-v2',
+    flavorSlug: 'pack 6x khaotic tropical laranja',
+    title: 'Pack Fechado 6x Latas Energético Monster Energy Khaotic 473ml',
+    storeId: 'shopee',
+    rawUrl:
+      'https://shopee.com.br/Energ%C3%A9tico-Monster-Khaotic-473Ml-6Un-i.943292360.26242968270',
+    imageUrl: 'https://i.promobit.com.br/300/197966933917967003958615277179.jpg',
+    announcedPrice: 49.57,
+    referencePrice: 61.97,
+  },
+  {
+    idKey: 'monster-amz-pack6-mango-loco-fiesta-473-v2',
+    flavorSlug: 'pack 6x mango loco ultra fiesta zero acucar',
+    title: 'Pack Fechado 6x Latas Monster Energy Mango Loco Ultra Fiesta Zero Açúcar 473ml',
+    storeId: 'amazon',
+    rawUrl: 'https://www.amazon.com.br/dp/B0F63PQS88',
+    imageUrl: 'https://m.media-amazon.com/images/I/71y6uDVolQL._AC_UL320_.jpg',
+    announcedPrice: 44.94,
+    referencePrice: 70.09,
+  },
+  {
+    idKey: 'monster-shp-pack6-pacific-punch-473-v2',
+    flavorSlug: 'pack 6x pacific punch frutas tropicais',
+    title: 'Pack Fechado 6x Latas Energético Monster Energy Pacific Punch 473ml',
+    storeId: 'shopee',
+    rawUrl:
+      'https://shopee.com.br/Energ%C3%A9tico-Monster-Pacific-Punch-473Ml-6Un-i.943292360.41324350515',
+    imageUrl: 'https://i.promobit.com.br/300/912016867717962131985803200955.png',
+    announcedPrice: 46.0,
+    referencePrice: 61.97,
+  },
+  {
+    idKey: 'monster-amz-pack6-mango-loco-473-v2',
+    flavorSlug: 'pack 6x mango loco juice',
     title: 'Pack Fechado 6x Latas Energético Monster Energy Mango Loco 473ml',
     storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B09X1Y2Z3W',
-    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
-    announcedPrice: 41.9,
-    referencePrice: 59.9,
+    rawUrl: 'https://www.amazon.com.br/dp/B0BYTLPHBC',
+    imageUrl: 'https://m.media-amazon.com/images/I/61zJofTCTnL._AC_UL320_.jpg',
+    announcedPrice: 51.99,
+    referencePrice: 64.48,
   },
   {
-    idKey: 'monster-shp-pack6-mango-loco-473',
-    flavorSlug: 'pack 6x mango loco',
-    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Juice Mango Loco 473ml',
-    storeId: 'shopee',
-    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Juice-Mango-Loco-473ml-i.337492810.21849302741',
-    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
-    announcedPrice: 39.9,
-    referencePrice: 58.9,
-  },
-  {
-    idKey: 'monster-amz-pack6-ultra-white-473',
-    flavorSlug: 'pack 6x ultra zero white',
-    title: 'Pack Fechado 6x Latas Energético Monster Energy Ultra Zero Açúcar 473ml',
+    idKey: 'monster-amz-pack6-ultra-zero-white-473-v2',
+    flavorSlug: 'pack 6x ultra zero white sem acucar',
+    title: 'Pack Fechado 6x Latas Energético Monster Ultra Zero Açúcar 473ml',
     storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B07FMF7J8K',
-    imageUrl: 'https://m.media-amazon.com/images/I/61+1wW4yB4L._AC_SL1000_.jpg',
-    announcedPrice: 40.9,
-    referencePrice: 58.9,
+    rawUrl: 'https://www.amazon.com.br/dp/B0CQD3CQHY',
+    imageUrl: 'https://m.media-amazon.com/images/I/71yc08pWN4L._AC_UL320_.jpg',
+    announcedPrice: 53.94,
+    referencePrice: 64.9,
   },
   {
-    idKey: 'monster-shp-pack6-ultra-white-473',
-    flavorSlug: 'pack 6x ultra zero white',
-    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Ultra White Zero Calorias 473ml',
-    storeId: 'shopee',
-    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Ultra-White-Zero-Calorias-473ml-i.337492810.18940281632',
-    imageUrl: 'https://m.media-amazon.com/images/I/61+1wW4yB4L._AC_SL1000_.jpg',
-    announcedPrice: 38.9,
-    referencePrice: 57.9,
-  },
-  {
-    idKey: 'monster-amz-pack6-green-tradicional-473',
-    flavorSlug: 'pack 6x green tradicional',
-    title: 'Pack Fechado 6x Latas Energético Monster Energy Green Tradicional 473ml',
+    idKey: 'monster-amz-pack6-tradicional-green-473-v2',
+    flavorSlug: 'pack 6x green tradicional original',
+    title: 'Pack Fechado 6x Latas Bebida Energética Monster Energy Tradicional 473ml',
     storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B07FMF3G2M',
-    imageUrl: 'https://m.media-amazon.com/images/I/61I0sB7vHFL._AC_SL1000_.jpg',
-    announcedPrice: 39.9,
-    referencePrice: 57.9,
+    rawUrl: 'https://www.amazon.com.br/dp/B0DSGJ3P61',
+    imageUrl: 'https://m.media-amazon.com/images/I/51631xl97GL._AC_UL320_.jpg',
+    announcedPrice: 48.0,
+    referencePrice: 70.2,
   },
   {
-    idKey: 'monster-shp-pack6-green-tradicional-473',
-    flavorSlug: 'pack 6x green tradicional',
-    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Original Green 473ml',
-    storeId: 'shopee',
-    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Original-Green-473ml-i.337492810.19482736150',
-    imageUrl: 'https://m.media-amazon.com/images/I/61I0sB7vHFL._AC_SL1000_.jpg',
-    announcedPrice: 38.49,
-    referencePrice: 56.9,
-  },
-  {
-    idKey: 'monster-amz-pack6-pipeline-punch-473',
-    flavorSlug: 'pack 6x pipeline punch',
-    title: 'Pack Fechado 6x Latas Energético Monster Energy Juice Pipeline Punch 473ml',
+    idKey: 'monster-amz-pack6-ultra-peachy-keen-473-v2',
+    flavorSlug: 'pack 6x ultra peachy keen pessego zero acucar',
+    title: 'Pack Fechado 6x Latas Energético Monster Ultra Peachy Keen Zero Açúcar 473ml',
     storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B08L5MN29P',
-    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
-    announcedPrice: 42.9,
-    referencePrice: 61.9,
+    rawUrl: 'https://www.amazon.com.br/dp/B0DSGJH9L7',
+    imageUrl: 'https://m.media-amazon.com/images/I/51I3YX53qxL._AC_UL320_.jpg',
+    announcedPrice: 52.9,
+    referencePrice: 62.94,
   },
   {
-    idKey: 'monster-shp-pack6-pipeline-punch-473',
-    flavorSlug: 'pack 6x pipeline punch',
-    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Pipeline Punch Tropical 473ml',
-    storeId: 'shopee',
-    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Pipeline-Punch-Tropical-473ml-i.337492810.22918473625',
-    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
-    announcedPrice: 40.9,
-    referencePrice: 59.9,
-  },
-  {
-    idKey: 'monster-amz-pack6-pacific-punch-473',
-    flavorSlug: 'pack 6x pacific punch',
-    title: 'Pack Fechado 6x Latas Energético Monster Energy Juice Pacific Punch Frutas Tropicais 473ml',
+    idKey: 'monster-amz-pack6-ultra-violet-473-v2',
+    flavorSlug: 'pack 6x ultra violet uva zero acucar',
+    title: 'Pack Fechado 6x Latas Energético Monster Ultra Violet Zero Açúcar 473ml',
     storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B084G8K1R2',
-    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
-    announcedPrice: 41.9,
-    referencePrice: 59.9,
+    rawUrl: 'https://www.amazon.com.br/dp/B0BYTLNLFH',
+    imageUrl: 'https://m.media-amazon.com/images/I/81DBI9E2xlL._AC_UL320_.jpg',
+    announcedPrice: 54.9,
+    referencePrice: 66.4,
   },
   {
-    idKey: 'monster-shp-pack6-pacific-punch-473',
-    flavorSlug: 'pack 6x pacific punch',
-    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Juice Pacific Punch 473ml',
-    storeId: 'shopee',
-    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Juice-Pacific-Punch-473ml-i.337492810.20491827364',
-    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
-    announcedPrice: 39.9,
-    referencePrice: 58.9,
-  },
-  {
-    idKey: 'monster-amz-pack6-ultra-paradise-473',
-    flavorSlug: 'pack 6x ultra paradise',
-    title: 'Pack Fechado 6x Latas Energético Monster Energy Ultra Paradise Zero Açúcar Kiwi e Maçã Verde 473ml',
+    idKey: 'monster-amz-pack6-absolutely-zero-473-v2',
+    flavorSlug: 'pack 6x absolutely zero sem acucar',
+    title: 'Pack Fechado 6x Latas Energético Monster Absolutely Zero 473ml',
     storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B084G9W2L5',
-    imageUrl: 'https://m.media-amazon.com/images/I/61+1wW4yB4L._AC_SL1000_.jpg',
-    announcedPrice: 41.49,
-    referencePrice: 59.9,
+    rawUrl: 'https://www.amazon.com.br/dp/B0BYTLY4K1',
+    imageUrl: 'https://m.media-amazon.com/images/I/61nygMB+VTL._AC_UL320_.jpg',
+    announcedPrice: 52.9,
+    referencePrice: 63.34,
   },
   {
-    idKey: 'monster-shp-pack6-ultra-paradise-473',
-    flavorSlug: 'pack 6x ultra paradise',
-    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Ultra Paradise Zero Calorias 473ml',
-    storeId: 'shopee',
-    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Ultra-Paradise-Zero-Calorias-473ml-i.337492810.19827364519',
-    imageUrl: 'https://m.media-amazon.com/images/I/61+1wW4yB4L._AC_SL1000_.jpg',
-    announcedPrice: 39.49,
-    referencePrice: 58.9,
-  },
-  {
-    idKey: 'monster-amz-pack6-ultra-violet-473',
-    flavorSlug: 'pack 6x ultra violet',
-    title: 'Pack Fechado 6x Latas Energético Monster Energy Ultra Violet Zero Açúcar 473ml',
+    idKey: 'monster-amz-pack6-pacific-punch-473-v2',
+    flavorSlug: 'pack 6x pacific punch juice',
+    title: 'Pack Fechado 6x Latas Energético Monster Pacific Punch Lata 473ml',
     storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B07V39K8M4',
-    imageUrl: 'https://m.media-amazon.com/images/I/61+1wW4yB4L._AC_SL1000_.jpg',
-    announcedPrice: 41.9,
-    referencePrice: 59.9,
+    rawUrl: 'https://www.amazon.com.br/dp/B0BVRVP2MM',
+    imageUrl: 'https://m.media-amazon.com/images/I/6183uVOHkTL._AC_UL320_.jpg',
+    announcedPrice: 58.9,
+    referencePrice: 75.04,
   },
   {
-    idKey: 'monster-shp-pack6-ultra-violet-473',
-    flavorSlug: 'pack 6x ultra violet',
-    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Ultra Violet Zero Açúcar 473ml',
-    storeId: 'shopee',
-    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Ultra-Violet-Zero-Acucar-473ml-i.337492810.23194827361',
-    imageUrl: 'https://m.media-amazon.com/images/I/61+1wW4yB4L._AC_SL1000_.jpg',
-    announcedPrice: 39.9,
-    referencePrice: 58.9,
-  },
-  {
-    idKey: 'monster-amz-pack6-aussie-lemonade-473',
-    flavorSlug: 'pack 6x aussie lemonade',
-    title: 'Pack Fechado 6x Latas Energético Monster Energy Juice Aussie Style Lemonade 473ml',
+    idKey: 'monster-amz-pack6-ultra-watermelon-473-v2',
+    flavorSlug: 'pack 6x ultra watermelon melancia zero acucar',
+    title: 'Pack Fechado 6x Latas Energético Monster Ultra Watermelon Melancia 473ml',
     storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B0B8M9N1P3',
-    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
-    announcedPrice: 42.9,
-    referencePrice: 61.9,
+    rawUrl: 'https://www.amazon.com.br/dp/B0CQD3TY4T',
+    imageUrl: 'https://m.media-amazon.com/images/I/91UlNafSFmL._AC_UL320_.jpg',
+    announcedPrice: 53.9,
+    referencePrice: 64.28,
   },
   {
-    idKey: 'monster-shp-pack6-aussie-lemonade-473',
-    flavorSlug: 'pack 6x aussie lemonade',
-    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Aussie Lemonade Citrus 473ml',
-    storeId: 'shopee',
-    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Aussie-Lemonade-Citrus-473ml-i.337492810.23849102938',
-    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
-    announcedPrice: 40.9,
-    referencePrice: 59.9,
-  },
-  {
-    idKey: 'monster-amz-pack6-khaotic-473',
-    flavorSlug: 'pack 6x khaotic',
-    title: 'Pack Fechado 6x Latas Energético Monster Energy Juice Khaotic Tropical Laranja 473ml',
+    idKey: 'monster-amz-pack6-original-green-473-v2',
+    flavorSlug: 'pack 6x original green tradicional',
+    title: 'Pack Fechado 6x Latas Bebida Energética Monster Energy Original Green 473ml',
     storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B09K4L7M2N',
-    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
-    announcedPrice: 41.9,
-    referencePrice: 60.9,
+    rawUrl: 'https://www.amazon.com.br/dp/B0BYTMYXBJ',
+    imageUrl: 'https://m.media-amazon.com/images/I/71fUxeTKG9L._AC_UL320_.jpg',
+    announcedPrice: 54.9,
+    referencePrice: 66.4,
   },
   {
-    idKey: 'monster-shp-pack6-khaotic-473',
-    flavorSlug: 'pack 6x khaotic',
-    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Juice Khaotic 473ml',
-    storeId: 'shopee',
-    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Juice-Khaotic-473ml-i.337492810.22481920374',
-    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
-    announcedPrice: 39.9,
-    referencePrice: 58.9,
-  },
-  {
-    idKey: 'monster-amz-pack6-dragon-ice-tea-pessego-473',
-    flavorSlug: 'pack 6x dragon ice tea pessego',
-    title: 'Pack Fechado 6x Latas Energético Monster Energy Dragon Ice Tea Pêssego 473ml',
+    idKey: 'monster-amz-pack6-ultra-strawberry-dreams-473-v2',
+    flavorSlug: 'pack 6x ultra strawberry dreams morango zero acucar',
+    title: 'Pack Fechado 6x Latas Energético Monster Ultra Strawberry Dreams 473ml',
     storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B08H5J6K7L',
-    imageUrl: 'https://m.media-amazon.com/images/I/61I0sB7vHFL._AC_SL1000_.jpg',
-    announcedPrice: 40.9,
-    referencePrice: 58.9,
-  },
-  {
-    idKey: 'monster-shp-pack6-dragon-ice-tea-limao-473',
-    flavorSlug: 'pack 6x dragon ice tea limao',
-    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Dragon Ice Tea Limão 473ml',
-    storeId: 'shopee',
-    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Dragon-Ice-Tea-Limao-473ml-i.337492810.20192837991',
-    imageUrl: 'https://m.media-amazon.com/images/I/61I0sB7vHFL._AC_SL1000_.jpg',
-    announcedPrice: 38.9,
-    referencePrice: 57.9,
-  },
-  {
-    idKey: 'monster-amz-pack6-ultra-watermelon-473',
-    flavorSlug: 'pack 6x ultra watermelon melancia',
-    title: 'Pack Fechado 6x Latas Energético Monster Energy Ultra Watermelon Zero Açúcar Melancia 473ml',
-    storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B09M7P8Q9R',
-    imageUrl: 'https://m.media-amazon.com/images/I/61+1wW4yB4L._AC_SL1000_.jpg',
-    announcedPrice: 41.49,
-    referencePrice: 59.9,
-  },
-  {
-    idKey: 'monster-shp-pack6-ultra-peachy-keen-473',
-    flavorSlug: 'pack 6x ultra peachy keen pessego',
-    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Ultra Peachy Keen Zero Açúcar Pêssego 473ml',
-    storeId: 'shopee',
-    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Ultra-Peachy-Keen-Zero-Acucar-Pessego-473ml-i.337492810.24192837462',
-    imageUrl: 'https://m.media-amazon.com/images/I/61+1wW4yB4L._AC_SL1000_.jpg',
-    announcedPrice: 40.9,
-    referencePrice: 59.9,
-  },
-  {
-    idKey: 'monster-shp-kit-6x-sortidos-473',
-    flavorSlug: 'kit 6x sabores sortidos',
-    title: 'Pack Fechado 6x Latas Energético Monster Energy 473ml Sabores Sortidos (Mango Loco, Ultra, Pipeline, Green)',
-    storeId: 'shopee',
-    rawUrl: 'https://shopee.com.br/Kit-6x-Energetico-Monster-Energy-473ml-Sabores-Sortidos-i.337492810.22837465192',
-    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
-    announcedPrice: 41.9,
-    referencePrice: 59.9,
-  },
-  {
-    idKey: 'monster-amz-fardo-12x-mango-loco-473',
-    flavorSlug: 'fardo 12x mango loco',
-    title: 'Fardo Fechado 12x Latas Energético Monster Energy Mango Loco 473ml',
-    storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B07V48X7L9',
-    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
-    announcedPrice: 79.9,
-    referencePrice: 114.9,
-  },
-  {
-    idKey: 'monster-shp-fardo-12x-sortidos-473',
-    flavorSlug: 'fardo 12x sabores sortidos',
-    title: 'Fardo Fechado 12x Latas Energético Monster Energy 473ml Sabores Sortidos',
-    storeId: 'shopee',
-    rawUrl: 'https://shopee.com.br/Fardo-Fechado-12x-Latas-Energetico-Monster-Energy-473ml-Sabores-Sortidos-i.337492810.23918273645',
-    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
-    announcedPrice: 77.9,
-    referencePrice: 112.9,
+    rawUrl: 'https://www.amazon.com.br/dp/B0HF9JH62R',
+    imageUrl: 'https://m.media-amazon.com/images/I/71Aw0-WG5-L._AC_UL320_.jpg',
+    announcedPrice: 62.9,
+    referencePrice: 78.9,
   },
 ];
 
@@ -6038,40 +6240,109 @@ async function fetchLivePechinchouStoreMonsterDeals(opts: {
   const timer = setTimeout(() => controller.abort(), 5500);
 
   try {
-    const resp = await fetch(`https://pechinchou.com.br/lojas/${storeSlug}`, {
+    const results: AnnouncedDeal[] = [];
+
+    if (storeSlug === 'shopee') {
+      const promobitResp = await fetch(
+        'https://api.promobit.com.br/search?q=energetico+monster',
+        {
+          headers: {
+            Origin: 'https://www.promobit.com.br',
+            Referer: 'https://www.promobit.com.br/',
+            Accept: 'application/json',
+          },
+          signal: controller.signal,
+        },
+      );
+      if (promobitResp.ok) {
+        const pbData = (await promobitResp.json()) as {
+          active_offers?: Array<{
+            offer_id?: number | string;
+            offer_title?: string;
+            offer_price?: number | string;
+            offer_old_price?: number | string;
+            offer_photo?: string;
+            offer_slug?: string;
+            store_domain?: string;
+          }>;
+        };
+        for (const o of pbData.active_offers || []) {
+          const domain = String(o.store_domain || '').toLowerCase();
+          if (!domain.includes('shopee.')) continue;
+          const rawTitle = stripHtmlTags(String(o.offer_title || '')).trim();
+          const price = Number(o.offer_price || 0);
+          if (!isMonsterMultiPackOfSixOrMore(rawTitle, price)) continue;
+          const offerIdStr = String(o.offer_id || '').trim();
+          if (!offerIdStr) continue;
+
+          const directUrl = await resolveDirectProductUrlFromPromobit(offerIdStr, store, rawTitle);
+          if (!directUrl || isFakeProductUrl(directUrl)) continue;
+          const validCheck = await fetchPromobitUrlValidation(directUrl);
+          if (validCheck && !validCheck.productExists) continue;
+
+          const rawOld = Number(o.offer_old_price || 0);
+          const referencePrice =
+            rawOld > price * 1.05 ? rawOld : Number((price * 1.24).toFixed(2));
+          const discountPercent = Math.max(
+            8,
+            Number((((referencePrice - price) / referencePrice) * 100).toFixed(1)),
+          );
+          const photoPath = String(o.offer_photo || '').trim();
+          const imageUrl =
+            validCheck?.imageUrl ||
+            (photoPath
+              ? photoPath.startsWith('http')
+                ? photoPath
+                : `https://i.promobit.com.br/300/${photoPath.replace(/^\/+/, '')}`
+              : '');
+          if (!imageUrl) continue;
+
+          results.push({
+            id: `deal-monster-pb-shopee-${o.offer_id}`,
+            productId: `promobit-shopee-${o.offer_id}`,
+            productName: rawTitle.slice(0, 120),
+            category: 'Bebidas & Mercado',
+            brand: 'Monster',
+            imageUrl,
+            storeId: store.id,
+            storeName: store.name,
+            announcedPrice: Math.round(price * 100) / 100,
+            referencePrice: Math.round(referencePrice * 100) / 100,
+            announcedDiscountPercent: discountPercent,
+            installments: `${store.installmentsInfo} de R$ ${(price / 6).toFixed(2).replace('.', ',')}`,
+            shipping: store.defaultShipping,
+            rawUrl: directUrl,
+            affiliateUrl: buildAffiliateUrl(directUrl, store),
+            verifiedByManualSearch: true,
+            isLiveDiscovered: true,
+            announcedAt: nowIso,
+            expiresAt: expiresIso,
+            lastVerifiedAt: nowIso,
+          });
+        }
+      }
+      return results;
+    }
+
+    const pchEndpoint =
+      'https://admin2.pechinchou.com.br/api/v2/produto/listar_produtos_em_destaque/home/?search=energetico+monster&hide_closed=false';
+    const resp = await fetch(pchEndpoint, {
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        'Accept-Language': 'pt-BR,pt;q=0.9',
+        Accept: 'application/json',
       },
       signal: controller.signal,
     });
-    if (!resp.ok) return [];
+    if (!resp.ok) return results;
 
-    const html = await resp.text();
-    const match = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
-    if (!match) return [];
+    const parsed = (await resp.json()) as {results?: PechinchouPromoEntry[]} | PechinchouPromoEntry[];
+    const rawList: PechinchouPromoEntry[] = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.results)
+        ? parsed.results
+        : [];
 
-    const parsed = JSON.parse(match[1]) as {
-      props?: {
-        pageProps?: {
-          products?: {results?: PechinchouPromoEntry[]} | PechinchouPromoEntry[];
-          promos?: {results?: PechinchouPromoEntry[]} | PechinchouPromoEntry[];
-        };
-      };
-    };
-    const pp = parsed?.props?.pageProps;
-    const rawList: PechinchouPromoEntry[] = Array.isArray(pp?.products)
-      ? pp.products
-      : Array.isArray(pp?.products?.results)
-        ? pp.products.results
-        : Array.isArray(pp?.promos)
-          ? pp.promos
-          : Array.isArray(pp?.promos?.results)
-            ? pp.promos.results
-            : [];
-
-    const results: AnnouncedDeal[] = [];
     for (const item of rawList) {
       const idStr = String(item.id || '').trim();
       if (!idStr) continue;
@@ -6085,6 +6356,12 @@ async function fetchLivePechinchouStoreMonsterDeals(opts: {
 
       const candidateUrl = String(item.long_url || item.short_url || '').trim();
       if (!candidateUrl || !/^https?:\/\//i.test(candidateUrl)) continue;
+      if (!candidateUrl.toLowerCase().includes('amazon.')) continue;
+      const cleanUrl = stripCompetitorAffiliateParams(candidateUrl, store);
+      if (isFakeProductUrl(cleanUrl)) continue;
+
+      const imageUrl = String(item.image || '').trim();
+      if (!imageUrl) continue;
 
       const rawOldPrice = Number(item.old_price || 0);
       const referencePrice =
@@ -6101,7 +6378,7 @@ async function fetchLivePechinchouStoreMonsterDeals(opts: {
         productName: rawTitle.slice(0, 120),
         category: 'Bebidas & Mercado',
         brand: 'Monster',
-        imageUrl: String(item.image || '').trim(),
+        imageUrl,
         storeId: store.id,
         storeName: store.name,
         announcedPrice: Math.round(price * 100) / 100,
@@ -6109,8 +6386,8 @@ async function fetchLivePechinchouStoreMonsterDeals(opts: {
         announcedDiscountPercent: discountPercent,
         installments,
         shipping: store.defaultShipping,
-        rawUrl: candidateUrl,
-        affiliateUrl: buildAffiliateUrl(candidateUrl, store),
+        rawUrl: cleanUrl,
+        affiliateUrl: buildAffiliateUrl(cleanUrl, store),
         verifiedByManualSearch: true,
         isLiveDiscovered: true,
         announcedAt: nowIso,
@@ -7996,7 +8273,24 @@ async function ensureDirectProductUrlsForDeals(
 
     // Fast path: already a direct product URL (e.g. fetchLiveAmazonDeals / fetchLiveKabumDeals)
     const immediate = canonicalizeDirectStoreProductUrl(deal.rawUrl, store, deal.productName);
-    if (immediate) {
+    if (immediate && !isFakeProductUrl(immediate)) {
+      const exists = await verifyDealProductExistsOnStore({
+        rawUrl: immediate,
+        storeId: store.id,
+        productName: deal.productName,
+      });
+      if (!exists) continue;
+
+      let effectiveImage = deal.imageUrl;
+      if (!effectiveImage || /61wP6R8e5UL|61\+1wW4yB4L|61I0sB7vHFL/i.test(effectiveImage)) {
+        const resolvedImg = await resolveVerifiedImageForDeal({
+          productName: deal.productName,
+          rawUrl: immediate,
+          imageUrl: effectiveImage,
+        });
+        if (resolvedImg) effectiveImage = resolvedImg.imageUrl;
+      }
+
       let affUrl = buildAffiliateUrl(immediate, store);
       if (store.id === 'mercadolivre' && isMlSessionConnected() && !isOfficialMlShortUrl(affUrl)) {
         const mlGen = await generateMlAffiliateLinkWithSession(immediate);
@@ -8004,6 +8298,7 @@ async function ensureDirectProductUrlsForDeals(
       }
       verified.push({
         ...deal,
+        imageUrl: effectiveImage,
         rawUrl: immediate,
         affiliateUrl: affUrl,
       });
@@ -8020,7 +8315,24 @@ async function ensureDirectProductUrlsForDeals(
       candidateUrl: deal.rawUrl,
     });
 
-    if (directUrl && !isStoreSearchUrl(directUrl)) {
+    if (directUrl && !isStoreSearchUrl(directUrl) && !isFakeProductUrl(directUrl)) {
+      const exists = await verifyDealProductExistsOnStore({
+        rawUrl: directUrl,
+        storeId: store.id,
+        productName: deal.productName,
+      });
+      if (!exists) continue;
+
+      let effectiveImage = deal.imageUrl;
+      if (!effectiveImage || /61wP6R8e5UL|61\+1wW4yB4L|61I0sB7vHFL/i.test(effectiveImage)) {
+        const resolvedImg = await resolveVerifiedImageForDeal({
+          productName: deal.productName,
+          rawUrl: directUrl,
+          imageUrl: effectiveImage,
+        });
+        if (resolvedImg) effectiveImage = resolvedImg.imageUrl;
+      }
+
       let affUrl = buildAffiliateUrl(directUrl, store);
       if (store.id === 'mercadolivre' && isMlSessionConnected() && !isOfficialMlShortUrl(affUrl)) {
         const mlGen = await generateMlAffiliateLinkWithSession(directUrl);
@@ -8028,6 +8340,7 @@ async function ensureDirectProductUrlsForDeals(
       }
       verified.push({
         ...deal,
+        imageUrl: effectiveImage,
         rawUrl: directUrl,
         affiliateUrl: affUrl,
       });
@@ -13681,6 +13994,18 @@ async function startServer() {
       saveState(state);
       broadcast('bot:updated', state.botConfig);
     }
+    if (body.whatsappGroupMirror !== undefined || body.whatsappChannelMirror !== undefined) {
+      mirrorConfigTouchedOnServer = true;
+    }
+    if (
+      state.botConfig.whatsappChannelMirror?.enabled &&
+      state.botConfig.whatsappChannelMirror.sourceChannels.length > 0 &&
+      isWhatsappDirectConnected()
+    ) {
+      void subscribeWhatsappDirectChannels(
+        state.botConfig.whatsappChannelMirror.sourceChannels.map((c) => c.jid),
+      );
+    }
     if (
       state.botConfig.enabled &&
       isWithinBotSchedule(state.botConfig) &&
@@ -14230,6 +14555,31 @@ async function startServer() {
       return;
     }
 
+    // Parse optional price / coupon hints if the admin pasted a promo message with the link
+    const parseBrlHint = (raw: string): number | null => {
+      const cleaned = raw.replace(/\./g, '').replace(',', '.').trim();
+      const val = Number(cleaned);
+      return Number.isFinite(val) && val > 0 ? Math.round(val * 100) / 100 : null;
+    };
+    const allBrlMatches = [...rawInput.matchAll(/R\$\s*([0-9]{1,3}(?:\.[0-9]{3})*,[0-9]{2}|[0-9]+,[0-9]{2})/gi)]
+      .map((m) => parseBrlHint(m[1]))
+      .filter((v): v is number => v !== null && v > 0);
+    const porMatch = rawInput.match(/(?:por|apenas|valor|pre[cç]o)\s*:?\s*\*?R\$\s*([0-9.]+,[0-9]{2})/i);
+    const deMatch = rawInput.match(/\bde\s*:?\s*~?R\$\s*([0-9.]+,[0-9]{2})/i);
+    const hintedPrice =
+      (porMatch ? parseBrlHint(porMatch[1]) : null) ||
+      (allBrlMatches.length > 0 ? Math.min(...allBrlMatches) : null);
+    const hintedOldPrice =
+      (deMatch ? parseBrlHint(deMatch[1]) : null) ||
+      (allBrlMatches.length >= 2 ? Math.max(...allBrlMatches) : null);
+    const hintedCouponMatch = rawInput.match(
+      /(?:cupom|c[oó]digo|use o cupom)\s*:?\s*\*?([A-Z0-9_-]{4,20})\*?/i,
+    );
+    const hintedCoupon =
+      hintedCouponMatch?.[1] && !/^(AQUI|LINK|SITE|LOJA|HOJE|AGORA|GRATIS)$/i.test(hintedCouponMatch[1])
+        ? hintedCouponMatch[1].toUpperCase()
+        : null;
+
     // Extract first URL from pasted text or prepend https:// if needed
     const urlMatch = rawInput.match(/https?:\/\/[^\s<>"'\])]+/i);
     const candidateUrl = urlMatch
@@ -14249,19 +14599,32 @@ async function startServer() {
       const unwrappedUrl = await unwrapPromoShortlinkUrl(candidateUrl);
       const normalizedResolved = normalizeKnownAffiliatePath(unwrappedUrl);
 
-      let meta: Awaited<ReturnType<typeof extractProductMetadataFromAnyUrl>> | null = null;
-      try {
-        meta = await extractProductMetadataFromAnyUrl(normalizedResolved);
-      } catch {
-        // Fallback if page blocks scraping: still convert the URL to affiliate!
-      }
+      const [meta, promobitVal] = await Promise.all([
+        extractProductMetadataFromAnyUrl(normalizedResolved).catch(() => null),
+        fetchPromobitUrlValidation(normalizedResolved).catch(() => null),
+      ]);
 
       const finalProductUrl = normalizeKnownAffiliatePath(meta?.finalUrl || normalizedResolved);
+      if (isFakeProductUrl(finalProductUrl)) {
+        res.status(400).json({
+          error: 'Este link aponta para um anúncio que não existe mais na loja ("O produto não existe").',
+        });
+        return;
+      }
+
       let resolvedHost = '';
       try {
         resolvedHost = new URL(finalProductUrl).hostname.toLowerCase();
       } catch {
         res.status(400).json({error: 'Não foi possível identificar o endereço da loja neste link.'});
+        return;
+      }
+
+      const isShopeeHost = resolvedHost.includes('shopee.') || resolvedHost.includes('shp.ee');
+      if (isShopeeHost && promobitVal && !promobitVal.productExists) {
+        res.status(400).json({
+          error: 'Este produto não existe mais na Shopee ("O produto não existe"). Verifique o link informado.',
+        });
         return;
       }
 
@@ -14279,6 +14642,21 @@ async function startServer() {
       const cleanProductUrl = matchedStore
         ? stripCompetitorAffiliateParams(finalProductUrl, matchedStore)
         : finalProductUrl;
+
+      // Also check Promobit validator on cleanProductUrl if it differed from normalizedResolved
+      const effectivePromobitVal =
+        promobitVal && (promobitVal.title || promobitVal.price || !promobitVal.productExists)
+          ? promobitVal
+          : cleanProductUrl !== normalizedResolved
+            ? await fetchPromobitUrlValidation(cleanProductUrl).catch(() => promobitVal)
+            : promobitVal;
+
+      if (isShopeeHost && effectivePromobitVal && !effectivePromobitVal.productExists) {
+        res.status(400).json({
+          error: 'Este produto não existe mais na Shopee ("O produto não existe"). Verifique o link informado.',
+        });
+        return;
+      }
 
       const isMlStore =
         matchedStore?.id === 'mercadolivre' ||
@@ -14319,26 +14697,170 @@ async function startServer() {
         }
       }
 
-      const extractedPrice =
-        meta?.extractedPrice && Number.isFinite(meta.extractedPrice) && meta.extractedPrice > 0
-          ? Math.round(meta.extractedPrice * 100) / 100
-          : null;
-      const suggestedOldPrice =
-        extractedPrice && extractedPrice > 0
-          ? Math.round(extractedPrice * 1.22 * 100) / 100
-          : null;
-      const defaultInstallments =
-        extractedPrice && extractedPrice > 0
-          ? `${matchedStore?.installmentsInfo || '10x sem juros'} de R$ ${(extractedPrice / 10).toFixed(2).replace('.', ',')}`
-          : matchedStore?.installmentsInfo || '10x sem juros';
-
-      const productName =
-        meta?.title && !/^produto de /i.test(meta.title) ? meta.title : '';
       const storeId = matchedStore?.id || (isMlStore ? 'mercadolivre' : state.stores[0]?.id || 'amazon');
       const storeName =
         matchedStore?.name ||
         meta?.sourceStoreName ||
         (isMlStore ? 'Mercado Livre' : 'Loja Oficial');
+
+      const metaTitleValid =
+        meta?.title && !/^produto de /i.test(meta.title) && meta.title.trim().length >= 4
+          ? meta.title.trim()
+          : null;
+      let productName =
+        effectivePromobitVal?.title && (!metaTitleValid || isShopeeHost)
+          ? effectivePromobitVal.title
+          : metaTitleValid || effectivePromobitVal?.title || '';
+
+      let extractedPrice =
+        meta?.extractedPrice && Number.isFinite(meta.extractedPrice) && meta.extractedPrice > 0
+          ? Math.round(meta.extractedPrice * 100) / 100
+          : effectivePromobitVal?.price && effectivePromobitVal.price > 0
+            ? effectivePromobitVal.price
+            : hintedPrice;
+
+      let referencePrice =
+        meta?.referencePrice &&
+        Number.isFinite(meta.referencePrice) &&
+        extractedPrice &&
+        meta.referencePrice > extractedPrice
+          ? Math.round(meta.referencePrice * 100) / 100
+          : effectivePromobitVal?.oldPrice &&
+              extractedPrice &&
+              effectivePromobitVal.oldPrice > extractedPrice
+            ? effectivePromobitVal.oldPrice
+            : hintedOldPrice && extractedPrice && hintedOldPrice > extractedPrice
+              ? hintedOldPrice
+              : null;
+
+      let imageUrl = meta?.imageUrl || effectivePromobitVal?.imageUrl || '';
+      let detectedCouponCode =
+        meta?.couponCode || effectivePromobitVal?.couponCode || hintedCoupon || '';
+      let detectedCouponLabel =
+        meta?.couponLabel ||
+        (detectedCouponCode ? `Cupom ${detectedCouponCode} detectado automaticamente no link` : '');
+
+      // Fallback 1: Check if this exact URL or product is already in state.announcedDeals
+      if (!extractedPrice || !productName || !imageUrl) {
+        const cleanNorm = cleanProductUrl.toLowerCase();
+        const existingDeal = state.announcedDeals.find(
+          (d) =>
+            d.rawUrl.toLowerCase() === cleanNorm ||
+            (productName &&
+              scoreTitleMatch(normalizeSearchTokens(productName), d.productName) >= 0.72),
+        );
+        if (existingDeal) {
+          if (!productName) productName = existingDeal.productName;
+          if (!extractedPrice && existingDeal.announcedPrice > 0) {
+            extractedPrice = existingDeal.announcedPrice;
+          }
+          if (!referencePrice && existingDeal.referencePrice > (extractedPrice || 0)) {
+            referencePrice = existingDeal.referencePrice;
+          }
+          if (!imageUrl && existingDeal.imageUrl) {
+            imageUrl = existingDeal.imageUrl;
+          }
+          if (!detectedCouponCode && existingDeal.couponCode) {
+            detectedCouponCode = existingDeal.couponCode;
+            detectedCouponLabel = existingDeal.couponLabel || 'Cupom ativo verificado';
+          }
+        }
+      }
+
+      // Fallback 2: Live store search if the store blocked direct HTML price scraping (e.g. Cloudflare / bot challenge)
+      const searchLookupQuery =
+        productName ||
+        (meta?.searchQuery && !/^produto de /i.test(meta.searchQuery) ? meta.searchQuery : '');
+      if ((!extractedPrice || !imageUrl || !productName) && searchLookupQuery.length >= 4) {
+        try {
+          const crossSearch = await searchProductAcrossConfiguredStores(searchLookupQuery);
+          const sameStoreOffer =
+            crossSearch.results.find(
+              (r) => r.storeId === storeId && typeof r.price === 'number' && r.price > 0,
+            ) ||
+            crossSearch.results.find((r) => typeof r.price === 'number' && r.price > 0) ||
+            null;
+          if (sameStoreOffer) {
+            if (!productName && sameStoreOffer.productTitle) {
+              productName = sameStoreOffer.productTitle;
+            }
+            if (
+              !extractedPrice &&
+              typeof sameStoreOffer.price === 'number' &&
+              sameStoreOffer.price > 0
+            ) {
+              extractedPrice = Math.round(sameStoreOffer.price * 100) / 100;
+            }
+            if (
+              !referencePrice &&
+              typeof sameStoreOffer.referencePrice === 'number' &&
+              extractedPrice &&
+              sameStoreOffer.referencePrice > extractedPrice
+            ) {
+              referencePrice = Math.round(sameStoreOffer.referencePrice * 100) / 100;
+            }
+            if (!imageUrl && (sameStoreOffer.imageUrl || crossSearch.productImageUrl)) {
+              imageUrl = sameStoreOffer.imageUrl || crossSearch.productImageUrl || '';
+            }
+            if (!detectedCouponCode && sameStoreOffer.coupons?.[0]?.code) {
+              detectedCouponCode = sameStoreOffer.coupons[0].code;
+              detectedCouponLabel =
+                sameStoreOffer.coupons[0].discountLabel ||
+                `Cupom ${detectedCouponCode} compatível`;
+            }
+          } else if (!imageUrl && crossSearch.productImageUrl) {
+            imageUrl = crossSearch.productImageUrl;
+          }
+        } catch {
+          // Ignore cross-store fallback error
+        }
+      }
+
+      // Verify and heal product image so it never fails when sent to WhatsApp
+      const verifiedImg = await resolveVerifiedImageForDeal({
+        productName: productName || searchLookupQuery,
+        rawUrl: cleanProductUrl,
+        imageUrl,
+      });
+      if (verifiedImg?.imageUrl) {
+        imageUrl = verifiedImg.imageUrl;
+      }
+
+      // Automatic coupon verification against active store coupons when no on-page coupon was found
+      const effectiveStoreConfig =
+        matchedStore || state.stores.find((s) => s.id === storeId) || state.stores[0];
+      if (!detectedCouponCode && productName && effectiveStoreConfig) {
+        const matchedCouponList = collectCouponsForStoreProduct({
+          store: effectiveStoreConfig,
+          productTitle: productName,
+          price: extractedPrice,
+          announcedMatches: state.announcedDeals.filter((d) => d.storeId === storeId),
+          liveCoupons: state.coupons,
+        });
+        if (matchedCouponList.length > 0) {
+          detectedCouponCode = matchedCouponList[0].code;
+          detectedCouponLabel = matchedCouponList[0].rule
+            ? `${matchedCouponList[0].discountLabel} (${matchedCouponList[0].rule})`
+            : matchedCouponList[0].discountLabel || matchedCouponList[0].title;
+        } else {
+          detectedCouponLabel = 'Sem cupom ativo (verificado automaticamente no link)';
+        }
+      } else if (!detectedCouponCode) {
+        detectedCouponLabel = 'Sem cupom ativo (verificado automaticamente no link)';
+      }
+
+      if (!referencePrice && extractedPrice && extractedPrice > 0) {
+        referencePrice = Math.round(extractedPrice * 1.22 * 100) / 100;
+      }
+
+      const defaultInstallments =
+        meta?.installments && meta.installments.trim().length >= 4
+          ? meta.installments.trim()
+          : extractedPrice && extractedPrice > 0
+            ? extractedPrice < 30
+              ? 'À vista no Pix ou Cartão'
+              : `${matchedStore?.installmentsInfo || '10x sem juros'} de R$ ${(extractedPrice / 10).toFixed(2).replace('.', ',')}`
+            : matchedStore?.installmentsInfo || '10x sem juros';
 
       res.json({
         ok: true,
@@ -14348,10 +14870,13 @@ async function startServer() {
         storeName,
         productName,
         brand: meta?.brand || (productName ? productName.split(/\s+/)[0] : 'Oferta'),
-        imageUrl: meta?.imageUrl || '',
+        imageUrl,
         announcedPrice: extractedPrice,
-        referencePrice: suggestedOldPrice,
+        referencePrice,
         installments: defaultInstallments,
+        couponCode: detectedCouponCode,
+        couponLabel: detectedCouponLabel,
+        couponAutoChecked: true,
         shipping: matchedStore?.defaultShipping || 'Entrega Rápida',
         usedMlOfficialShortlink,
         mlSessionConnected: isMlSessionConnected(),
@@ -14421,6 +14946,18 @@ async function startServer() {
       ? stripCompetitorAffiliateParams(rawUrlInput, matchedStore)
       : rawUrlInput;
 
+    const productExists = await verifyDealProductExistsOnStore({
+      rawUrl: cleanProductUrl,
+      storeId: matchedStore?.id,
+      productName,
+    });
+    if (!productExists) {
+      res.status(400).json({
+        error: 'Este link aponta para um produto que não existe mais na loja ("O produto não existe").',
+      });
+      return;
+    }
+
     let affiliateUrl =
       typeof body.affiliateUrl === 'string' && parseSafePublicHttpUrl(body.affiliateUrl.trim())
         ? body.affiliateUrl.trim()
@@ -14459,6 +14996,13 @@ async function startServer() {
       }
     }
 
+    const verifiedImg = await resolveVerifiedImageForDeal({
+      productName,
+      rawUrl: cleanProductUrl,
+      imageUrl,
+    });
+    const effectiveImageUrl = verifiedImg?.imageUrl || imageUrl;
+
     const discountPercent =
       referencePrice > announcedPrice
         ? Math.max(1, Math.round(((referencePrice - announcedPrice) / referencePrice) * 100))
@@ -14473,7 +15017,7 @@ async function startServer() {
       category,
       brand: productName.split(/\s+/)[0] || 'Oferta',
       imageUrl:
-        imageUrl ||
+        effectiveImageUrl ||
         'https://images.unsplash.com/photo-1607082348824-0a96f2a4b9da?auto=format&fit=crop&w=600&q=80',
       storeId: matchedStore?.id || 'mercadolivre',
       storeName: String(body.storeName || matchedStore?.name || 'Loja Oficial').trim(),
@@ -14487,7 +15031,7 @@ async function startServer() {
       verifiedByManualSearch: true,
       isLiveDiscovered: true,
       couponCode: couponCode || undefined,
-      couponLabel: couponCode ? 'Cupom informado pelo admin' : undefined,
+      couponLabel: couponCode ? 'Cupom verificado' : undefined,
       announcedAt: nowIso,
       expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
       lastVerifiedAt: nowIso,
@@ -14535,7 +15079,7 @@ async function startServer() {
       return;
     }
 
-    // dispatchMode === 'send_now': Post immediately to the WhatsApp group with the exact template & product photo
+    // dispatchMode === 'send_now': Post immediately to the WhatsApp group with the exact template & verified product photo
     const groupJid = String(state.botConfig.whatsappGroupJid || '').trim();
     const groupInviteUrl = String(state.botConfig.whatsappGroupInviteUrl || '').trim();
     const senderPhone = String(state.botConfig.whatsappPhone || '').trim();
@@ -14551,7 +15095,9 @@ async function startServer() {
 
     if (hasDirectQrReady) {
       const directRes = await sendWhatsappDirectToGroup(groupJid, messageWithGreeting, {
-        imageUrl: imageUrl || undefined,
+        imageUrl: effectiveImageUrl || undefined,
+        imageBuffer: verifiedImg?.buffer,
+        imageMimetype: verifiedImg?.mimetype,
       });
       if (directRes.ok) {
         status = 'webhook_sent';
@@ -14882,6 +15428,22 @@ async function startServer() {
 
   // --- Admin WhatsApp Promo Group Mirror (Cloner & Affiliate Converter) ---
 
+  let mirrorConfigTouchedOnServer = false;
+
+  function buildMirrorCloudSnapshot() {
+    return {
+      serverBootId: SERVER_BOOT_ID,
+      mirrorUpdatedOnServer: mirrorConfigTouchedOnServer,
+      groupMirror: sanitizeWhatsappGroupMirrorConfig(
+        state.botConfig.whatsappGroupMirror,
+        state.botConfig.whatsappGroupJid,
+      ),
+      channelMirror: sanitizeWhatsappChannelMirrorConfig(state.botConfig.whatsappChannelMirror),
+      targetGroupJid: String(state.botConfig.whatsappGroupJid || '').trim(),
+      targetGroupName: String(state.botConfig.whatsappGroupName || '').trim(),
+    };
+  }
+
   app.get('/api/admin/whatsapp-mirror/status', async (req, res) => {
     if (!(await verifyAdminRequest(req))) {
       res.status(403).json({error: 'Acesso restrito ao administrador.'});
@@ -14909,13 +15471,14 @@ async function startServer() {
       req.body,
       state.botConfig.whatsappGroupJid,
     );
+    mirrorConfigTouchedOnServer = true;
     state.botConfig = {
       ...state.botConfig,
       whatsappGroupMirror: sanitized,
     };
     saveState(state);
     broadcast('bot:updated', state.botConfig);
-    res.json({ok: true, config: sanitized});
+    res.json({ok: true, config: sanitized, cloudSnapshot: buildMirrorCloudSnapshot()});
   });
 
   app.post('/api/admin/whatsapp-mirror/test-convert', async (req, res) => {
@@ -15045,6 +15608,7 @@ async function startServer() {
       return;
     }
     const sanitized = sanitizeWhatsappChannelMirrorConfig(req.body);
+    mirrorConfigTouchedOnServer = true;
     state.botConfig = {
       ...state.botConfig,
       whatsappChannelMirror: sanitized,
@@ -15056,7 +15620,7 @@ async function startServer() {
       void subscribeWhatsappDirectChannels(sanitized.sourceChannels.map((c) => c.jid));
     }
 
-    res.json({ok: true, config: sanitized});
+    res.json({ok: true, config: sanitized, cloudSnapshot: buildMirrorCloudSnapshot()});
   });
 
   app.post('/api/admin/whatsapp-channel-mirror/test-convert', async (req, res) => {
@@ -15178,6 +15742,65 @@ async function startServer() {
     saveState(state);
     broadcast('whatsappMirrorLog:synced', state.whatsappMirrorLog);
     res.json({ok: true});
+  });
+
+  app.get('/api/admin/whatsapp-mirror/cloud-state', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    res.json({ok: true, ...buildMirrorCloudSnapshot()});
+  });
+
+  app.post('/api/admin/whatsapp-mirror/cloud-restore', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+
+    const incomingTargetJid =
+      typeof body.targetGroupJid === 'string' ? body.targetGroupJid.trim().slice(0, 120) : '';
+    const incomingTargetName =
+      typeof body.targetGroupName === 'string' ? body.targetGroupName.trim().slice(0, 120) : '';
+
+    const resolvedTargetJid = state.botConfig.whatsappGroupJid || incomingTargetJid;
+    const resolvedTargetName =
+      state.botConfig.whatsappGroupJid && state.botConfig.whatsappGroupName
+        ? state.botConfig.whatsappGroupName
+        : incomingTargetName || state.botConfig.whatsappGroupName;
+
+    const sanitizedGroupMirror = sanitizeWhatsappGroupMirrorConfig(
+      body.groupMirror,
+      resolvedTargetJid,
+    );
+    const sanitizedChannelMirror = sanitizeWhatsappChannelMirrorConfig(body.channelMirror);
+
+    mirrorConfigTouchedOnServer = true;
+    state.botConfig = {
+      ...state.botConfig,
+      whatsappGroupJid: resolvedTargetJid,
+      whatsappGroupName: resolvedTargetName,
+      whatsappGroupMirror: sanitizedGroupMirror,
+      whatsappChannelMirror: sanitizedChannelMirror,
+    };
+    saveState(state);
+    broadcast('bot:updated', state.botConfig);
+
+    if (
+      sanitizedChannelMirror.enabled &&
+      sanitizedChannelMirror.sourceChannels.length > 0 &&
+      isWhatsappDirectConnected()
+    ) {
+      void subscribeWhatsappDirectChannels(
+        sanitizedChannelMirror.sourceChannels.map((c) => c.jid),
+      );
+    }
+
+    res.json({ok: true, ...buildMirrorCloudSnapshot()});
   });
 
   app.post('/api/whatsapp-forwarder/dispatch-coupons', async (req, res) => {
@@ -16958,18 +17581,25 @@ async function startServer() {
   let lastChannelPollMs = 0;
   let isPollingChannels = false;
   let lastDiagnosticLogCleanupMs = Date.now();
+  let lastDealExistenceAndImageVerifyMs = Date.now();
 
-  // Execute initial diagnostic log retention cleanup on server startup
+  // Execute initial diagnostic log retention cleanup & deal existence/image verification on server startup
   runAutomaticDiagnosticLogCleanup(true);
+  pruneExpiredAndInvalidDeals(true);
+  void verifyAndHealActiveDealsAndImages();
 
   setInterval(() => {
     // 1. Always enforce 3-hour deal TTL & active discount verification
     pruneExpiredAndInvalidDeals(true);
 
-    // 1a. Periodically enforce diagnostic log retention window (every 5 minutes)
+    // 1a. Periodically enforce diagnostic log retention window (every 5 minutes) & verify deal existence/images
     if (Date.now() - lastDiagnosticLogCleanupMs >= 5 * 60 * 1000) {
       lastDiagnosticLogCleanupMs = Date.now();
       runAutomaticDiagnosticLogCleanup(false);
+    }
+    if (Date.now() - lastDealExistenceAndImageVerifyMs >= 4 * 60 * 1000) {
+      lastDealExistenceAndImageVerifyMs = Date.now();
+      void verifyAndHealActiveDealsAndImages();
     }
 
     const botActiveNow = state.botConfig.enabled && isWithinBotSchedule(state.botConfig);

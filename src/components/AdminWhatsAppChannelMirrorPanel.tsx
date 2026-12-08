@@ -25,6 +25,10 @@ import type {
   WhatsappMirrorLogEntry,
 } from '../types.ts';
 import {useAuth} from '../contexts/AuthContext.tsx';
+import {
+  saveWhatsappMirrorToCloud,
+  type CloudMirrorSnapshotInput,
+} from '../utils/cloudSessionVault.ts';
 import {formatRelativeTime} from '../utils/format.ts';
 
 interface WhatsappDirectChannel {
@@ -244,6 +248,7 @@ export const AdminWhatsAppChannelMirrorPanel: React.FC<AdminWhatsAppChannelMirro
       const data = (await res.json()) as {
         ok?: boolean;
         config?: WhatsappChannelMirrorConfig;
+        cloudSnapshot?: CloudMirrorSnapshotInput;
         error?: string;
       };
       if (!res.ok || !data.ok) {
@@ -257,14 +262,18 @@ export const AdminWhatsAppChannelMirrorPanel: React.FC<AdminWhatsAppChannelMirro
         setEnabled(data.config.enabled);
         setSourceChannels(data.config.sourceChannels);
       }
+      const cloudSave = await saveWhatsappMirrorToCloud(headers, data.cloudSnapshot).catch(() => ({
+        ok: false,
+      }));
       const count = data.config?.sourceChannels.length ?? payload.sourceChannels.length;
+      const cloudSuffix = cloudSave.ok ? ' e salvo na nuvem' : '';
       setSaveFeedback({
         type: 'success',
         text: payload.enabled
           ? count > 0
-            ? `Espelho de canais ativado para ${count} canal(is)! Novos posts com ofertas serão convertidos para seus links de afiliado e enviados na fila anti-banimento.`
-            : 'Espelho de canais ativado, mas selecione ou adicione pelo menos 1 canal acima para começar a monitorar.'
-          : 'Configuração salva (espelho de canais pausado no momento).',
+            ? `Espelho de canais ativado para ${count} canal(is)${cloudSuffix}! Novos posts com ofertas serão convertidos para seus links de afiliado e enviados na fila anti-banimento.`
+            : `Espelho de canais ativado${cloudSuffix}, mas selecione ou adicione pelo menos 1 canal acima para começar a monitorar.`
+          : `Configuração salva${cloudSuffix} (espelho de canais pausado no momento).`,
       });
     } catch (err) {
       setSaveFeedback({

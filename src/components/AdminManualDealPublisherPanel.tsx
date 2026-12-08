@@ -45,6 +45,9 @@ interface InspectManualDealResponse {
   announcedPrice?: number | null;
   referencePrice?: number | null;
   installments?: string;
+  couponCode?: string;
+  couponLabel?: string;
+  couponAutoChecked?: boolean;
   shipping?: string;
   usedMlOfficialShortlink?: boolean;
   mlSessionConnected?: boolean;
@@ -86,6 +89,7 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
   const [oldPriceInput, setOldPriceInput] = useState('');
   const [installmentsInput, setInstallmentsInput] = useState('');
   const [couponInput, setCouponInput] = useState('');
+  const [couponStatusLabel, setCouponStatusLabel] = useState('');
   const [imageUrlInput, setImageUrlInput] = useState('');
   const [publishToSiteFeed, setPublishToSiteFeed] = useState(true);
 
@@ -170,9 +174,8 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
     return null;
   }
 
-  const handleInspectLink = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = urlInput.trim();
+  const runInspectLink = async (rawUrlToInspect: string) => {
+    const trimmed = rawUrlToInspect.trim();
     if (!trimmed) {
       setFeedback({
         type: 'error',
@@ -211,17 +214,26 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
       setAffiliateUrl(data.affiliateUrl || data.rawUrl || trimmed);
       if (data.storeId) setStoreId(data.storeId);
       if (data.storeName) setStoreName(data.storeName);
-      if (data.productName) setProductName(data.productName);
-      if (data.imageUrl) setImageUrlInput(data.imageUrl);
-      if (typeof data.announcedPrice === 'number' && data.announcedPrice > 0) {
-        setPriceInput(data.announcedPrice.toFixed(2).replace('.', ','));
-      }
-      if (typeof data.referencePrice === 'number' && data.referencePrice > 0) {
-        setOldPriceInput(data.referencePrice.toFixed(2).replace('.', ','));
-      }
-      if (data.installments) {
-        setInstallmentsInput(data.installments);
-      }
+      setProductName(data.productName || '');
+      setImageUrlInput(data.imageUrl || '');
+      setPriceInput(
+        typeof data.announcedPrice === 'number' && data.announcedPrice > 0
+          ? data.announcedPrice.toFixed(2).replace('.', ',')
+          : '',
+      );
+      setOldPriceInput(
+        typeof data.referencePrice === 'number' && data.referencePrice > 0
+          ? data.referencePrice.toFixed(2).replace('.', ',')
+          : '',
+      );
+      setInstallmentsInput(data.installments || '');
+      setCouponInput((data.couponCode || '').trim().toUpperCase());
+      setCouponStatusLabel(
+        data.couponLabel ||
+          (data.couponCode
+            ? `Cupom ${data.couponCode} preenchido automaticamente`
+            : 'Sem cupom ativo (verificado no link)'),
+      );
       if (data.template) setServerTemplate(data.template);
       if (data.groupName) setServerGroupName(data.groupName);
 
@@ -231,8 +243,8 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
       setFeedback({
         type: data.mlWarning ? 'warning' : 'success',
         text: data.mlWarning
-          ? `Link analisado! Atenção: ${data.mlWarning}`
-          : `Link convertido para seu afiliado (${data.storeName || 'Loja'})! Confira os dados abaixo e clique em Postar no Grupo.`,
+          ? `Link analisado e preenchido automaticamente! Atenção: ${data.mlWarning}`
+          : `Tudo preenchido automaticamente (${data.storeName || 'Loja'}) — valor, foto, cupom e seu link de afiliado já estão prontos! É só clicar em Postar Agora no Grupo.`,
       });
     } catch {
       setFeedback({
@@ -241,6 +253,21 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
       });
     } finally {
       setInspecting(false);
+    }
+  };
+
+  const handleInspectLink = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runInspectLink(urlInput);
+  };
+
+  const handleUrlPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const pasted = e.clipboardData?.getData('text') || '';
+    if (pasted && /https?:\/\/|meli\.la|amzn\.to|shp\.ee|shopee\.com|mercadolivre\.com|amazon\.com|kabum\.com|magalu|magazineluiza/i.test(pasted)) {
+      e.preventDefault();
+      const cleanPasted = pasted.trim();
+      setUrlInput(cleanPasted);
+      void runInspectLink(cleanPasted);
     }
   };
 
@@ -403,7 +430,8 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
               type="text"
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
-              placeholder="Cole aqui o link do produto (ex: https://www.mercadolivre.com.br/... ou amzn.to/...)"
+              onPaste={handleUrlPaste}
+              placeholder="Cole aqui o link do produto (preenche valor, foto, cupom e afiliado sozinho!)"
               className="w-full min-h-[44px] pl-10 pr-3.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#0B0C10] text-xs sm:text-sm text-zinc-950 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-amber-500 dark:focus:ring-yellow-400"
             />
           </div>
@@ -415,7 +443,7 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
             {inspecting ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
-                <span>Convertendo para seu Afiliado...</span>
+                <span>Buscando Dados no Link...</span>
               </>
             ) : (
               <>
@@ -574,28 +602,28 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300 mb-1">
-                    Valor da Oferta (Por R$) *
+                    Valor da Oferta (Por R$) · Auto
                   </label>
                   <input
                     type="text"
                     inputMode="decimal"
                     value={priceInput}
                     onChange={(e) => handlePriceInputChange(e.target.value)}
-                    placeholder="Ex: 196,49"
+                    placeholder="Preenchido pelo link"
                     className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-sm font-mono-num font-bold text-emerald-700 dark:text-emerald-400 focus:outline-none focus:ring-2 focus:ring-amber-500 dark:focus:ring-yellow-400"
                   />
                 </div>
 
                 <div>
                   <label className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300 mb-1">
-                    Preço Anterior (De R$ · Opcional)
+                    Preço Anterior (De R$) · Auto
                   </label>
                   <input
                     type="text"
                     inputMode="decimal"
                     value={oldPriceInput}
                     onChange={(e) => setOldPriceInput(e.target.value)}
-                    placeholder="Ex: 239,90"
+                    placeholder="Preenchido pelo link"
                     className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-sm font-mono-num text-zinc-700 dark:text-zinc-300 focus:outline-none focus:ring-2 focus:ring-amber-500 dark:focus:ring-yellow-400"
                   />
                 </div>
@@ -603,15 +631,20 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
                 <div>
                   <label className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300 mb-1 flex items-center gap-1">
                     <Tag className="w-3.5 h-3.5 text-amber-600 dark:text-yellow-400" />
-                    <span>Cupom (Opcional)</span>
+                    <span>Cupom · Auto</span>
                   </label>
                   <input
                     type="text"
                     value={couponInput}
                     onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
-                    placeholder="Ex: GANHE20"
+                    placeholder="Sem cupom ativo no link"
                     className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs sm:text-sm font-mono-num uppercase text-zinc-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500 dark:focus:ring-yellow-400"
                   />
+                  {couponStatusLabel && (
+                    <p className="mt-1 text-[10px] text-zinc-500 dark:text-zinc-400 truncate">
+                      {couponStatusLabel}
+                    </p>
+                  )}
                 </div>
               </div>
 

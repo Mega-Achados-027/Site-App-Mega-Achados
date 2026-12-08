@@ -23,6 +23,10 @@ import type {
   WhatsappMirrorLogEntry,
 } from '../types.ts';
 import {useAuth} from '../contexts/AuthContext.tsx';
+import {
+  saveWhatsappMirrorToCloud,
+  type CloudMirrorSnapshotInput,
+} from '../utils/cloudSessionVault.ts';
 import {formatRelativeTime} from '../utils/format.ts';
 
 interface WhatsappDirectGroup {
@@ -137,16 +141,33 @@ export const AdminWhatsAppGroupMirrorPanel: React.FC<AdminWhatsAppGroupMirrorPan
 
   const selectedJids = useMemo(() => new Set(sourceGroups.map((g) => g.jid)), [sourceGroups]);
 
+  const mergedGroups = useMemo<WhatsappDirectGroup[]>(() => {
+    const byId = new Map<string, WhatsappDirectGroup>();
+    for (const g of availableGroups) {
+      byId.set(g.id, g);
+    }
+    for (const src of sourceGroups) {
+      if (!byId.has(src.jid)) {
+        byId.set(src.jid, {
+          id: src.jid,
+          subject: src.subject,
+          size: 0,
+        });
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) => a.subject.localeCompare(b.subject, 'pt-BR'));
+  }, [availableGroups, sourceGroups]);
+
   // Exclude destination group so user can never create a feedback loop
   const selectableGroups = useMemo(() => {
     const cleanTarget = targetGroupJid.trim();
     const q = groupSearch.trim().toLowerCase();
-    return availableGroups.filter((g) => {
+    return mergedGroups.filter((g) => {
       if (cleanTarget && g.id === cleanTarget) return false;
       if (!q) return true;
       return g.subject.toLowerCase().includes(q) || g.id.toLowerCase().includes(q);
     });
-  }, [availableGroups, targetGroupJid, groupSearch]);
+  }, [mergedGroups, targetGroupJid, groupSearch]);
 
   const groupMirrorLog = useMemo(
     () => mirrorLog.filter((entry) => entry.sourceType !== 'channel'),
@@ -193,6 +214,7 @@ export const AdminWhatsAppGroupMirrorPanel: React.FC<AdminWhatsAppGroupMirrorPan
       const data = (await res.json()) as {
         ok?: boolean;
         config?: WhatsappGroupMirrorConfig;
+        cloudSnapshot?: CloudMirrorSnapshotInput;
         error?: string;
       };
       if (!res.ok || !data.ok) {
@@ -206,14 +228,18 @@ export const AdminWhatsAppGroupMirrorPanel: React.FC<AdminWhatsAppGroupMirrorPan
         setEnabled(data.config.enabled);
         setSourceGroups(data.config.sourceGroups);
       }
+      const cloudSave = await saveWhatsappMirrorToCloud(headers, data.cloudSnapshot).catch(() => ({
+        ok: false,
+      }));
       const count = data.config?.sourceGroups.length ?? payload.sourceGroups.length;
+      const cloudSuffix = cloudSave.ok ? ' e salvo na nuvem' : '';
       setSaveFeedback({
         type: 'success',
         text: payload.enabled
           ? count > 0
-            ? `Espelho ativado para ${count} grupo(s)! Novas promoções serão convertidas para seus links de afiliado e enviadas na fila anti-banimento.`
-            : 'Espelho ativado, mas selecione pelo menos 1 grupo de promoções acima para começar a monitorar.'
-          : 'Configuração salva (espelho pausado no momento).',
+            ? `Espelho ativado para ${count} grupo(s)${cloudSuffix}! Novas promoções serão convertidas para seus links de afiliado e enviadas na fila anti-banimento.`
+            : `Espelho ativado${cloudSuffix}, mas selecione pelo menos 1 grupo de promoções acima para começar a monitorar.`
+          : `Configuração salva${cloudSuffix} (espelho pausado no momento).`,
       });
     } catch (err) {
       setSaveFeedback({

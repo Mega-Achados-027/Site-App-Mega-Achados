@@ -1,10 +1,20 @@
 import {deleteDoc, doc, getDoc, serverTimestamp, setDoc} from 'firebase/firestore';
 import {OperationType, auth, db, handleFirestoreError} from '../firebase.ts';
 
+import type {
+  WhatsappChannelMirrorConfig,
+  WhatsappChannelMirrorSource,
+  WhatsappGroupMirrorConfig,
+  WhatsappGroupMirrorSource,
+} from '../types.ts';
+
 const WA_VAULT_PATH = 'whatsappSessionVault/primary';
 const ML_VAULT_PATH = 'mlSessionVault/primary';
+const MIRROR_VAULT_PATH = 'whatsappMirrorVault/primary';
 const WA_BUNDLE_RE = /^WA[ZE]1:[A-Za-z0-9+/=]+$/;
 const ML_BUNDLE_RE = /^ML[ZE]1:[A-Za-z0-9+/=]+$/;
+const GROUP_JID_RE = /^.+@g\.us$/;
+const CHANNEL_JID_RE = /^.+@newsletter$/;
 
 export interface CloudWhatsappBackupRecord {
   sessionBundle: string;
@@ -19,6 +29,21 @@ export interface CloudMlBackupRecord {
   sessionBundle: string;
   tag: string;
   verified: boolean;
+}
+
+export interface CloudMirrorSnapshotInput {
+  groupMirror: WhatsappGroupMirrorConfig;
+  channelMirror: WhatsappChannelMirrorConfig;
+  targetGroupJid?: string;
+  targetGroupName?: string;
+}
+
+export interface CloudWhatsappMirrorRecord {
+  groupMirror: WhatsappGroupMirrorConfig;
+  channelMirror: WhatsappChannelMirrorConfig;
+  targetGroupJid: string;
+  targetGroupName: string;
+  revision: number;
 }
 
 function getVerifiedAdminUid(): string | null {
@@ -287,5 +312,276 @@ export async function clearMlSessionFromCloud(): Promise<void> {
     await deleteDoc(doc(db, 'mlSessionVault', 'primary'));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, ML_VAULT_PATH);
+  }
+}
+
+export function sanitizeGroupMirrorForCloud(
+  raw?: Partial<WhatsappGroupMirrorConfig> | null,
+): WhatsappGroupMirrorConfig {
+  const seen = new Set<string>();
+  const sourceGroups: WhatsappGroupMirrorSource[] = [];
+  if (Array.isArray(raw?.sourceGroups)) {
+    for (const item of raw.sourceGroups) {
+      if (!item || typeof item !== 'object') continue;
+      const jid = String(item.jid || '').trim().slice(0, 120);
+      if (jid.length < 6 || !GROUP_JID_RE.test(jid) || seen.has(jid)) continue;
+      seen.add(jid);
+      const subject = String(item.subject || jid).trim().slice(0, 120) || jid;
+      sourceGroups.push({jid, subject});
+      if (sourceGroups.length >= 15) break;
+    }
+  }
+  return {
+    enabled: Boolean(raw?.enabled),
+    sourceGroups,
+    onlyWithConvertedAffiliateLink:
+      typeof raw?.onlyWithConvertedAffiliateLink === 'boolean'
+        ? raw.onlyWithConvertedAffiliateLink
+        : true,
+    replaceCompetitorInvites:
+      typeof raw?.replaceCompetitorInvites === 'boolean' ? raw.replaceCompetitorInvites : true,
+    appendFooter: typeof raw?.appendFooter === 'boolean' ? raw.appendFooter : true,
+    preserveImage: typeof raw?.preserveImage === 'boolean' ? raw.preserveImage : true,
+  };
+}
+
+export function sanitizeChannelMirrorForCloud(
+  raw?: Partial<WhatsappChannelMirrorConfig> | null,
+): WhatsappChannelMirrorConfig {
+  const seen = new Set<string>();
+  const sourceChannels: WhatsappChannelMirrorSource[] = [];
+  if (Array.isArray(raw?.sourceChannels)) {
+    for (const item of raw.sourceChannels) {
+      if (!item || typeof item !== 'object') continue;
+      const jid = String(item.jid || '').trim().slice(0, 120);
+      if (jid.length < 12 || !CHANNEL_JID_RE.test(jid) || seen.has(jid)) continue;
+      seen.add(jid);
+      const name = String(item.name || jid).trim().slice(0, 120) || jid;
+      const inviteCode =
+        typeof item.inviteCode === 'string' && item.inviteCode.trim()
+          ? item.inviteCode.trim().slice(0, 80)
+          : undefined;
+      const subscribers =
+        typeof item.subscribers === 'number' &&
+        Number.isFinite(item.subscribers) &&
+        item.subscribers >= 0
+          ? Math.min(1_000_000_000, Math.floor(item.subscribers))
+          : undefined;
+      const verified = typeof item.verified === 'boolean' ? item.verified : undefined;
+      sourceChannels.push({
+        jid,
+        name,
+        ...(inviteCode ? {inviteCode} : {}),
+        ...(subscribers !== undefined ? {subscribers} : {}),
+        ...(verified !== undefined ? {verified} : {}),
+      });
+      if (sourceChannels.length >= 15) break;
+    }
+  }
+  return {
+    enabled: Boolean(raw?.enabled),
+    sourceChannels,
+    onlyWithConvertedAffiliateLink:
+      typeof raw?.onlyWithConvertedAffiliateLink === 'boolean'
+        ? raw.onlyWithConvertedAffiliateLink
+        : true,
+    replaceCompetitorInvites:
+      typeof raw?.replaceCompetitorInvites === 'boolean' ? raw.replaceCompetitorInvites : true,
+    appendFooter: typeof raw?.appendFooter === 'boolean' ? raw.appendFooter : true,
+    preserveImage: typeof raw?.preserveImage === 'boolean' ? raw.preserveImage : true,
+  };
+}
+
+export function isMirrorConfigDefault(
+  groupMirror: WhatsappGroupMirrorConfig,
+  channelMirror: WhatsappChannelMirrorConfig,
+): boolean {
+  const groupDefault =
+    !groupMirror.enabled &&
+    groupMirror.sourceGroups.length === 0 &&
+    groupMirror.onlyWithConvertedAffiliateLink &&
+    groupMirror.replaceCompetitorInvites &&
+    groupMirror.appendFooter &&
+    groupMirror.preserveImage;
+  const channelDefault =
+    !channelMirror.enabled &&
+    channelMirror.sourceChannels.length === 0 &&
+    channelMirror.onlyWithConvertedAffiliateLink &&
+    channelMirror.replaceCompetitorInvites &&
+    channelMirror.appendFooter &&
+    channelMirror.preserveImage;
+  return groupDefault && channelDefault;
+}
+
+export function computeMirrorConfigSignature(snapshot: CloudMirrorSnapshotInput): string {
+  const gm = sanitizeGroupMirrorForCloud(snapshot.groupMirror);
+  const cm = sanitizeChannelMirrorForCloud(snapshot.channelMirror);
+  return JSON.stringify({
+    gm,
+    cm,
+    targetGroupJid: String(snapshot.targetGroupJid || '').trim().slice(0, 120),
+    targetGroupName: String(snapshot.targetGroupName || '').trim().slice(0, 120),
+  });
+}
+
+let lastMirrorSavedSignature: string | null = null;
+let lastMirrorRevisionCounter = 0;
+
+function computeNextMirrorRevision(): number {
+  const tsBased = Math.max(1, Math.min(999_999_999, Math.floor((Date.now() - 1_700_000_000_000) / 1000)));
+  lastMirrorRevisionCounter = Math.max(tsBased, lastMirrorRevisionCounter + 1);
+  return Math.min(1_000_000_000, lastMirrorRevisionCounter);
+}
+
+export async function saveWhatsappMirrorToCloud(
+  authHeaders: Record<string, string>,
+  snapshotOverride?: CloudMirrorSnapshotInput,
+): Promise<{ok: boolean; signature?: string; error?: string}> {
+  const uid = getVerifiedAdminUid();
+  if (!uid) return {ok: false, error: 'Sessão Firebase Admin não verificada.'};
+
+  try {
+    let source = snapshotOverride;
+    if (!source) {
+      const res = await fetch('/api/admin/whatsapp-mirror/cloud-state', {headers: authHeaders});
+      if (!res.ok) {
+        return {ok: false, error: `Servidor retornou HTTP ${res.status}`};
+      }
+      const data = (await res.json()) as {
+        ok?: boolean;
+        groupMirror?: WhatsappGroupMirrorConfig;
+        channelMirror?: WhatsappChannelMirrorConfig;
+        targetGroupJid?: string;
+        targetGroupName?: string;
+      };
+      if (!data.groupMirror || !data.channelMirror) {
+        return {ok: false, error: 'Configuração de espelho indisponível no servidor.'};
+      }
+      source = {
+        groupMirror: data.groupMirror,
+        channelMirror: data.channelMirror,
+        targetGroupJid: data.targetGroupJid || '',
+        targetGroupName: data.targetGroupName || '',
+      };
+    }
+
+    const groupMirror = sanitizeGroupMirrorForCloud(source.groupMirror);
+    const channelMirror = sanitizeChannelMirrorForCloud(source.channelMirror);
+    const targetGroupJid = String(source.targetGroupJid || '').trim().slice(0, 120);
+    const targetGroupName = String(source.targetGroupName || '').trim().slice(0, 120);
+    const signature = computeMirrorConfigSignature({
+      groupMirror,
+      channelMirror,
+      targetGroupJid,
+      targetGroupName,
+    });
+
+    if (signature === lastMirrorSavedSignature) {
+      return {ok: true, signature};
+    }
+
+    const payload = {
+      groupMirror,
+      channelMirror,
+      targetGroupJid,
+      targetGroupName,
+      revision: computeNextMirrorRevision(),
+      updatedByUid: uid,
+      updatedAt: serverTimestamp(),
+    };
+
+    try {
+      await setDoc(doc(db, 'whatsappMirrorVault', 'primary'), payload);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, MIRROR_VAULT_PATH);
+    }
+
+    lastMirrorSavedSignature = signature;
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('megaachados:mirror-cloud-synced', {detail: {signature}}),
+      );
+    }
+    return {ok: true, signature};
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao salvar espelho na nuvem.',
+    };
+  }
+}
+
+export async function readWhatsappMirrorFromCloud(): Promise<CloudWhatsappMirrorRecord | null> {
+  const uid = getVerifiedAdminUid();
+  if (!uid) return null;
+
+  try {
+    const snap = await getDoc(doc(db, 'whatsappMirrorVault', 'primary'));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    const record: CloudWhatsappMirrorRecord = {
+      groupMirror: sanitizeGroupMirrorForCloud(
+        data.groupMirror as Partial<WhatsappGroupMirrorConfig> | undefined,
+      ),
+      channelMirror: sanitizeChannelMirrorForCloud(
+        data.channelMirror as Partial<WhatsappChannelMirrorConfig> | undefined,
+      ),
+      targetGroupJid: String(data.targetGroupJid || '').trim().slice(0, 120),
+      targetGroupName: String(data.targetGroupName || '').trim().slice(0, 120),
+      revision: Math.max(0, Math.min(1_000_000_000, Number(data.revision) || 1)),
+    };
+    lastMirrorSavedSignature = computeMirrorConfigSignature(record);
+    lastMirrorRevisionCounter = Math.max(lastMirrorRevisionCounter, record.revision);
+    return record;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, MIRROR_VAULT_PATH);
+    return null;
+  }
+}
+
+export async function restoreWhatsappMirrorFromCloud(
+  authHeaders: Record<string, string>,
+  cloudRecord?: CloudWhatsappMirrorRecord,
+): Promise<{restored: boolean; signature?: string; error?: string}> {
+  const saved = cloudRecord || (await readWhatsappMirrorFromCloud());
+  if (!saved) return {restored: false};
+
+  try {
+    const res = await fetch('/api/admin/whatsapp-mirror/cloud-restore', {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        groupMirror: saved.groupMirror,
+        channelMirror: saved.channelMirror,
+        targetGroupJid: saved.targetGroupJid,
+        targetGroupName: saved.targetGroupName,
+      }),
+    });
+    const data = (await res.json()) as {ok?: boolean; error?: string};
+    if (!res.ok || !data.ok) {
+      return {restored: false, error: data.error || `HTTP ${res.status}`};
+    }
+    const signature = computeMirrorConfigSignature(saved);
+    lastMirrorSavedSignature = signature;
+    return {restored: true, signature};
+  } catch (err) {
+    return {
+      restored: false,
+      error: err instanceof Error ? err.message : 'Erro ao restaurar espelho da nuvem.',
+    };
+  }
+}
+
+export async function clearWhatsappMirrorFromCloud(): Promise<void> {
+  const uid = getVerifiedAdminUid();
+  if (!uid) return;
+  try {
+    await deleteDoc(doc(db, 'whatsappMirrorVault', 'primary'));
+    lastMirrorSavedSignature = null;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, MIRROR_VAULT_PATH);
   }
 }
