@@ -84,13 +84,13 @@ export default defineConfig(() => {
             },
             {
               urlPattern:
-                /^https:\/\/(?:lh3\.googleusercontent\.com|images-api\.mercadolibre\.com|http2\.mlstatic\.com|assets\.pechinchou\.com\.br)\/.*/i,
+                /^https:\/\/(lh3\.googleusercontent\.com|images-api\.mercadolibre\.com)\/.*/i,
               handler: 'StaleWhileRevalidate',
               options: {
                 cacheName: 'product-images-cache',
                 expiration: {
                   maxEntries: 200,
-                  maxAgeSeconds: 60 * 60 * 24 * 7,
+                  maxAgeSeconds: 60 * 60 * 24 * 7, // 7 days
                 },
                 cacheableResponse: {
                   statuses: [0, 200],

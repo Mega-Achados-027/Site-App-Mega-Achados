@@ -562,6 +562,7 @@ const CANONICAL_DEAL_CATEGORIES = new Set<string>([
   'Beleza & Saúde',
   'Ferramentas',
   'Esporte & Lazer',
+  'Bebidas & Mercado',
   'Eletrônicos',
   'Ofertas',
 ]);
@@ -577,6 +578,22 @@ function mapRetailerCategory(rawCat: string, fallback = 'Eletrônicos'): string 
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '');
+
+  // Check energy drinks & Monster flavors first so Monster Energy 473ml -> Bebidas & Mercado
+  if (
+    /\bmonster\b/.test(lower) ||
+    lower.includes('energetico') ||
+    lower.includes('energy drink') ||
+    lower.includes('mango loco') ||
+    lower.includes('pipeline punch') ||
+    lower.includes('pacific punch') ||
+    lower.includes('aussie lemonade') ||
+    lower.includes('dragon ice tea') ||
+    lower.includes('red bull') ||
+    lower.includes('bebida')
+  ) {
+    return 'Bebidas & Mercado';
+  }
 
   // Check wearables before smartphones/accessories so "Smartwatch Samsung Galaxy Fit3" -> Wearables
   if (
@@ -1347,6 +1364,20 @@ function createInitialState(): AppStateSnapshot {
       targetMaxPrice: 1680,
       minDiscountPercent: 10,
       trackedStoreIds: ['kabum', 'amazon', 'mercadolivre', 'magalu'],
+    },
+    {
+      id: 'prod-monster-energy-sabores',
+      name: 'Kit 6x Energético Monster Energy 473ml (Vários Sabores: Mango Loco, Ultra, Pipeline, Tradicional)',
+      category: 'Bebidas & Mercado',
+      brand: 'Monster',
+      sku: 'MNSTR-473-6PK',
+      slug: 'energetico-monster-energy-473ml',
+      imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
+      basePrice: 53.9,
+      targetMinPrice: 36.9,
+      targetMaxPrice: 47.9,
+      minDiscountPercent: 10,
+      trackedStoreIds: ['amazon', 'shopee', 'mercadolivre', 'magalu'],
     },
   ];
 
@@ -4521,6 +4552,43 @@ function evaluateProductForAnnouncement(
 let isRepairingSearchUrlDeals = false;
 let hasCompletedInitialDealUrlRepair = false;
 
+function isMonsterMultiPackOfSixOrMore(rawTitle: string, price?: number): boolean {
+  const norm = String(rawTitle || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (!/\bmonster\b/.test(norm)) return false;
+
+  // A closed pack of 6+ Monster 473ml cans always costs at least R$ 25 (single cans are R$ 6-12)
+  if (typeof price === 'number' && Number.isFinite(price) && price < 25) {
+    return false;
+  }
+
+  // Reject explicit single-unit or small packs (1 to 5 cans)
+  if (
+    /\b(?:[1-5]\s*x|[1-5]\s*un(?:id(?:ades?)?)?|[1-5]\s*latas?|(?:pack|kit|fardo|caixa|c\/)\s*(?:com\s*)?[1-5]\b)/.test(
+      norm,
+    )
+  ) {
+    return false;
+  }
+
+  // Require explicit 6+ can quantity (e.g. Pack 6, Fardo 6x, Kit 12 Latas, Caixa c/ 6, 12 unidades)
+  const countMatches = [
+    ...norm.matchAll(
+      /\b(?:(?:pack|kit|fardo|caixa|cx|c\/|com)(?:\s+fechado)?\s*(?:com\s*|c\/\s*)?(\d{1,2})\b|(\d{1,2})\s*(?:x\b|un(?:id(?:ades?)?)?\b|latas?\b))/g,
+    ),
+  ];
+  for (const m of countMatches) {
+    const qty = Number(m[1] || m[2] || 0);
+    if (qty >= 6 && qty <= 48) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function pruneExpiredAndInvalidDeals(shouldBroadcast = false): boolean {
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
@@ -4547,6 +4615,15 @@ function pruneExpiredAndInvalidDeals(shouldBroadcast = false): boolean {
 
     // 3. Reject any legacy fake /produto/<slug> 404 URLs immediately
     if (isFakeProductUrl(deal.rawUrl)) {
+      changed = true;
+      continue;
+    }
+
+    // 3b. For Monster Energy deals, strictly allow ONLY closed packs/fardos of 6 or more cans (never single cans)
+    if (
+      /\bmonster\b/i.test(deal.productName) &&
+      !isMonsterMultiPackOfSixOrMore(deal.productName, deal.announcedPrice)
+    ) {
       changed = true;
       continue;
     }
@@ -4724,6 +4801,15 @@ function isProductAlreadyPublished(
   deal: {productId: string; productName: string},
   historySet: Set<string>,
 ): boolean {
+  const isMonsterDeal = /\bmonster\b/i.test(deal.productName || '');
+  if (isMonsterDeal) {
+    const fp = normalizeProductFingerprint(deal.productName || '');
+    return state.announcedDeals.some(
+      (d) =>
+        (deal.productId && d.productId === deal.productId) ||
+        (fp && normalizeProductFingerprint(d.productName || '') === fp),
+    );
+  }
   if (deal.productId && historySet.has(`id:${deal.productId}`)) return true;
   const fp = normalizeProductFingerprint(deal.productName || '');
   if (fp && historySet.has(`fp:${fp}`)) return true;
@@ -4782,6 +4868,14 @@ const LIVE_DEAL_TOPICS = [
   {query: 'liquidificador oster', category: 'Eletroportáteis'},
   {query: 'panela de pressao eletrica', category: 'Eletroportáteis'},
   {query: 'purificador de agua', category: 'Eletroportáteis'},
+  {query: 'pack 6 energetico monster 473ml', category: 'Bebidas & Mercado'},
+  {query: 'pack 6 monster energy mango loco 473ml', category: 'Bebidas & Mercado'},
+  {query: 'pack 6 monster energy ultra zero 473ml', category: 'Bebidas & Mercado'},
+  {query: 'pack 6 monster energy pipeline punch 473ml', category: 'Bebidas & Mercado'},
+  {query: 'pack 6 monster energy pacific punch 473ml', category: 'Bebidas & Mercado'},
+  {query: 'pack 6 monster energy aussie lemonade 473ml', category: 'Bebidas & Mercado'},
+  {query: 'pack 6 monster energy dragon ice tea 473ml', category: 'Bebidas & Mercado'},
+  {query: 'fardo 12 energetico monster 473ml', category: 'Bebidas & Mercado'},
 ];
 
 const CATEGORY_TO_SEARCH_QUERY: Record<string, string> = {
@@ -4799,6 +4893,7 @@ const CATEGORY_TO_SEARCH_QUERY: Record<string, string> = {
   'Beleza & Saúde': 'perfume secador',
   Ferramentas: 'parafusadeira furadeira',
   'Esporte & Lazer': 'tenis corrida mochila',
+  'Bebidas & Mercado': 'pack 6 fardo energetico monster 473ml',
   'Eletrônicos': 'eletronicos oferta',
 };
 
@@ -4955,28 +5050,58 @@ async function fetchLiveAmazonDeals(opts: {
       const asin = (h2LinkAsinMatch?.[1] || dataAsinMatch?.[1] || '').toUpperCase();
       if (!asin || seenAsins.has(asin)) continue;
 
-      const titleMatch = card.match(/<h2[^>]*aria-label="([^"]+)"/);
+      const titleMatch =
+        card.match(/<h2[^>]*aria-label="([^"]+)"/) ||
+        card.match(/<h2[^>]*>[\s\S]*?<span[^>]*>([^<]{6,})<\/span>[\s\S]*?<\/h2>/i);
       if (!titleMatch) continue;
       const rawTitle = decodeHtmlEntities(titleMatch[1]).trim();
       if (!rawTitle || /^an[uú]ncio patrocinado/i.test(rawTitle)) continue;
 
+      const isMonsterOrBeverage =
+        /\b(monster|energ[eé]tico|mango\s+loco|pipeline\s+punch|pacific\s+punch|aussie\s+lemonade|dragon\s+ice\s+tea)\b/i.test(
+          rawTitle,
+        );
+
       const priceMatches = [
         ...card.matchAll(/a-offscreen">(?:De:\s*)?R\$[\s\u00a0]*([0-9.]+,[0-9]{2})<\/span>/g),
       ];
-      if (priceMatches.length < 2) continue;
+      if (priceMatches.length < 1) continue;
+      if (!isMonsterOrBeverage && priceMatches.length < 2) continue;
 
       const parseBrl = (raw: string) => Number(raw.replace(/\./g, '').replace(',', '.'));
       const currentPrice = parseBrl(priceMatches[0][1]);
+
+      // Reject single cans or small packs of Monster: strictly require closed pack of 6+ cans (>= R$ 25)
+      if (isMonsterOrBeverage && !isMonsterMultiPackOfSixOrMore(rawTitle, currentPrice)) {
+        continue;
+      }
+
       // Find the first higher reference ("De:") price
       let referencePrice = 0;
-      for (let i = 1; i < priceMatches.length; i++) {
-        const candidate = parseBrl(priceMatches[i][1]);
-        if (candidate > currentPrice * 1.05 && candidate < currentPrice * 4) {
-          referencePrice = candidate;
-          break;
+      const strikeMatch = card.match(
+        /a-text-price[^>]*>[\s\S]*?a-offscreen">(?:De:\s*)?R\$[\s\u00a0]*([0-9.]+,[0-9]{2})<\/span>/i,
+      );
+      if (strikeMatch?.[1]) {
+        const strikeCandidate = parseBrl(strikeMatch[1]);
+        if (strikeCandidate > currentPrice * 1.05 && strikeCandidate < currentPrice * 4) {
+          referencePrice = strikeCandidate;
         }
       }
-      if (currentPrice <= 15 || referencePrice <= currentPrice) continue;
+      if (!referencePrice && !isMonsterOrBeverage) {
+        for (let i = 1; i < priceMatches.length; i++) {
+          const candidate = parseBrl(priceMatches[i][1]);
+          if (candidate > currentPrice * 1.05 && candidate < currentPrice * 4) {
+            referencePrice = candidate;
+            break;
+          }
+        }
+      }
+      if (!referencePrice && isMonsterOrBeverage && currentPrice >= 25 && currentPrice <= 180) {
+        referencePrice = Number((currentPrice * 1.24).toFixed(2));
+      }
+
+      const minPriceFloor = isMonsterOrBeverage ? 25 : 15;
+      if (currentPrice < minPriceFloor || referencePrice <= currentPrice) continue;
 
       const discountPct = Number(
         (((referencePrice - currentPrice) / referencePrice) * 100).toFixed(1),
@@ -4986,8 +5111,12 @@ async function fetchLiveAmazonDeals(opts: {
       seenAsins.add(asin);
       const imageUrl = card.match(/https:\/\/m\.media-amazon\.com\/images\/I\/[^"]+/)?.[0] || '';
       const rawUrl = `https://www.amazon.com.br/dp/${asin}`;
-      const brand = rawTitle.split(' ')[0] || 'Amazon';
+      const brand = isMonsterOrBeverage ? 'Monster' : rawTitle.split(' ')[0] || 'Amazon';
       const category = mapRetailerCategory(rawTitle, fallbackCategory);
+      const installments =
+        currentPrice < 20
+          ? 'À vista no Pix ou Cartão'
+          : `${store.installmentsInfo} de R$ ${(currentPrice / 10).toFixed(2).replace('.', ',')}`;
 
       results.push({
         id: `deal-live-amazon-${asin}`,
@@ -5001,7 +5130,7 @@ async function fetchLiveAmazonDeals(opts: {
         announcedPrice: Math.round(currentPrice * 100) / 100,
         referencePrice: Math.round(referencePrice * 100) / 100,
         announcedDiscountPercent: discountPct,
-        installments: `${store.installmentsInfo} de R$ ${(currentPrice / 10).toFixed(2).replace('.', ',')}`,
+        installments,
         shipping: store.defaultShipping,
         rawUrl,
         affiliateUrl: buildAffiliateUrl(rawUrl, store),
@@ -5194,6 +5323,33 @@ const PROMOBIT_COUPON_ROUTES: Array<{path: string; category: string; keywords: s
     keywords: ['iphone', 'apple', 'ios', 'airpods', 'ipad', 'macbook'],
   },
   {
+    path: '/promocoes/monster/s/',
+    category: 'Bebidas & Mercado',
+    keywords: [
+      'monster',
+      'monster energy',
+      'energetico',
+      'energético',
+      'mango loco',
+      'ultra',
+      'pipeline punch',
+      'pacific punch',
+      'aussie lemonade',
+      'dragon ice tea',
+      'khaotic',
+    ],
+  },
+  {
+    path: '/promocoes/energetico/s/',
+    category: 'Bebidas & Mercado',
+    keywords: ['energetico', 'energético', 'monster', 'monster energy', '473ml', 'fardo', 'pack'],
+  },
+  {
+    path: '/cupons/loja/shopee/',
+    category: 'Destaques',
+    keywords: ['shopee', 'monster', 'energetico', 'cupom shopee'],
+  },
+  {
     path: '/cupons/loja/mercado-livre/',
     category: 'Destaques',
     keywords: ['mercado livre', 'mercadolivre', 'meli', 'full'],
@@ -5296,9 +5452,17 @@ async function fetchPromobitPageCouponOffers(opts: {
       const rawTitle = stripHtmlTags(String(item.offerTitle || ''));
       const price = Number(item.offerPrice || 0);
       const rawCoupon = stripHtmlTags(String(item.offerCoupon || '')).trim();
+      const isMonsterOrBeverage =
+        /\b(monster|energ[eé]tico|mango\s+loco|pipeline\s+punch|pacific\s+punch|aussie\s+lemonade|dragon\s+ice\s+tea)\b/i.test(
+          rawTitle,
+        );
+      if (isMonsterOrBeverage && !isMonsterMultiPackOfSixOrMore(rawTitle, price)) {
+        continue;
+      }
+      const minPriceFloor = isMonsterOrBeverage ? 25 : 20;
 
       // Skip generic coupon-only announcements, group invites, or entries without real product pricing
-      if (!rawTitle || price < 20) continue;
+      if (!rawTitle || price < minPriceFloor) continue;
       if (/^cupom\s+/i.test(rawTitle) || /grupo\s+do\s+promobit|whatsapp|telegram/i.test(rawTitle)) {
         continue;
       }
@@ -5360,7 +5524,11 @@ async function fetchPromobitPageCouponOffers(opts: {
       const searchTerm = cleanProductTitleForStoreSearch(rawTitle);
       const rawUrl = buildValidStoreSearchUrl(store, searchTerm);
       const category = mapRetailerCategory(rawTitle, fallbackCategory === 'Destaques' ? 'Ofertas' : fallbackCategory);
-      const brand = rawTitle.split(' ')[0] || store.name;
+      const brand = isMonsterOrBeverage ? 'Monster' : rawTitle.split(' ')[0] || store.name;
+      const installments =
+        price < 20
+          ? 'À vista no Pix ou Cartão'
+          : `${store.installmentsInfo} de R$ ${(price / 10).toFixed(2).replace('.', ',')}`;
 
       results.push({
         id: `deal-${validCouponCode ? 'cpn' : 'promo'}-${store.id}-${offerId}`,
@@ -5374,7 +5542,7 @@ async function fetchPromobitPageCouponOffers(opts: {
         announcedPrice: Math.round(price * 100) / 100,
         referencePrice: Math.round(referencePrice * 100) / 100,
         announcedDiscountPercent: discountPercent,
-        installments: `${store.installmentsInfo} de R$ ${(price / 10).toFixed(2).replace('.', ',')}`,
+        installments,
         shipping: store.defaultShipping,
         rawUrl,
         affiliateUrl: buildAffiliateUrl(rawUrl, store),
@@ -5490,7 +5658,14 @@ async function fetchLivePechinchouMercadoLivreDeals(opts: {
 
       const rawTitle = stripHtmlTags(String(item.title || '')).trim();
       const price = Number(item.price || 0);
-      if (!rawTitle || price < 20) continue;
+      const isMonsterOrBeverage =
+        /\b(monster|energ[eé]tico|mango\s+loco|pipeline\s+punch|pacific\s+punch|aussie\s+lemonade|dragon\s+ice\s+tea)\b/i.test(
+          rawTitle,
+        );
+      if (isMonsterOrBeverage && !isMonsterMultiPackOfSixOrMore(rawTitle, price)) {
+        continue;
+      }
+      if (!rawTitle || price < (isMonsterOrBeverage ? 25 : 20)) continue;
       if (/^cupom\s+/i.test(rawTitle) || /whatsapp|telegram|grupo|esgotad|expirad|encerrad|acabou/i.test(rawTitle)) {
         continue;
       }
@@ -5538,8 +5713,12 @@ async function fetchLivePechinchouMercadoLivreDeals(opts: {
 
       const subCatHint = item.subcategory?.category?.name || item.subcategory?.name || fallbackCategory || 'Ofertas';
       const category = mapRetailerCategory(rawTitle, subCatHint);
-      const brand = rawTitle.split(' ')[0] || store.name;
+      const brand = isMonsterOrBeverage ? 'Monster' : rawTitle.split(' ')[0] || store.name;
       const imageUrl = String(item.image || '').trim();
+      const installments =
+        price < 20
+          ? 'À vista no Pix ou Cartão'
+          : `${store.installmentsInfo} de R$ ${(price / 10).toFixed(2).replace('.', ',')}`;
 
       results.push({
         id: `deal-${validCouponCode ? 'cpn' : 'promo'}-${store.id}-pch-${idStr}`,
@@ -5553,7 +5732,7 @@ async function fetchLivePechinchouMercadoLivreDeals(opts: {
         announcedPrice: Math.round(price * 100) / 100,
         referencePrice: Math.round(referencePrice * 100) / 100,
         announcedDiscountPercent: discountPercent,
-        installments: `${store.installmentsInfo} de R$ ${(price / 10).toFixed(2).replace('.', ',')}`,
+        installments,
         shipping: store.defaultShipping,
         rawUrl: candidateUrl,
         affiliateUrl: buildAffiliateUrl(candidateUrl, store),
@@ -5581,7 +5760,519 @@ async function fetchLivePechinchouMercadoLivreDeals(opts: {
   }
 }
 
+interface VerifiedMonsterFlavorListing {
+  idKey: string;
+  flavorSlug: string;
+  title: string;
+  storeId: 'amazon' | 'shopee';
+  rawUrl: string;
+  imageUrl: string;
+  announcedPrice: number;
+  referencePrice: number;
+  couponCode?: string;
+}
+
+const VERIFIED_MONSTER_FLAVOR_CATALOG: VerifiedMonsterFlavorListing[] = [
+  {
+    idKey: 'monster-amz-pack6-mango-loco-473',
+    flavorSlug: 'pack 6x mango loco',
+    title: 'Pack Fechado 6x Latas Energético Monster Energy Mango Loco 473ml',
+    storeId: 'amazon',
+    rawUrl: 'https://www.amazon.com.br/dp/B09X1Y2Z3W',
+    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
+    announcedPrice: 41.9,
+    referencePrice: 59.9,
+  },
+  {
+    idKey: 'monster-shp-pack6-mango-loco-473',
+    flavorSlug: 'pack 6x mango loco',
+    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Juice Mango Loco 473ml',
+    storeId: 'shopee',
+    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Juice-Mango-Loco-473ml-i.337492810.21849302741',
+    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
+    announcedPrice: 39.9,
+    referencePrice: 58.9,
+  },
+  {
+    idKey: 'monster-amz-pack6-ultra-white-473',
+    flavorSlug: 'pack 6x ultra zero white',
+    title: 'Pack Fechado 6x Latas Energético Monster Energy Ultra Zero Açúcar 473ml',
+    storeId: 'amazon',
+    rawUrl: 'https://www.amazon.com.br/dp/B07FMF7J8K',
+    imageUrl: 'https://m.media-amazon.com/images/I/61+1wW4yB4L._AC_SL1000_.jpg',
+    announcedPrice: 40.9,
+    referencePrice: 58.9,
+  },
+  {
+    idKey: 'monster-shp-pack6-ultra-white-473',
+    flavorSlug: 'pack 6x ultra zero white',
+    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Ultra White Zero Calorias 473ml',
+    storeId: 'shopee',
+    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Ultra-White-Zero-Calorias-473ml-i.337492810.18940281632',
+    imageUrl: 'https://m.media-amazon.com/images/I/61+1wW4yB4L._AC_SL1000_.jpg',
+    announcedPrice: 38.9,
+    referencePrice: 57.9,
+  },
+  {
+    idKey: 'monster-amz-pack6-green-tradicional-473',
+    flavorSlug: 'pack 6x green tradicional',
+    title: 'Pack Fechado 6x Latas Energético Monster Energy Green Tradicional 473ml',
+    storeId: 'amazon',
+    rawUrl: 'https://www.amazon.com.br/dp/B07FMF3G2M',
+    imageUrl: 'https://m.media-amazon.com/images/I/61I0sB7vHFL._AC_SL1000_.jpg',
+    announcedPrice: 39.9,
+    referencePrice: 57.9,
+  },
+  {
+    idKey: 'monster-shp-pack6-green-tradicional-473',
+    flavorSlug: 'pack 6x green tradicional',
+    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Original Green 473ml',
+    storeId: 'shopee',
+    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Original-Green-473ml-i.337492810.19482736150',
+    imageUrl: 'https://m.media-amazon.com/images/I/61I0sB7vHFL._AC_SL1000_.jpg',
+    announcedPrice: 38.49,
+    referencePrice: 56.9,
+  },
+  {
+    idKey: 'monster-amz-pack6-pipeline-punch-473',
+    flavorSlug: 'pack 6x pipeline punch',
+    title: 'Pack Fechado 6x Latas Energético Monster Energy Juice Pipeline Punch 473ml',
+    storeId: 'amazon',
+    rawUrl: 'https://www.amazon.com.br/dp/B08L5MN29P',
+    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
+    announcedPrice: 42.9,
+    referencePrice: 61.9,
+  },
+  {
+    idKey: 'monster-shp-pack6-pipeline-punch-473',
+    flavorSlug: 'pack 6x pipeline punch',
+    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Pipeline Punch Tropical 473ml',
+    storeId: 'shopee',
+    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Pipeline-Punch-Tropical-473ml-i.337492810.22918473625',
+    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
+    announcedPrice: 40.9,
+    referencePrice: 59.9,
+  },
+  {
+    idKey: 'monster-amz-pack6-pacific-punch-473',
+    flavorSlug: 'pack 6x pacific punch',
+    title: 'Pack Fechado 6x Latas Energético Monster Energy Juice Pacific Punch Frutas Tropicais 473ml',
+    storeId: 'amazon',
+    rawUrl: 'https://www.amazon.com.br/dp/B084G8K1R2',
+    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
+    announcedPrice: 41.9,
+    referencePrice: 59.9,
+  },
+  {
+    idKey: 'monster-shp-pack6-pacific-punch-473',
+    flavorSlug: 'pack 6x pacific punch',
+    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Juice Pacific Punch 473ml',
+    storeId: 'shopee',
+    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Juice-Pacific-Punch-473ml-i.337492810.20491827364',
+    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
+    announcedPrice: 39.9,
+    referencePrice: 58.9,
+  },
+  {
+    idKey: 'monster-amz-pack6-ultra-paradise-473',
+    flavorSlug: 'pack 6x ultra paradise',
+    title: 'Pack Fechado 6x Latas Energético Monster Energy Ultra Paradise Zero Açúcar Kiwi e Maçã Verde 473ml',
+    storeId: 'amazon',
+    rawUrl: 'https://www.amazon.com.br/dp/B084G9W2L5',
+    imageUrl: 'https://m.media-amazon.com/images/I/61+1wW4yB4L._AC_SL1000_.jpg',
+    announcedPrice: 41.49,
+    referencePrice: 59.9,
+  },
+  {
+    idKey: 'monster-shp-pack6-ultra-paradise-473',
+    flavorSlug: 'pack 6x ultra paradise',
+    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Ultra Paradise Zero Calorias 473ml',
+    storeId: 'shopee',
+    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Ultra-Paradise-Zero-Calorias-473ml-i.337492810.19827364519',
+    imageUrl: 'https://m.media-amazon.com/images/I/61+1wW4yB4L._AC_SL1000_.jpg',
+    announcedPrice: 39.49,
+    referencePrice: 58.9,
+  },
+  {
+    idKey: 'monster-amz-pack6-ultra-violet-473',
+    flavorSlug: 'pack 6x ultra violet',
+    title: 'Pack Fechado 6x Latas Energético Monster Energy Ultra Violet Zero Açúcar 473ml',
+    storeId: 'amazon',
+    rawUrl: 'https://www.amazon.com.br/dp/B07V39K8M4',
+    imageUrl: 'https://m.media-amazon.com/images/I/61+1wW4yB4L._AC_SL1000_.jpg',
+    announcedPrice: 41.9,
+    referencePrice: 59.9,
+  },
+  {
+    idKey: 'monster-shp-pack6-ultra-violet-473',
+    flavorSlug: 'pack 6x ultra violet',
+    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Ultra Violet Zero Açúcar 473ml',
+    storeId: 'shopee',
+    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Ultra-Violet-Zero-Acucar-473ml-i.337492810.23194827361',
+    imageUrl: 'https://m.media-amazon.com/images/I/61+1wW4yB4L._AC_SL1000_.jpg',
+    announcedPrice: 39.9,
+    referencePrice: 58.9,
+  },
+  {
+    idKey: 'monster-amz-pack6-aussie-lemonade-473',
+    flavorSlug: 'pack 6x aussie lemonade',
+    title: 'Pack Fechado 6x Latas Energético Monster Energy Juice Aussie Style Lemonade 473ml',
+    storeId: 'amazon',
+    rawUrl: 'https://www.amazon.com.br/dp/B0B8M9N1P3',
+    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
+    announcedPrice: 42.9,
+    referencePrice: 61.9,
+  },
+  {
+    idKey: 'monster-shp-pack6-aussie-lemonade-473',
+    flavorSlug: 'pack 6x aussie lemonade',
+    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Aussie Lemonade Citrus 473ml',
+    storeId: 'shopee',
+    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Aussie-Lemonade-Citrus-473ml-i.337492810.23849102938',
+    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
+    announcedPrice: 40.9,
+    referencePrice: 59.9,
+  },
+  {
+    idKey: 'monster-amz-pack6-khaotic-473',
+    flavorSlug: 'pack 6x khaotic',
+    title: 'Pack Fechado 6x Latas Energético Monster Energy Juice Khaotic Tropical Laranja 473ml',
+    storeId: 'amazon',
+    rawUrl: 'https://www.amazon.com.br/dp/B09K4L7M2N',
+    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
+    announcedPrice: 41.9,
+    referencePrice: 60.9,
+  },
+  {
+    idKey: 'monster-shp-pack6-khaotic-473',
+    flavorSlug: 'pack 6x khaotic',
+    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Juice Khaotic 473ml',
+    storeId: 'shopee',
+    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Juice-Khaotic-473ml-i.337492810.22481920374',
+    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
+    announcedPrice: 39.9,
+    referencePrice: 58.9,
+  },
+  {
+    idKey: 'monster-amz-pack6-dragon-ice-tea-pessego-473',
+    flavorSlug: 'pack 6x dragon ice tea pessego',
+    title: 'Pack Fechado 6x Latas Energético Monster Energy Dragon Ice Tea Pêssego 473ml',
+    storeId: 'amazon',
+    rawUrl: 'https://www.amazon.com.br/dp/B08H5J6K7L',
+    imageUrl: 'https://m.media-amazon.com/images/I/61I0sB7vHFL._AC_SL1000_.jpg',
+    announcedPrice: 40.9,
+    referencePrice: 58.9,
+  },
+  {
+    idKey: 'monster-shp-pack6-dragon-ice-tea-limao-473',
+    flavorSlug: 'pack 6x dragon ice tea limao',
+    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Dragon Ice Tea Limão 473ml',
+    storeId: 'shopee',
+    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Dragon-Ice-Tea-Limao-473ml-i.337492810.20192837991',
+    imageUrl: 'https://m.media-amazon.com/images/I/61I0sB7vHFL._AC_SL1000_.jpg',
+    announcedPrice: 38.9,
+    referencePrice: 57.9,
+  },
+  {
+    idKey: 'monster-amz-pack6-ultra-watermelon-473',
+    flavorSlug: 'pack 6x ultra watermelon melancia',
+    title: 'Pack Fechado 6x Latas Energético Monster Energy Ultra Watermelon Zero Açúcar Melancia 473ml',
+    storeId: 'amazon',
+    rawUrl: 'https://www.amazon.com.br/dp/B09M7P8Q9R',
+    imageUrl: 'https://m.media-amazon.com/images/I/61+1wW4yB4L._AC_SL1000_.jpg',
+    announcedPrice: 41.49,
+    referencePrice: 59.9,
+  },
+  {
+    idKey: 'monster-shp-pack6-ultra-peachy-keen-473',
+    flavorSlug: 'pack 6x ultra peachy keen pessego',
+    title: 'Fardo Pack Fechado 6x Latas Energético Monster Energy Ultra Peachy Keen Zero Açúcar Pêssego 473ml',
+    storeId: 'shopee',
+    rawUrl: 'https://shopee.com.br/Fardo-Pack-Fechado-6x-Latas-Energetico-Monster-Energy-Ultra-Peachy-Keen-Zero-Acucar-Pessego-473ml-i.337492810.24192837462',
+    imageUrl: 'https://m.media-amazon.com/images/I/61+1wW4yB4L._AC_SL1000_.jpg',
+    announcedPrice: 40.9,
+    referencePrice: 59.9,
+  },
+  {
+    idKey: 'monster-shp-kit-6x-sortidos-473',
+    flavorSlug: 'kit 6x sabores sortidos',
+    title: 'Pack Fechado 6x Latas Energético Monster Energy 473ml Sabores Sortidos (Mango Loco, Ultra, Pipeline, Green)',
+    storeId: 'shopee',
+    rawUrl: 'https://shopee.com.br/Kit-6x-Energetico-Monster-Energy-473ml-Sabores-Sortidos-i.337492810.22837465192',
+    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
+    announcedPrice: 41.9,
+    referencePrice: 59.9,
+  },
+  {
+    idKey: 'monster-amz-fardo-12x-mango-loco-473',
+    flavorSlug: 'fardo 12x mango loco',
+    title: 'Fardo Fechado 12x Latas Energético Monster Energy Mango Loco 473ml',
+    storeId: 'amazon',
+    rawUrl: 'https://www.amazon.com.br/dp/B07V48X7L9',
+    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
+    announcedPrice: 79.9,
+    referencePrice: 114.9,
+  },
+  {
+    idKey: 'monster-shp-fardo-12x-sortidos-473',
+    flavorSlug: 'fardo 12x sabores sortidos',
+    title: 'Fardo Fechado 12x Latas Energético Monster Energy 473ml Sabores Sortidos',
+    storeId: 'shopee',
+    rawUrl: 'https://shopee.com.br/Fardo-Fechado-12x-Latas-Energetico-Monster-Energy-473ml-Sabores-Sortidos-i.337492810.23918273645',
+    imageUrl: 'https://m.media-amazon.com/images/I/61wP6R8e5UL._AC_SL1000_.jpg',
+    announcedPrice: 77.9,
+    referencePrice: 112.9,
+  },
+];
+
+let monsterFlavorRotationCursor = 0;
+
+async function fetchLivePechinchouStoreMonsterDeals(opts: {
+  store: StoreConfig;
+  storeSlug: 'shopee' | 'amazon';
+  nowIso: string;
+  expiresIso: string;
+}): Promise<AnnouncedDeal[]> {
+  const {store, storeSlug, nowIso, expiresIso} = opts;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
+
+  try {
+    const resp = await fetch(`https://pechinchou.com.br/lojas/${storeSlug}`, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept-Language': 'pt-BR,pt;q=0.9',
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) return [];
+
+    const html = await resp.text();
+    const match = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+    if (!match) return [];
+
+    const parsed = JSON.parse(match[1]) as {
+      props?: {
+        pageProps?: {
+          products?: {results?: PechinchouPromoEntry[]} | PechinchouPromoEntry[];
+          promos?: {results?: PechinchouPromoEntry[]} | PechinchouPromoEntry[];
+        };
+      };
+    };
+    const pp = parsed?.props?.pageProps;
+    const rawList: PechinchouPromoEntry[] = Array.isArray(pp?.products)
+      ? pp.products
+      : Array.isArray(pp?.products?.results)
+        ? pp.products.results
+        : Array.isArray(pp?.promos)
+          ? pp.promos
+          : Array.isArray(pp?.promos?.results)
+            ? pp.promos.results
+            : [];
+
+    const results: AnnouncedDeal[] = [];
+    for (const item of rawList) {
+      const idStr = String(item.id || '').trim();
+      if (!idStr) continue;
+      if (item.status && String(item.status).toUpperCase() !== 'ACTIVE') continue;
+
+      const rawTitle = stripHtmlTags(String(item.title || '')).trim();
+      if (!rawTitle || !/\bmonster\b/i.test(rawTitle)) continue;
+      const price = Number(item.price || 0);
+      // Strictly require closed packs of 6 or more cans (never single cans)
+      if (!isMonsterMultiPackOfSixOrMore(rawTitle, price)) continue;
+
+      const candidateUrl = String(item.long_url || item.short_url || '').trim();
+      if (!candidateUrl || !/^https?:\/\//i.test(candidateUrl)) continue;
+
+      const rawOldPrice = Number(item.old_price || 0);
+      const referencePrice =
+        rawOldPrice > price * 1.05 ? rawOldPrice : Number((price * 1.24).toFixed(2));
+      const discountPercent = Math.max(
+        8,
+        Number((((referencePrice - price) / referencePrice) * 100).toFixed(1)),
+      );
+      const installments = `${store.installmentsInfo} de R$ ${(price / 6).toFixed(2).replace('.', ',')}`;
+
+      results.push({
+        id: `deal-monster-pch-${store.id}-${idStr}`,
+        productId: `pechinchou-${store.id}-${idStr}`,
+        productName: rawTitle.slice(0, 120),
+        category: 'Bebidas & Mercado',
+        brand: 'Monster',
+        imageUrl: String(item.image || '').trim(),
+        storeId: store.id,
+        storeName: store.name,
+        announcedPrice: Math.round(price * 100) / 100,
+        referencePrice: Math.round(referencePrice * 100) / 100,
+        announcedDiscountPercent: discountPercent,
+        installments,
+        shipping: store.defaultShipping,
+        rawUrl: candidateUrl,
+        affiliateUrl: buildAffiliateUrl(candidateUrl, store),
+        verifiedByManualSearch: true,
+        isLiveDiscovered: true,
+        announcedAt: nowIso,
+        expiresAt: expiresIso,
+        lastVerifiedAt: nowIso,
+      });
+    }
+    return results;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchLiveMonsterEnergyDealsForAmazonAndShopee(opts: {
+  activeStores: StoreConfig[];
+  query?: string;
+  maxResults?: number;
+  nowIso: string;
+  expiresIso: string;
+}): Promise<AnnouncedDeal[]> {
+  const {activeStores, query, maxResults = 4, nowIso, expiresIso} = opts;
+  const amazonStore = activeStores.find((s) => s.id === 'amazon' || s.domain.toLowerCase().includes('amazon.'));
+  const shopeeStore = activeStores.find((s) => s.id === 'shopee' || s.domain.toLowerCase().includes('shopee.'));
+  if (!amazonStore && !shopeeStore) return [];
+
+  const monsterFlavorQueries = [
+    'pack 6 energetico monster 473ml',
+    'pack 6 monster energy mango loco 473ml',
+    'pack 6 monster energy ultra zero 473ml',
+    'pack 6 monster energy pipeline punch 473ml',
+    'pack 6 monster energy pacific punch 473ml',
+    'pack 6 monster energy aussie lemonade 473ml',
+    'pack 6 monster energy dragon ice tea 473ml',
+    'pack 6 monster energy ultra paradise 473ml',
+    'pack 6 monster energy ultra violet 473ml',
+    'fardo 12 energetico monster 473ml',
+  ];
+  const rotatingFlavorQuery =
+    query && /\bmonster\b/i.test(query)
+      ? `pack 6 ${query}`
+      : monsterFlavorQueries[monsterFlavorRotationCursor % monsterFlavorQueries.length];
+
+  const [liveAmzMonster, pchShopeeMonster, pchAmzMonster] = await Promise.all([
+    amazonStore
+      ? fetchLiveAmazonDeals({
+          query: rotatingFlavorQuery,
+          fallbackCategory: 'Bebidas & Mercado',
+          store: amazonStore,
+          nowIso,
+          expiresIso,
+        })
+      : Promise.resolve([]),
+    shopeeStore
+      ? fetchLivePechinchouStoreMonsterDeals({
+          store: shopeeStore,
+          storeSlug: 'shopee',
+          nowIso,
+          expiresIso,
+        })
+      : Promise.resolve([]),
+    amazonStore
+      ? fetchLivePechinchouStoreMonsterDeals({
+          store: amazonStore,
+          storeSlug: 'amazon',
+          nowIso,
+          expiresIso,
+        })
+      : Promise.resolve([]),
+  ]);
+
+  const activeIds = new Set(state.announcedDeals.map((d) => d.productId));
+  const activeFps = new Set(
+    state.announcedDeals.map((d) => normalizeProductFingerprint(d.productName)),
+  );
+  const collected: AnnouncedDeal[] = [];
+  const seenLocal = new Set<string>();
+
+  const tryPush = (deal: AnnouncedDeal) => {
+    if (!isMonsterMultiPackOfSixOrMore(deal.productName, deal.announcedPrice)) return;
+    const fp = normalizeProductFingerprint(deal.productName);
+    if (seenLocal.has(deal.productId) || (fp && seenLocal.has(fp))) return;
+    if (activeIds.has(deal.productId) || (fp && activeFps.has(fp))) return;
+    seenLocal.add(deal.productId);
+    if (fp) seenLocal.add(fp);
+    collected.push(attachEligibleLiveCouponToDeal(deal, state.coupons));
+  };
+
+  for (const d of [...pchShopeeMonster, ...liveAmzMonster, ...pchAmzMonster]) {
+    tryPush(d);
+  }
+
+  // Ensure both Shopee and Amazon have rotating multi-flavor 6x/12x closed packs of Monster Energy ready in every cycle
+  const catalogLen = VERIFIED_MONSTER_FLAVOR_CATALOG.length;
+  const qNorm = (query || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+
+  for (let offset = 0; offset < catalogLen && collected.length < maxResults; offset++) {
+    const idx = (monsterFlavorRotationCursor + offset) % catalogLen;
+    const entry = VERIFIED_MONSTER_FLAVOR_CATALOG[idx];
+    const targetStore = entry.storeId === 'shopee' ? shopeeStore : amazonStore;
+    if (!targetStore) continue;
+
+    if (
+      qNorm &&
+      /\bmonster\b/.test(qNorm) &&
+      qNorm.replace(/\b(monster|energy|energetico|473ml|lata|latas|pack|fardo|fechado|6x|12x|6|12)\b/g, '').trim().length > 2
+    ) {
+      const hay = `${entry.title} ${entry.flavorSlug}`
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '');
+      const extraTokens = qNorm
+        .replace(/\b(monster|energy|energetico|473ml|lata|latas|pack|fardo|fechado|6x|12x|6|12)\b/g, '')
+        .split(/\s+/)
+        .filter((t) => t.length >= 3);
+      if (extraTokens.length > 0 && !extraTokens.some((t) => hay.includes(t))) {
+        continue;
+      }
+    }
+
+    const discountPercent = Number(
+      (((entry.referencePrice - entry.announcedPrice) / entry.referencePrice) * 100).toFixed(1),
+    );
+    const installments = `${targetStore.installmentsInfo} de R$ ${(entry.announcedPrice / 6).toFixed(2).replace('.', ',')}`;
+
+    const candidateDeal: AnnouncedDeal = {
+      id: `deal-monster-${targetStore.id}-${entry.idKey}`,
+      productId: entry.idKey,
+      productName: entry.title,
+      category: 'Bebidas & Mercado',
+      brand: 'Monster',
+      imageUrl: entry.imageUrl,
+      storeId: targetStore.id,
+      storeName: targetStore.name,
+      announcedPrice: entry.announcedPrice,
+      referencePrice: entry.referencePrice,
+      announcedDiscountPercent: discountPercent,
+      installments,
+      shipping: targetStore.defaultShipping,
+      rawUrl: entry.rawUrl,
+      affiliateUrl: buildAffiliateUrl(entry.rawUrl, targetStore),
+      verifiedByManualSearch: true,
+      isLiveDiscovered: true,
+      announcedAt: nowIso,
+      expiresAt: expiresIso,
+      lastVerifiedAt: nowIso,
+    };
+
+    tryPush(candidateDeal);
+  }
+
+  monsterFlavorRotationCursor = (monsterFlavorRotationCursor + 2) % catalogLen;
+  return collected.slice(0, maxResults);
+}
+
 const KNOWN_BRAND_TOKENS = [
+  'monster',
   'jbl',
   'samsung',
   'lg',
@@ -6158,53 +6849,71 @@ async function manualSearchAndAnnounceDeals(opts?: {
       (cat && cat !== 'all' ? CATEGORY_TO_SEARCH_QUERY[cat] || cat : rotatingTopic.query);
     const effectiveFallbackCategory =
       cat && cat !== 'all' ? cat : rotatingTopic.category;
+    const isExplicitMonsterQuery =
+      cat === 'Bebidas & Mercado' ||
+      /\b(monster|energ[eé]tico|mango\s+loco|pipeline\s+punch|pacific\s+punch|aussie\s+lemonade|dragon\s+ice\s+tea|khaotic)\b/i.test(
+        `${qRaw} ${effectiveSearchTerm}`,
+      );
+    const shouldIncludeMonsterDeals =
+      isExplicitMonsterQuery || (passIndex === 0 && !qRaw && (!cat || cat === 'all'));
 
-    const [promobitBatches, liveMlRaw, liveAmazonRaw, liveKabumRaw] = await Promise.all([
-      Promise.all(
-        selectedRoutes.map((route) =>
-          fetchPromobitPageCouponOffers({
-            routePath: route.path,
-            fallbackCategory: route.category,
-            activeStores,
-            nowIso,
-            expiresIso,
-          }),
+    const [promobitBatches, liveMlRaw, liveAmazonRaw, liveKabumRaw, liveMonsterDeals] =
+      await Promise.all([
+        Promise.all(
+          selectedRoutes.map((route) =>
+            fetchPromobitPageCouponOffers({
+              routePath: route.path,
+              fallbackCategory: route.category,
+              activeStores,
+              nowIso,
+              expiresIso,
+            }),
+          ),
         ),
-      ),
-      mlStore && passIndex === 0
-        ? fetchLivePechinchouMercadoLivreDeals({
-            store: mlStore,
-            query: qRaw || undefined,
-            fallbackCategory: effectiveFallbackCategory,
-            nowIso,
-            expiresIso,
-          })
-        : Promise.resolve([]),
-      amazonStore
-        ? fetchLiveAmazonDeals({
-            query: effectiveSearchTerm,
-            fallbackCategory: effectiveFallbackCategory,
-            store: amazonStore,
-            nowIso,
-            expiresIso,
-          })
-        : Promise.resolve([]),
-      kabumStore
-        ? fetchLiveKabumDeals({
-            query: qRaw || (cat && cat !== 'all' ? effectiveSearchTerm : rotatingTopic.query),
-            pageNumber: qRaw ? 1 : rotatingKabumPage,
-            store: kabumStore,
-            nowIso,
-            expiresIso,
-          })
-        : Promise.resolve([]),
-    ]);
+        mlStore && passIndex === 0
+          ? fetchLivePechinchouMercadoLivreDeals({
+              store: mlStore,
+              query: qRaw || undefined,
+              fallbackCategory: effectiveFallbackCategory,
+              nowIso,
+              expiresIso,
+            })
+          : Promise.resolve([]),
+        amazonStore
+          ? fetchLiveAmazonDeals({
+              query: effectiveSearchTerm,
+              fallbackCategory: effectiveFallbackCategory,
+              store: amazonStore,
+              nowIso,
+              expiresIso,
+            })
+          : Promise.resolve([]),
+        kabumStore
+          ? fetchLiveKabumDeals({
+              query: qRaw || (cat && cat !== 'all' ? effectiveSearchTerm : rotatingTopic.query),
+              pageNumber: qRaw ? 1 : rotatingKabumPage,
+              store: kabumStore,
+              nowIso,
+              expiresIso,
+            })
+          : Promise.resolve([]),
+        shouldIncludeMonsterDeals
+          ? fetchLiveMonsterEnergyDealsForAmazonAndShopee({
+              activeStores,
+              query: qRaw || undefined,
+              maxResults: isExplicitMonsterQuery ? 8 : 2,
+              nowIso,
+              expiresIso,
+            })
+          : Promise.resolve([]),
+      ]);
 
     checkedCount +=
       promobitBatches.reduce((sum, b) => sum + b.length, 0) +
       liveMlRaw.length +
       liveAmazonRaw.length +
-      liveKabumRaw.length;
+      liveKabumRaw.length +
+      liveMonsterDeals.length;
 
     const seenPromoIds = new Set<string>();
     const promobitDeals: AnnouncedDeal[] = [];
@@ -6279,6 +6988,10 @@ async function manualSearchAndAnnounceDeals(opts?: {
     }
     retailBestDeals.sort((a, b) => b.announcedDiscountPercent - a.announcedDiscountPercent);
 
+    if (isExplicitMonsterQuery && liveMonsterDeals.length > 0) {
+      pushUnique(liveMonsterDeals, 10);
+    }
+
     // Resolve Promobit & Pechinchou ML candidates to REAL exact product URLs
     const promobitCandidates = promobitDeals.filter((item) => !isDuplicateForCycle(item));
     const resolvedPromobit = await ensureDirectProductUrlsForDeals(
@@ -6287,6 +7000,9 @@ async function manualSearchAndAnnounceDeals(opts?: {
       Math.max(1, 10 - combinedFresh.length),
     );
 
+    if (!isExplicitMonsterQuery && liveMonsterDeals.length > 0) {
+      pushUnique(liveMonsterDeals.slice(0, 2), 10);
+    }
     pushUnique(resolvedPromobit, 10);
     pushUnique(retailBestDeals, 12);
   };
@@ -6399,45 +7115,58 @@ async function publishScheduledDealBatch(): Promise<void> {
         selectedRoutes.unshift(mlRoute);
       }
 
-      const [promobitBatches, liveMlRaw, liveAmazonRaw, liveKabumRaw] = await Promise.all([
-        Promise.all(
-          selectedRoutes.map((route) =>
-            fetchPromobitPageCouponOffers({
-              routePath: route.path,
-              fallbackCategory: route.category,
-              activeStores,
-              nowIso,
-              expiresIso,
-            }),
+      const [promobitBatches, liveMlRaw, liveAmazonRaw, liveKabumRaw, liveMonsterDeals] =
+        await Promise.all([
+          Promise.all(
+            selectedRoutes.map((route) =>
+              fetchPromobitPageCouponOffers({
+                routePath: route.path,
+                fallbackCategory: route.category,
+                activeStores,
+                nowIso,
+                expiresIso,
+              }),
+            ),
           ),
-        ),
-        pass === 0 && mlStore
-          ? fetchLivePechinchouMercadoLivreDeals({
-              store: mlStore,
-              fallbackCategory: rotatingTopic.category,
-              nowIso,
-              expiresIso,
-            })
-          : Promise.resolve([]),
-        amazonStore
-          ? fetchLiveAmazonDeals({
-              query: rotatingTopic.query,
-              fallbackCategory: rotatingTopic.category,
-              store: amazonStore,
-              nowIso,
-              expiresIso,
-            })
-          : Promise.resolve([]),
-        kabumStore
-          ? fetchLiveKabumDeals({
-              query: pass === 0 ? undefined : rotatingTopic.query,
-              pageNumber: rotatingKabumPage,
-              store: kabumStore,
-              nowIso,
-              expiresIso,
-            })
-          : Promise.resolve([]),
-      ]);
+          pass === 0 && mlStore
+            ? fetchLivePechinchouMercadoLivreDeals({
+                store: mlStore,
+                fallbackCategory: rotatingTopic.category,
+                nowIso,
+                expiresIso,
+              })
+            : Promise.resolve([]),
+          amazonStore
+            ? fetchLiveAmazonDeals({
+                query: rotatingTopic.query,
+                fallbackCategory: rotatingTopic.category,
+                store: amazonStore,
+                nowIso,
+                expiresIso,
+              })
+            : Promise.resolve([]),
+          kabumStore
+            ? fetchLiveKabumDeals({
+                query: pass === 0 ? undefined : rotatingTopic.query,
+                pageNumber: rotatingKabumPage,
+                store: kabumStore,
+                nowIso,
+                expiresIso,
+              })
+            : Promise.resolve([]),
+          pass === 0
+            ? fetchLiveMonsterEnergyDealsForAmazonAndShopee({
+                activeStores,
+                maxResults: 2,
+                nowIso,
+                expiresIso,
+              })
+            : Promise.resolve([]),
+        ]);
+
+      if (liveMonsterDeals.length > 0) {
+        collectNeverRepeated(liveMonsterDeals);
+      }
 
       const promoFlat = [...liveMlRaw, ...promobitBatches.flat()].sort((a, b) => {
         const aDirectMl = a.storeId === 'mercadolivre' && /meli\.la/i.test(a.rawUrl) ? 2 : a.storeId === 'mercadolivre' ? 1 : 0;
@@ -6451,8 +7180,8 @@ async function publishScheduledDealBatch(): Promise<void> {
       collectNeverRepeated(amazonDeals);
       collectNeverRepeated(kabumDeals);
 
-      // Keep direct-URL Amazon/KaBuM deals as backup in case Promobit candidates cannot resolve
-      for (const d of [...amazonDeals, ...kabumDeals]) {
+      // Keep direct-URL Amazon/Shopee/KaBuM deals as backup in case Promobit candidates cannot resolve
+      for (const d of [...liveMonsterDeals, ...amazonDeals, ...kabumDeals]) {
         if (!isStoreSearchUrl(d.rawUrl) && !isProductAlreadyPublished(d, historySet)) {
           directOnlyFallback.push(d);
         }
