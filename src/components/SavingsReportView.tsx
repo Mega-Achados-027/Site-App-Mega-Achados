@@ -4,19 +4,98 @@ import {
   BarChart,
   CartesianGrid,
   Cell,
+  Pie,
+  PieChart,
   ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from 'recharts';
-import {ArrowDownRight, ArrowUpRight, BarChart3, Download, TrendingUp} from 'lucide-react';
-import type {AlertNotification, MonthlySavingsEntry} from '../types.ts';
+import {
+  ArrowDownRight,
+  ArrowUpRight,
+  BarChart3,
+  Download,
+  PieChart as PieChartIcon,
+  TrendingUp,
+} from 'lucide-react';
+import type {
+  AlertNotification,
+  AnnouncedDeal,
+  MonitoredProduct,
+  MonthlySavingsEntry,
+} from '../types.ts';
 import {formatBRL, formatDateTime} from '../utils/format.ts';
 
 interface SavingsReportViewProps {
   monthlySavings: MonthlySavingsEntry[];
   alerts: AlertNotification[];
+  products?: MonitoredProduct[];
+  announcedDeals?: AnnouncedDeal[];
+}
+
+type CategoryDiscountSource = 'all' | 'purchased';
+
+interface CategoryDiscountSlice {
+  category: string;
+  totalDiscount: number;
+  avgDiscountPercent: number;
+  dealsCount: number;
+  sharePercent: number;
+  color: string;
+}
+
+const CATEGORY_DONUT_COLORS = [
+  '#FACC15',
+  '#10B981',
+  '#EF4444',
+  '#3B82F6',
+  '#A855F7',
+  '#F97316',
+  '#06B6D4',
+  '#EC4899',
+];
+
+function inferCategoryFromProductName(name: string): string {
+  const lower = name.toLowerCase();
+  if (
+    /monster|energético|energetico|whey|creatina|café|chocolate|bebida|pack|latas|refrigerante|cerveja|vinho|mercado/i.test(
+      lower,
+    )
+  ) {
+    return 'Bebidas & Mercado';
+  }
+  if (/fone|headset|jbl|caixa de som|soundbar|airpods|buds|earphone|microfone|áudio|audio/i.test(lower)) {
+    return 'Áudio';
+  }
+  if (/playstation|ps5|ps4|xbox|nintendo|switch|controle|gamer|gaming|cadeira gamer/i.test(lower)) {
+    return 'Games';
+  }
+  if (/tablet|ipad|galaxy tab|kindle|leitor digital/i.test(lower)) {
+    return 'Tablets';
+  }
+  if (
+    /air fryer|airfryer|fritadeira|aspirador|cafeteira|liquidificador|panela|micro-ondas|geladeira|ventilador|ferro/i.test(
+      lower,
+    )
+  ) {
+    return 'Eletroportáteis';
+  }
+  if (/perfume|shampoo|creme|protetor|escova|secador|barbeador|hidratante|beleza|saúde/i.test(lower)) {
+    return 'Beleza & Saúde';
+  }
+  if (/barraca|camping|bicicleta|tênis|tenis|academia|halter|esporte|garrafa térmica/i.test(lower)) {
+    return 'Esporte & Lazer';
+  }
+  if (
+    /iphone|galaxy|xiaomi|motorola|smart tv|monitor|ssd|nvme|notebook|carregador|cabo|fonte|mouse|teclado|echo|alexa|smartwatch|câmera|tv /i.test(
+      lower,
+    )
+  ) {
+    return 'Eletrônicos';
+  }
+  return 'Ofertas';
 }
 
 type PeriodFilter = 'year' | 'last6' | 'h1' | 'h2';
@@ -32,9 +111,15 @@ interface EnrichedMonthlyEntry extends MonthlySavingsEntry {
 export const SavingsReportView: React.FC<SavingsReportViewProps> = ({
   monthlySavings,
   alerts,
+  products = [],
+  announcedDeals = [],
 }) => {
   const [periodFilter, setPeriodFilter] = useState<PeriodFilter>('year');
   const [selectedMonthKey, setSelectedMonthKey] = useState<string | null>(null);
+  const [categorySource, setCategorySource] = useState<CategoryDiscountSource>(() =>
+    alerts.some((a) => a.purchased) ? 'purchased' : 'all',
+  );
+  const [hoveredCategory, setHoveredCategory] = useState<string | null>(null);
 
   const enrichedAllMonths = useMemo<EnrichedMonthlyEntry[]>(() => {
     const sorted = [...monthlySavings].sort((a, b) => a.monthKey.localeCompare(b.monthKey));
@@ -113,6 +198,148 @@ export const SavingsReportView: React.FC<SavingsReportViewProps> = ({
   }, [selectedMonthKey, enrichedAllMonths, totals.latestMonth]);
 
   const purchasedAlerts = useMemo(() => alerts.filter((a) => a.purchased), [alerts]);
+
+  const categoryBreakdown = useMemo(() => {
+    const productCategoryById = new Map<string, string>();
+    const productCategoryByName = new Map<string, string>();
+    for (const p of products) {
+      if (p.id && p.category) productCategoryById.set(p.id, p.category);
+      if (p.name && p.category) {
+        productCategoryByName.set(p.name.trim().toLowerCase(), p.category);
+      }
+    }
+    for (const d of announcedDeals) {
+      if (d.productId && d.category && !productCategoryById.has(d.productId)) {
+        productCategoryById.set(d.productId, d.category);
+      }
+      if (d.productName && d.category && !productCategoryByName.has(d.productName.trim().toLowerCase())) {
+        productCategoryByName.set(d.productName.trim().toLowerCase(), d.category);
+      }
+    }
+
+    const resolveCategory = (productId: string, productName: string): string => {
+      return (
+        productCategoryById.get(productId) ||
+        productCategoryByName.get(productName.trim().toLowerCase()) ||
+        inferCategoryFromProductName(productName)
+      );
+    };
+
+    const effectiveSource: CategoryDiscountSource =
+      categorySource === 'purchased' && purchasedAlerts.length > 0 ? 'purchased' : 'all';
+
+    const sourceAlerts = effectiveSource === 'purchased' ? purchasedAlerts : alerts;
+    const acc = new Map<
+      string,
+      {totalDiscount: number; discountPctSum: number; dealsCount: number}
+    >();
+
+    const addItem = (category: string, discountAmount: number, discountPercent: number) => {
+      const safeAmount = Number.isFinite(discountAmount) && discountAmount > 0 ? discountAmount : 0;
+      const safePct = Number.isFinite(discountPercent) && discountPercent > 0 ? discountPercent : 0;
+      if (safeAmount <= 0 && safePct <= 0) return;
+      const prev = acc.get(category) || {totalDiscount: 0, discountPctSum: 0, dealsCount: 0};
+      acc.set(category, {
+        totalDiscount: prev.totalDiscount + (safeAmount > 0 ? safeAmount : 1),
+        discountPctSum: prev.discountPctSum + safePct,
+        dealsCount: prev.dealsCount + 1,
+      });
+    };
+
+    for (const alert of sourceAlerts) {
+      const cat = resolveCategory(alert.productId, alert.productName);
+      const rawDiscount =
+        alert.savedAmount > 0
+          ? alert.savedAmount
+          : Math.max(0, (Number(alert.oldPrice) || 0) - (Number(alert.newPrice) || 0));
+      addItem(cat, rawDiscount, Number(alert.discountPercent) || 0);
+    }
+
+    // If no alerts have measurable discounts yet, use active deals & radar products
+    if (acc.size === 0 && effectiveSource === 'all') {
+      for (const deal of announcedDeals) {
+        const discountAmt = Math.max(
+          0,
+          (Number(deal.referencePrice) || 0) - (Number(deal.announcedPrice) || 0),
+        );
+        if (discountAmt > 0 || deal.announcedDiscountPercent > 0) {
+          addItem(
+            deal.category || inferCategoryFromProductName(deal.productName),
+            discountAmt,
+            Number(deal.announcedDiscountPercent) || 0,
+          );
+        }
+      }
+      if (acc.size === 0) {
+        for (const prod of products) {
+          const refPrice = Math.max(Number(prod.allTimeHigh) || 0, Number(prod.avgPrice) || 0);
+          const discountAmt = Math.max(0, refPrice - (Number(prod.bestPrice) || 0));
+          const discountPct =
+            refPrice > 0 && discountAmt > 0 ? (discountAmt / refPrice) * 100 : 0;
+          if (discountAmt > 0) {
+            addItem(prod.category || 'Ofertas', discountAmt, discountPct);
+          }
+        }
+      }
+    }
+
+    const sortedEntries = Array.from(acc.entries())
+      .map(([category, stats]) => ({
+        category,
+        totalDiscount: Math.round(stats.totalDiscount * 100) / 100,
+        discountPctSum: stats.discountPctSum,
+        dealsCount: stats.dealsCount,
+      }))
+      .sort((a, b) => b.totalDiscount - a.totalDiscount);
+
+    // Group smaller tail categories if there are more than 7 slices
+    const MAX_SLICES = 7;
+    const grouped =
+      sortedEntries.length > MAX_SLICES
+        ? [
+            ...sortedEntries.slice(0, MAX_SLICES - 1),
+            sortedEntries.slice(MAX_SLICES - 1).reduce(
+              (other, cur) => ({
+                category: 'Outras Categorias',
+                totalDiscount: Math.round((other.totalDiscount + cur.totalDiscount) * 100) / 100,
+                discountPctSum: other.discountPctSum + cur.discountPctSum,
+                dealsCount: other.dealsCount + cur.dealsCount,
+              }),
+              {category: 'Outras Categorias', totalDiscount: 0, discountPctSum: 0, dealsCount: 0},
+            ),
+          ]
+        : sortedEntries;
+
+    const grandTotalDiscount = grouped.reduce((sum, item) => sum + item.totalDiscount, 0);
+    const totalDeals = grouped.reduce((sum, item) => sum + item.dealsCount, 0);
+
+    const slices: CategoryDiscountSlice[] = grouped.map((item, index) => ({
+      category: item.category,
+      totalDiscount: item.totalDiscount,
+      avgDiscountPercent:
+        item.dealsCount > 0 ? Math.round((item.discountPctSum / item.dealsCount) * 10) / 10 : 0,
+      dealsCount: item.dealsCount,
+      sharePercent:
+        grandTotalDiscount > 0
+          ? Math.round((item.totalDiscount / grandTotalDiscount) * 1000) / 10
+          : 0,
+      color: CATEGORY_DONUT_COLORS[index % CATEGORY_DONUT_COLORS.length],
+    }));
+
+    return {
+      slices,
+      grandTotalDiscount,
+      totalDeals,
+      effectiveSource,
+    };
+  }, [alerts, purchasedAlerts, products, announcedDeals, categorySource]);
+
+  const activeCategorySlice = useMemo(() => {
+    if (!hoveredCategory) return null;
+    return (
+      categoryBreakdown.slices.find((s) => s.category === hoveredCategory) || null
+    );
+  }, [hoveredCategory, categoryBreakdown.slices]);
 
   return (
     <div className="space-y-6">
@@ -412,6 +639,188 @@ export const SavingsReportView: React.FC<SavingsReportViewProps> = ({
                 </p>
               </div>
               <TrendingUp className="w-5 h-5 text-amber-600 dark:text-yellow-400 shrink-0" />
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Category Discounts Donut Chart */}
+      <div className="rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 p-5 sm:p-6 space-y-5">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+              <span className="inline-flex items-center gap-1.5 font-medium text-zinc-900 dark:text-zinc-200">
+                <PieChartIcon className="w-3.5 h-3.5 text-amber-600 dark:text-yellow-400" />
+                Descontos por Categoria
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                {categoryBreakdown.effectiveSource === 'purchased'
+                  ? `${purchasedAlerts.length} compra(s) confirmada(s)`
+                  : `${categoryBreakdown.totalDeals} desconto(s) capturado(s)`}
+              </span>
+            </div>
+            <h2 className="mt-1 text-base sm:text-lg font-bold text-zinc-950 dark:text-white">
+              Distribuição dos Descontos Obtidos por Categoria de Produto
+            </h2>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">
+              Passe o cursor nas fatias da rosca ou na legenda para inspecionar o peso de cada categoria na economia gerada.
+            </p>
+          </div>
+
+          {purchasedAlerts.length > 0 && (
+            <div className="flex items-center gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-[#0B0C10] border border-zinc-200/80 dark:border-zinc-800 self-start lg:self-auto">
+              {(
+                [
+                  {id: 'purchased', label: `Compras (${purchasedAlerts.length})`},
+                  {id: 'all', label: `Todos os Alertas (${alerts.length})`},
+                ] as Array<{id: CategoryDiscountSource; label: string}>
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setCategorySource(opt.id)}
+                  className={`min-h-[34px] px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                    categoryBreakdown.effectiveSource === opt.id
+                      ? 'bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 shadow-sm'
+                      : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {categoryBreakdown.slices.length === 0 ? (
+          <div className="py-12 text-center text-xs text-zinc-500 dark:text-zinc-400 border border-dashed border-zinc-200 dark:border-zinc-800 rounded-xl">
+            Ainda não há descontos registrados por categoria para exibir no gráfico de rosca.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
+            <div className="lg:col-span-5 relative h-72 w-full min-w-0">
+              <ResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={1}>
+                <PieChart>
+                  <Pie
+                    data={categoryBreakdown.slices}
+                    dataKey="totalDiscount"
+                    nameKey="category"
+                    cx="50%"
+                    cy="50%"
+                    innerRadius="58%"
+                    outerRadius="86%"
+                    paddingAngle={3}
+                    stroke="none"
+                    onMouseEnter={(_, idx) => {
+                      const target = categoryBreakdown.slices[idx];
+                      if (target) setHoveredCategory(target.category);
+                    }}
+                    onMouseLeave={() => setHoveredCategory(null)}
+                  >
+                    {categoryBreakdown.slices.map((slice) => {
+                      const isDimmed =
+                        hoveredCategory !== null && hoveredCategory !== slice.category;
+                      return (
+                        <Cell
+                          key={slice.category}
+                          fill={slice.color}
+                          opacity={isDimmed ? 0.35 : 1}
+                          className="cursor-pointer transition-opacity"
+                        />
+                      );
+                    })}
+                  </Pie>
+                  <Tooltip
+                    content={({active, payload}) => {
+                      if (!active || !payload || !payload[0]) return null;
+                      const slice = payload[0].payload as CategoryDiscountSlice;
+                      return (
+                        <div className="rounded-xl bg-[#07070A] text-white px-4 py-3 shadow-xl border border-zinc-800 text-xs space-y-1">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className="w-2.5 h-2.5 rounded-sm shrink-0"
+                              style={{backgroundColor: slice.color}}
+                            />
+                            <span className="font-semibold text-zinc-100">{slice.category}</span>
+                          </div>
+                          <p className="text-base font-bold font-mono-num text-yellow-400">
+                            {formatBRL(slice.totalDiscount)}
+                          </p>
+                          <div className="pt-1 border-t border-zinc-800 text-zinc-400 space-y-0.5 font-mono-num">
+                            <p>
+                              Participação: {slice.sharePercent.toFixed(1).replace('.', ',')}% do total
+                            </p>
+                            <p>
+                              {slice.dealsCount} oferta(s) · {slice.avgDiscountPercent.toFixed(1).replace('.', ',')}% desc. médio
+                            </p>
+                          </div>
+                        </div>
+                      );
+                    }}
+                  />
+                </PieChart>
+              </ResponsiveContainer>
+
+              {/* Center Donut Metric Summary */}
+              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center px-6">
+                <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400 truncate max-w-[140px]">
+                  {activeCategorySlice ? activeCategorySlice.category : 'Total em Descontos'}
+                </span>
+                <span className="mt-0.5 text-lg sm:text-xl font-bold font-mono-num text-zinc-950 dark:text-white">
+                  {formatBRL(
+                    activeCategorySlice
+                      ? activeCategorySlice.totalDiscount
+                      : categoryBreakdown.grandTotalDiscount,
+                  )}
+                </span>
+                <span className="text-[11px] font-mono-num text-amber-700 dark:text-yellow-400 font-semibold">
+                  {activeCategorySlice
+                    ? `${activeCategorySlice.sharePercent.toFixed(1).replace('.', ',')}% do total`
+                    : `${categoryBreakdown.slices.length} categorias`}
+                </span>
+              </div>
+            </div>
+
+            {/* Category Breakdown List */}
+            <div className="lg:col-span-7 divide-y divide-zinc-100 dark:divide-zinc-800 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/60 dark:bg-[#0B0C10] overflow-hidden">
+              {categoryBreakdown.slices.map((slice) => {
+                const isActive = hoveredCategory === slice.category;
+                return (
+                  <div
+                    key={slice.category}
+                    onMouseEnter={() => setHoveredCategory(slice.category)}
+                    onMouseLeave={() => setHoveredCategory(null)}
+                    className={`px-4 py-3 flex items-center justify-between gap-3 transition-colors cursor-default ${
+                      isActive ? 'bg-amber-50/70 dark:bg-yellow-400/[0.08]' : ''
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span
+                        className="w-3 h-3 rounded-sm shrink-0"
+                        style={{backgroundColor: slice.color}}
+                      />
+                      <div className="min-w-0">
+                        <p className="text-xs sm:text-sm font-semibold text-zinc-950 dark:text-white truncate">
+                          {slice.category}
+                        </p>
+                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400 font-mono-num">
+                          {slice.dealsCount} oferta(s) · {slice.avgDiscountPercent.toFixed(1).replace('.', ',')}% desc. médio
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="text-right shrink-0">
+                      <p className="text-xs sm:text-sm font-bold font-mono-num text-amber-700 dark:text-yellow-400">
+                        {formatBRL(slice.totalDiscount)}
+                      </p>
+                      <p className="text-[11px] font-mono-num text-zinc-500 dark:text-zinc-400">
+                        {slice.sharePercent.toFixed(1).replace('.', ',')}%
+                      </p>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}

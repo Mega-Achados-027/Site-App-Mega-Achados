@@ -9,6 +9,7 @@ import {
   computeMirrorConfigSignature,
   isMirrorConfigDefault,
   readWhatsappMirrorFromCloud,
+  readWhatsappSessionFromCloud,
   restoreMlSessionFromCloud,
   restoreWhatsappMirrorFromCloud,
   restoreWhatsappSessionFromCloud,
@@ -32,6 +33,7 @@ export function useCloudSessionSync() {
   const lastBackedUpWaBootIdRef = useRef<string | null>(null);
   const backedUpMlBootIdRef = useRef<string | null>(null);
   const syncedMirrorBootIdRef = useRef<string | null>(null);
+  const restoredGroupJidBootIdRef = useRef<string | null>(null);
   const lastMirrorSignatureRef = useRef<string | null>(null);
   const lastBootIdRef = useRef<string>('default-boot');
   const syncInFlightRef = useRef(false);
@@ -47,6 +49,7 @@ export function useCloudSessionSync() {
       lastBackedUpWaBootIdRef.current = null;
       backedUpMlBootIdRef.current = null;
       syncedMirrorBootIdRef.current = null;
+      restoredGroupJidBootIdRef.current = null;
       lastMirrorSignatureRef.current = null;
       return;
     }
@@ -84,6 +87,8 @@ export function useCloudSessionSync() {
               connected?: boolean;
               hasLocalSession?: boolean;
               sessionRevision?: number;
+              groupJid?: string;
+              groupName?: string;
               serverBootId?: string;
             };
             if (waStatus.serverBootId) {
@@ -98,6 +103,47 @@ export function useCloudSessionSync() {
                 sessionStorage.removeItem('megaachados:wa-manual-disconnect');
               } catch {
                 // Ignore storage error
+              }
+
+              // Even when WhatsApp auto-reconnected on boot, the server state may have an empty whatsappGroupJid
+              if (
+                !String(waStatus.groupJid || '').trim() &&
+                restoredGroupJidBootIdRef.current !== currentBootId
+              ) {
+                restoredGroupJidBootIdRef.current = currentBootId;
+                const [cloudWa, cloudMirror] = await Promise.all([
+                  readWhatsappSessionFromCloud().catch(() => null),
+                  readWhatsappMirrorFromCloud().catch(() => null),
+                ]);
+                const recoveredGroupJid = String(
+                  cloudWa?.groupJid || cloudMirror?.targetGroupJid || '',
+                ).trim();
+                const recoveredGroupName = String(
+                  cloudWa?.groupName || cloudMirror?.targetGroupName || '',
+                ).trim();
+                if (!cancelled && recoveredGroupJid) {
+                  try {
+                    const putRes = await fetch('/api/bot', {
+                      method: 'PUT',
+                      headers: {
+                        ...headers,
+                        'Content-Type': 'application/json',
+                      },
+                      body: JSON.stringify({
+                        whatsappGroupJid: recoveredGroupJid,
+                        ...(recoveredGroupName ? {whatsappGroupName: recoveredGroupName} : {}),
+                      }),
+                    });
+                    if (putRes.ok && !cancelled) {
+                      window.dispatchEvent(
+                        new CustomEvent('megaachados:whatsapp-session-restored'),
+                      );
+                    }
+                  } catch {
+                    // Will retry on next tick if transient
+                    restoredGroupJidBootIdRef.current = null;
+                  }
+                }
               }
 
               if (
@@ -252,8 +298,27 @@ export function useCloudSessionSync() {
                     );
                     const cloudSig = computeMirrorConfigSignature(cloudRecord);
 
-                    if (!serverState.mirrorUpdatedOnServer && serverIsDefault && !cloudIsDefault) {
+                    const missingServerTargetGroup =
+                      !serverSnapshot.targetGroupJid && Boolean(cloudRecord.targetGroupJid);
+
+                    if (
+                      !serverState.mirrorUpdatedOnServer &&
+                      ((serverIsDefault && !cloudIsDefault) || missingServerTargetGroup)
+                    ) {
                       const restored = await restoreWhatsappMirrorFromCloud(headers, cloudRecord);
+                      if (!cancelled && restored.restored) {
+                        syncedMirrorBootIdRef.current = effectiveBootId;
+                        lastMirrorSignatureRef.current = restored.signature || cloudSig;
+                      }
+                    } else if (missingServerTargetGroup) {
+                      const restored = await restoreWhatsappMirrorFromCloud(headers, {
+                        ...cloudRecord,
+                        groupMirror: serverSnapshot.groupMirror,
+                        channelMirror: serverSnapshot.channelMirror,
+                        targetGroupJid: cloudRecord.targetGroupJid,
+                        targetGroupName:
+                          cloudRecord.targetGroupName || serverSnapshot.targetGroupName,
+                      });
                       if (!cancelled && restored.restored) {
                         syncedMirrorBootIdRef.current = effectiveBootId;
                         lastMirrorSignatureRef.current = restored.signature || cloudSig;

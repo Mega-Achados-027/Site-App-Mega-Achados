@@ -5,6 +5,7 @@ import {
   Check,
   Clock,
   Download,
+  HardDrive,
   Mail,
   MessageCircle,
   Play,
@@ -14,6 +15,7 @@ import {
   Save,
   Send,
   ShieldCheck,
+  Trash2,
   Upload,
   Volume2,
   VolumeX,
@@ -29,6 +31,7 @@ import {MessagePerformanceMonitor} from './MessagePerformanceMonitor.tsx';
 import {WhatsAppConnectionHealthMonitor} from './WhatsAppConnectionHealthMonitor.tsx';
 import {WhatsAppWebhookTutorialPanel} from './WhatsAppWebhookTutorialPanel.tsx';
 import {useAuth} from '../contexts/AuthContext.tsx';
+import {saveWhatsappMirrorToCloud} from '../utils/cloudSessionVault.ts';
 
 interface BotAutomationViewProps {
   botConfig: BotConfig;
@@ -292,6 +295,13 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   const [cleaningLogsNow, setCleaningLogsNow] = useState(false);
   const [exportingDiagTxt, setExportingDiagTxt] = useState(false);
   const [cleanupFeedback, setCleanupFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const [imageCacheEntriesCount, setImageCacheEntriesCount] = useState<number | null>(null);
+  const [loadingImageCacheCount, setLoadingImageCacheCount] = useState(false);
+  const [clearingImageCache, setClearingImageCache] = useState(false);
+  const [imageCacheFeedback, setImageCacheFeedback] = useState<{
     ok: boolean;
     message: string;
   } | null>(null);
@@ -673,6 +683,71 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
     }
   };
 
+  const PRODUCT_IMAGES_CACHE_NAME = 'product-images-cache';
+  const PRODUCT_IMAGES_CACHE_MAX_ENTRIES = 200;
+
+  const refreshImageCacheCount = useCallback(async () => {
+    if (typeof window === 'undefined' || !('caches' in window)) {
+      setImageCacheEntriesCount(null);
+      return;
+    }
+    setLoadingImageCacheCount(true);
+    try {
+      const exists = await window.caches.has(PRODUCT_IMAGES_CACHE_NAME);
+      if (!exists) {
+        setImageCacheEntriesCount(0);
+        return;
+      }
+      const cache = await window.caches.open(PRODUCT_IMAGES_CACHE_NAME);
+      const keys = await cache.keys();
+      setImageCacheEntriesCount(keys.length);
+    } catch {
+      setImageCacheEntriesCount(null);
+    } finally {
+      setLoadingImageCacheCount(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshImageCacheCount();
+  }, [refreshImageCacheCount]);
+
+  const handleClearProductImagesCache = async () => {
+    if (clearingImageCache) return;
+    if (typeof window === 'undefined' || !('caches' in window)) {
+      setImageCacheFeedback({
+        ok: false,
+        message: 'API de Cache Storage do Service Worker indisponível neste navegador.',
+      });
+      return;
+    }
+    setClearingImageCache(true);
+    setImageCacheFeedback(null);
+    try {
+      let previousCount = 0;
+      const exists = await window.caches.has(PRODUCT_IMAGES_CACHE_NAME);
+      if (exists) {
+        const cache = await window.caches.open(PRODUCT_IMAGES_CACHE_NAME);
+        previousCount = (await cache.keys()).length;
+      }
+      const deleted = await window.caches.delete(PRODUCT_IMAGES_CACHE_NAME);
+      setImageCacheEntriesCount(0);
+      setImageCacheFeedback({
+        ok: true,
+        message: deleted
+          ? `Cache "${PRODUCT_IMAGES_CACHE_NAME}" limpo com sucesso · ${previousCount} entrada(s) removida(s) e espaço liberado.`
+          : `O cache "${PRODUCT_IMAGES_CACHE_NAME}" já estava vazio (0 de ${PRODUCT_IMAGES_CACHE_MAX_ENTRIES} entradas).`,
+      });
+    } catch {
+      setImageCacheFeedback({
+        ok: false,
+        message: 'Não foi possível limpar o cache de imagens do Service Worker neste navegador.',
+      });
+    } finally {
+      setClearingImageCache(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
@@ -743,6 +818,11 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
             whatsappGroupJid: picked.id,
             autoForwardAllDealsToGroup: true,
           });
+          if (isAdmin) {
+            void getAdminAuthHeaders()
+              .then((headers) => saveWhatsappMirrorToCloud(headers))
+              .catch(() => {});
+          }
         }}
       />
 
@@ -1792,6 +1872,96 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                     </button>
                   </div>
                 </div>
+              </div>
+            </div>
+
+            {/* Service Worker Image Cache Management (product-images-cache) */}
+            <div className="pt-4 border-t border-zinc-100 dark:border-zinc-800 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div>
+                  <span className="text-xs font-semibold text-zinc-900 dark:text-white flex items-center gap-1.5">
+                    <HardDrive className="w-3.5 h-3.5 text-amber-600 dark:text-yellow-400" />
+                    Cache de Imagens Offline (Service Worker)
+                  </span>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                    Gerencia o armazenamento local <span className="font-mono-num">product-images-cache</span> (limite de {PRODUCT_IMAGES_CACHE_MAX_ENTRIES} entradas · expiração de 7 dias). Limpe manualmente para liberar espaço caso atinja o limite.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={loadingImageCacheCount || clearingImageCache}
+                    onClick={() => void refreshImageCacheCount()}
+                    title="Atualizar contagem de imagens em cache"
+                    className="min-h-[32px] px-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors inline-flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingImageCacheCount ? 'animate-spin' : ''}`} />
+                    <span>Atualizar</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={clearingImageCache}
+                    onClick={() => void handleClearProductImagesCache()}
+                    className="min-h-[32px] px-3 rounded-xl border border-red-200 dark:border-red-500/40 bg-red-50 dark:bg-red-500/10 text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-500/20 transition-colors inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>
+                      {clearingImageCache ? 'Limpando cache...' : 'Limpar Cache de Imagens'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-zinc-50/80 dark:bg-zinc-900/50 border border-zinc-200/80 dark:border-zinc-800 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="text-zinc-600 dark:text-zinc-400">
+                    Uso atual do cache <span className="font-mono-num text-zinc-800 dark:text-zinc-200">product-images-cache</span>
+                  </span>
+                  <span
+                    className={`font-mono-num font-bold ${
+                      imageCacheEntriesCount !== null &&
+                      imageCacheEntriesCount >= PRODUCT_IMAGES_CACHE_MAX_ENTRIES
+                        ? 'text-red-600 dark:text-red-400'
+                        : 'text-zinc-900 dark:text-yellow-400'
+                    }`}
+                  >
+                    {imageCacheEntriesCount === null
+                      ? 'Indisponível'
+                      : `${imageCacheEntriesCount} / ${PRODUCT_IMAGES_CACHE_MAX_ENTRIES} entradas`}
+                  </span>
+                </div>
+
+                {imageCacheEntriesCount !== null && (
+                  <div className="w-full h-1.5 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-300 ${
+                        imageCacheEntriesCount === 0
+                          ? 'w-0 bg-emerald-500'
+                          : imageCacheEntriesCount >= PRODUCT_IMAGES_CACHE_MAX_ENTRIES
+                            ? 'w-full bg-red-600'
+                            : imageCacheEntriesCount >= PRODUCT_IMAGES_CACHE_MAX_ENTRIES * 0.8
+                              ? 'w-4/5 bg-amber-500'
+                              : imageCacheEntriesCount >= PRODUCT_IMAGES_CACHE_MAX_ENTRIES * 0.5
+                                ? 'w-1/2 bg-emerald-500'
+                                : 'w-1/4 bg-emerald-500'
+                      }`}
+                    />
+                  </div>
+                )}
+
+                {imageCacheFeedback && (
+                  <div
+                    className={`text-[11px] px-3 py-2 rounded-lg border ${
+                      imageCacheFeedback.ok
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-red-500/10 border-red-500/30 text-red-700 dark:text-red-300'
+                    }`}
+                  >
+                    {imageCacheFeedback.message}
+                  </div>
+                )}
               </div>
             </div>
           </div>

@@ -1,0 +1,1175 @@
+import type {Express} from 'express';
+import {
+  ALL_AIRPORTS,
+  BRAZILIAN_AIRPORTS,
+  BRAZILIAN_INTERNATIONAL_AIRPORTS,
+  INTERNATIONAL_DESTINATIONS,
+} from '../src/data/airports.ts';
+import type {
+  Airport,
+  AlertNotification,
+  AppStateSnapshot,
+  FlightComparisonResult,
+  FlightFareOffer,
+  FlightGroundingSource,
+  FlightLegDetail,
+  FlightPriceHistoryPoint,
+  StoreConfig,
+  TravelScope,
+} from '../src/types.ts';
+import {DEFAULT_WHATSAPP_TEMPLATE, formatWhatsAppPromoMessage} from '../src/utils/affiliate.ts';
+import {
+  buildNormalizedCacheKey,
+  getGeminiClient,
+  isGeminiAuthKeyError,
+  markGeminiKeyRejected,
+  runGroundedJsonSearch,
+} from './geminiClient.ts';
+import {extractBalancedJson} from './textJsonUtils.ts';
+
+interface AirlineMeta {
+  code: string;
+  name: string;
+  accent: string;
+  domain: string;
+  officialUrl: string;
+  multiplier: number;
+  baggage: string;
+  hub?: string;
+  regions?: string[];
+}
+
+const NATIONAL_AIRLINES: AirlineMeta[] = [
+  {code: 'LA', name: 'LATAM Airlines Brasil', accent: '#E11D48', domain: 'latamairlines.com', officialUrl: 'https://www.latamairlines.com/br/pt', multiplier: 1.0, baggage: '10kg mão + item pessoal'},
+  {code: 'G3', name: 'GOL Linhas Aéreas', accent: '#EA580C', domain: 'voegol.com.br', officialUrl: 'https://www.voegol.com.br/br/voos', multiplier: 0.96, baggage: '10kg mão + item pessoal'},
+  {code: 'AD', name: 'Azul Linhas Aéreas', accent: '#2563EB', domain: 'voeazul.com.br', officialUrl: 'https://www.voeazul.com.br/br/pt/home', multiplier: 1.04, baggage: '10kg mão + item pessoal'},
+  {code: '2Z', name: 'Voepass Regional', accent: '#CA8A04', domain: 'voepass.com.br', officialUrl: 'https://www.voepass.com.br', multiplier: 0.91, baggage: '10kg mão'},
+];
+
+const INTERNATIONAL_AIRLINES: AirlineMeta[] = [
+  {code: 'LA', name: 'LATAM Airlines', accent: '#E11D48', domain: 'latamairlines.com', officialUrl: 'https://www.latamairlines.com/br/pt', multiplier: 1.0, baggage: '10kg mão + 23kg despachada', hub: 'GRU', regions: ['América do Sul', 'América do Norte', 'Caribe & América Central', 'Europa', 'África']},
+  {code: 'AD', name: 'Azul Internacional', accent: '#2563EB', domain: 'voeazul.com.br', officialUrl: 'https://www.voeazul.com.br/br/pt/home', multiplier: 1.02, baggage: '10kg mão + 23kg despachada', hub: 'VCP', regions: ['América do Sul', 'América do Norte', 'Europa']},
+  {code: 'G3', name: 'GOL Linhas Aéreas', accent: '#EA580C', domain: 'voegol.com.br', officialUrl: 'https://www.voegol.com.br/br/voos', multiplier: 0.92, baggage: '10kg mão', hub: 'GRU', regions: ['América do Sul', 'América do Norte', 'Caribe & América Central']},
+  {code: 'CM', name: 'Copa Airlines', accent: '#1D4ED8', domain: 'copaair.com', officialUrl: 'https://www.copaair.com/pt-br', multiplier: 0.95, baggage: '10kg mão + 23kg despachada', hub: 'PTY', regions: ['América do Sul', 'América do Norte', 'Caribe & América Central']},
+  {code: 'AA', name: 'American Airlines', accent: '#0284C7', domain: 'aa.com', officialUrl: 'https://www.aa.com.br/homePage.do?locale=pt_BR', multiplier: 1.08, baggage: '10kg mão + 23kg despachada', hub: 'MIA', regions: ['América do Norte', 'Caribe & América Central']},
+  {code: 'UA', name: 'United Airlines', accent: '#2563EB', domain: 'united.com', officialUrl: 'https://www.united.com/pt/br/', multiplier: 1.11, baggage: '10kg mão + 23kg despachada', hub: 'IAH', regions: ['América do Norte', 'Oriente Médio & Ásia']},
+  {code: 'DL', name: 'Delta Air Lines', accent: '#DC2626', domain: 'delta.com', officialUrl: 'https://pt.delta.com/br/pt', multiplier: 1.09, baggage: '10kg mão + 23kg despachada', hub: 'ATL', regions: ['América do Norte', 'Caribe & América Central']},
+  {code: 'AC', name: 'Air Canada', accent: '#DC2626', domain: 'aircanada.com', officialUrl: 'https://www.aircanada.com/br/pt/aco/home.html', multiplier: 1.06, baggage: '10kg mão + 23kg despachada', hub: 'YYZ', regions: ['América do Norte', 'Oriente Médio & Ásia']},
+  {code: 'AM', name: 'Aeroméxico', accent: '#1E40AF', domain: 'aeromexico.com', officialUrl: 'https://www.aeromexico.com/pt-br', multiplier: 0.99, baggage: '10kg mão + 23kg despachada', hub: 'MEX', regions: ['América do Norte', 'Caribe & América Central']},
+  {code: 'AR', name: 'Aerolíneas Argentinas', accent: '#0EA5E9', domain: 'aerolineas.com.ar', officialUrl: 'https://www.aerolineas.com.ar/pt-br', multiplier: 0.94, baggage: '10kg mão + 15kg despachada', hub: 'AEP', regions: ['América do Sul']},
+  {code: 'H2', name: 'Sky Airline', accent: '#7C3AED', domain: 'skyairline.com', officialUrl: 'https://www.skyairline.com/brasil', multiplier: 0.84, baggage: 'Item pessoal + 10kg', hub: 'SCL', regions: ['América do Sul']},
+  {code: 'JA', name: 'JetSMART', accent: '#BE123C', domain: 'jetsmart.com', officialUrl: 'https://jetsmart.com/br/pt/', multiplier: 0.81, baggage: 'Item pessoal', hub: 'SCL', regions: ['América do Sul']},
+  {code: 'AV', name: 'Avianca', accent: '#DC2626', domain: 'avianca.com', officialUrl: 'https://www.avianca.com/br/pt/', multiplier: 0.93, baggage: '10kg mão', hub: 'BOG', regions: ['América do Sul', 'América do Norte', 'Caribe & América Central', 'Europa']},
+  {code: 'TP', name: 'TAP Air Portugal', accent: '#16A34A', domain: 'flytap.com', officialUrl: 'https://www.flytap.com/pt-br/', multiplier: 1.01, baggage: '10kg mão + 23kg despachada', hub: 'LIS', regions: ['Europa', 'África']},
+  {code: 'IB', name: 'Iberia', accent: '#DC2626', domain: 'iberia.com', officialUrl: 'https://www.iberia.com/br/', multiplier: 1.04, baggage: '10kg mão + 23kg despachada', hub: 'MAD', regions: ['Europa']},
+  {code: 'UX', name: 'Air Europa', accent: '#0284C7', domain: 'aireuropa.com', officialUrl: 'https://www.aireuropa.com/br/pt/home', multiplier: 0.94, baggage: '10kg mão + 23kg despachada', hub: 'MAD', regions: ['Europa']},
+  {code: 'AF', name: 'Air France', accent: '#1D4ED8', domain: 'airfrance.com.br', officialUrl: 'https://www.airfrance.com.br/', multiplier: 1.12, baggage: '10kg mão + 23kg despachada', hub: 'CDG', regions: ['Europa', 'Oriente Médio & Ásia', 'África']},
+  {code: 'KL', name: 'KLM Royal Dutch', accent: '#0284C7', domain: 'klm.com.br', officialUrl: 'https://www.klm.com.br/', multiplier: 1.1, baggage: '10kg mão + 23kg despachada', hub: 'AMS', regions: ['Europa', 'Oriente Médio & Ásia']},
+  {code: 'BA', name: 'British Airways', accent: '#1E3A8A', domain: 'britishairways.com', officialUrl: 'https://www.britishairways.com/travel/home/public/pt_br/', multiplier: 1.15, baggage: '10kg mão + 23kg despachada', hub: 'LHR', regions: ['Europa', 'Oriente Médio & Ásia']},
+  {code: 'LH', name: 'Lufthansa', accent: '#CA8A04', domain: 'lufthansa.com', officialUrl: 'https://www.lufthansa.com/br/pt/homepage', multiplier: 1.14, baggage: '10kg mão + 23kg despachada', hub: 'FRA', regions: ['Europa', 'Oriente Médio & Ásia']},
+  {code: 'LX', name: 'SWISS International', accent: '#DC2626', domain: 'swiss.com', officialUrl: 'https://www.swiss.com/br/pt/homepage', multiplier: 1.16, baggage: '10kg mão + 23kg despachada', hub: 'ZRH', regions: ['Europa']},
+  {code: 'AZ', name: 'ITA Airways', accent: '#0369A1', domain: 'ita-airways.com', officialUrl: 'https://www.ita-airways.com/pt_br', multiplier: 1.03, baggage: '10kg mão + 23kg despachada', hub: 'FCO', regions: ['Europa']},
+  {code: 'TK', name: 'Turkish Airlines', accent: '#DC2626', domain: 'turkishairlines.com', officialUrl: 'https://www.turkishairlines.com/pt-br/', multiplier: 1.07, baggage: '10kg mão + 2x23kg despachadas', hub: 'IST', regions: ['Europa', 'Oriente Médio & Ásia', 'África']},
+  {code: 'EK', name: 'Emirates', accent: '#B91C1C', domain: 'emirates.com', officialUrl: 'https://www.emirates.com/br/portuguese/', multiplier: 1.24, baggage: '7kg mão + 2x23kg despachadas', hub: 'DXB', regions: ['Oriente Médio & Ásia', 'África']},
+  {code: 'QR', name: 'Qatar Airways', accent: '#7F1D1D', domain: 'qatarairways.com', officialUrl: 'https://www.qatarairways.com/pt-br/homepage.html', multiplier: 1.21, baggage: '7kg mão + 2x23kg despachadas', hub: 'DOH', regions: ['Oriente Médio & Ásia', 'África']},
+  {code: 'ET', name: 'Ethiopian Airlines', accent: '#15803D', domain: 'ethiopianairlines.com', officialUrl: 'https://www.ethiopianairlines.com/br', multiplier: 0.96, baggage: '7kg mão + 2x23kg despachadas', hub: 'ADD', regions: ['África', 'Oriente Médio & Ásia']},
+];
+
+const ALL_OFFICIAL_AIRLINE_DOMAINS = Array.from(
+  new Set([...NATIONAL_AIRLINES, ...INTERNATIONAL_AIRLINES].map((a) => a.domain)),
+);
+
+const THIRD_PARTY_OTA_DOMAINS = [
+  'decolar.com', 'kayak.com', 'skyscanner.com', 'maxmilhas.com', '123milhas.com',
+  'expedia.', 'booking.com', 'kiwi.com', 'edreams.', 'viajanet.', 'submarinoviagens',
+  'hurb.', 'almundo.', 'trip.com', 'gotogate', 'mytrip', 'momondo', 'mundi.com',
+  'voopter', 'melhoresdestinos',
+];
+
+const AIRLINE_BY_CODE = new Map<string, AirlineMeta>(
+  [...INTERNATIONAL_AIRLINES, ...NATIONAL_AIRLINES].map((a) => [a.code.toUpperCase(), a]),
+);
+
+const FALLBACK_COLORS = ['#2563EB', '#E11D48', '#EA580C', '#0284C7', '#16A34A', '#7C3AED', '#CA8A04'];
+
+const isThirdPartyOtaUrl = (url: string): boolean => {
+  const lower = url.toLowerCase();
+  return THIRD_PARTY_OTA_DOMAINS.some((ota) => lower.includes(ota));
+};
+
+const isOfficialAirlineUrl = (url: string): boolean => {
+  const lower = url.toLowerCase();
+  return ALL_OFFICIAL_AIRLINE_DOMAINS.some((dom) => lower.includes(dom));
+};
+
+function calcHaversineKm(a: Airport, b: Airport): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLon = toRad(b.lon - a.lon);
+  const h =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLon / 2) ** 2;
+  return Math.max(120, Math.round(2 * 6371 * Math.asin(Math.sqrt(h))));
+}
+
+function hashSeed(str: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return Math.abs(h);
+}
+
+interface ParsedLiveFlight {
+  carrierCode: string;
+  airlineNames: string[];
+  isMultiAirline: boolean;
+  flightNumber: string;
+  aircraft?: string;
+  departureTime: string;
+  arrivalTime: string;
+  durationMinutes: number;
+  stops: number;
+  stopAirports: string[];
+  priceBrl: number;
+}
+
+interface LiveFlightsCachePayload {
+  flights: ParsedLiveFlight[];
+  historyPoints: Array<{timestampMs: number; priceBrl: number}>;
+  typicalPriceLow?: number;
+  typicalPriceHigh?: number;
+  fetchedAt: string;
+}
+
+const flightLiveCache = new Map<string, {expiresAt: number; data: LiveFlightsCachePayload}>();
+const FLIGHT_CACHE_TTL_MS = 3 * 60 * 1000;
+
+const encodeVarint = (val: number): number[] => {
+  const bytes: number[] = [];
+  let v = val >>> 0;
+  while (v > 0x7f) {
+    bytes.push((v & 0x7f) | 0x80);
+    v >>>= 7;
+  }
+  bytes.push(v);
+  return bytes;
+};
+const pbVarint = (fieldNum: number, val: number): number[] => [
+  ...encodeVarint((fieldNum << 3) | 0),
+  ...encodeVarint(val),
+];
+const pbBytes = (fieldNum: number, buf: number[]): number[] => [
+  ...encodeVarint((fieldNum << 3) | 2),
+  ...encodeVarint(buf.length),
+  ...buf,
+];
+const pbString = (fieldNum: number, str: string): number[] =>
+  pbBytes(fieldNum, Array.from(Buffer.from(str, 'utf8')));
+
+function buildGoogleFlightsTfsUrl(opts: {
+  originIata: string;
+  destIata: string;
+  departureDate: string;
+  returnDate?: string;
+  tripType: 'roundtrip' | 'oneway';
+  passengers: number;
+  cabinClass: FlightComparisonResult['cabinClass'];
+  airlineCode?: string;
+}): string {
+  const isRT = opts.tripType === 'roundtrip' && Boolean(opts.returnDate);
+  const seatCode =
+    opts.cabinClass === 'Executiva' ? 3 : opts.cabinClass === 'Econômica Premium' ? 2 : 1;
+  const carrierFilter =
+    opts.airlineCode && opts.airlineCode !== '2Z' && opts.airlineCode !== 'MULTI'
+      ? opts.airlineCode
+      : undefined;
+
+  const encodeAirport = (iata: string): number[] => [...pbVarint(1, 1), ...pbString(2, iata)];
+  const encodeLeg = (dateStr: string, fromIata: string, toIata: string): number[] => [
+    ...pbString(2, dateStr),
+    ...(carrierFilter ? pbString(6, carrierFilter) : []),
+    ...pbBytes(13, encodeAirport(fromIata)),
+    ...pbBytes(14, encodeAirport(toIata)),
+  ];
+
+  const paxBytes: number[] = [];
+  for (let i = 0; i < opts.passengers; i++) paxBytes.push(...pbVarint(8, 1));
+
+  const payload: number[] = [
+    ...pbVarint(1, 28),
+    ...pbVarint(2, 2),
+    ...pbBytes(3, encodeLeg(opts.departureDate, opts.originIata, opts.destIata)),
+    ...(isRT && opts.returnDate
+      ? pbBytes(3, encodeLeg(opts.returnDate, opts.destIata, opts.originIata))
+      : []),
+    ...paxBytes,
+    ...pbVarint(9, seatCode),
+    ...pbVarint(19, isRT ? 1 : 2),
+  ];
+
+  const tfs = Buffer.from(payload)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+
+  return `https://www.google.com/travel/flights/search?tfs=${tfs}&hl=pt-BR&curr=BRL&gl=BR`;
+}
+
+function formatGoogleHm(tuple: unknown): string {
+  if (!Array.isArray(tuple)) return '--:--';
+  const h = typeof tuple[0] === 'number' ? tuple[0] : 0;
+  const m = typeof tuple[1] === 'number' ? tuple[1] : 0;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+function computeDayOffsetSuffix(depDateTuple: unknown, arrDateTuple: unknown): string {
+  if (!Array.isArray(depDateTuple) || !Array.isArray(arrDateTuple) || depDateTuple.length < 3 || arrDateTuple.length < 3) {
+    return '';
+  }
+  const depUtc = Date.UTC(Number(depDateTuple[0]), Number(depDateTuple[1]) - 1, Number(depDateTuple[2]));
+  const arrUtc = Date.UTC(Number(arrDateTuple[0]), Number(arrDateTuple[1]) - 1, Number(arrDateTuple[2]));
+  const diff = Math.round((arrUtc - depUtc) / 86400000);
+  return diff > 0 ? ` (+${diff})` : '';
+}
+
+function resolveAirportPair(
+  scope: TravelScope,
+  originCode: string,
+  destCode: string,
+): {origin?: Airport; destination?: Airport} {
+  if (scope === 'international') {
+    const brOrigin = BRAZILIAN_AIRPORTS.find((a) => a.iata === originCode);
+    const intlDest = INTERNATIONAL_DESTINATIONS.find((a) => a.iata === destCode);
+    if (brOrigin && intlDest) return {origin: brOrigin, destination: intlDest};
+    const intlOrigin = INTERNATIONAL_DESTINATIONS.find((a) => a.iata === originCode);
+    const brDest = BRAZILIAN_AIRPORTS.find((a) => a.iata === destCode);
+    if (intlOrigin && brDest) return {origin: intlOrigin, destination: brDest};
+    return {};
+  }
+  return {
+    origin: BRAZILIAN_AIRPORTS.find((a) => a.iata === originCode),
+    destination: BRAZILIAN_AIRPORTS.find((a) => a.iata === destCode),
+  };
+}
+
+function resolveAirlineDisplayMeta(lf: ParsedLiveFlight, isNational: boolean) {
+  const meta =
+    (isNational
+      ? NATIONAL_AIRLINES.find((a) => a.code === lf.carrierCode)
+      : INTERNATIONAL_AIRLINES.find((a) => a.code === lf.carrierCode)) ||
+    AIRLINE_BY_CODE.get(lf.carrierCode);
+
+  const airlineName = lf.isMultiAirline
+    ? lf.airlineNames.join(' + ')
+    : meta?.name || lf.airlineNames[0] || lf.carrierCode;
+  const airlineAccent =
+    meta?.accent || FALLBACK_COLORS[hashSeed(lf.carrierCode) % FALLBACK_COLORS.length];
+  const stopLabel =
+    lf.stops === 0
+      ? 'Voo direto'
+      : lf.stops === 1
+        ? `1 parada${lf.stopAirports[0] ? ` (${lf.stopAirports[0]})` : ''}`
+        : `${lf.stops} paradas${lf.stopAirports.length > 0 ? ` (${lf.stopAirports.join(' / ')})` : ''}`;
+
+  return {meta, airlineName, airlineAccent, stopLabel};
+}
+
+function extractGoogleFlightsPayload(sourceHtml: string): unknown[] | null {
+  const candidates: Array<{key: string; data: unknown[]}> = [];
+  const cbRegex = /AF_initDataCallback\(\{key:\s*'([^']+)'/g;
+  let m: RegExpExecArray | null;
+  while ((m = cbRegex.exec(sourceHtml)) !== null) {
+    const key = m[1];
+    const searchWindowEnd = Math.min(sourceHtml.length, m.index + 400);
+    const dataIdx = sourceHtml.indexOf('data:', m.index);
+    if (dataIdx === -1 || dataIdx > searchWindowEnd) continue;
+
+    let arrStart = dataIdx + 5;
+    while (arrStart < sourceHtml.length && /\s/.test(sourceHtml[arrStart])) arrStart++;
+    if (sourceHtml.startsWith('function', arrStart)) {
+      const retIdx = sourceHtml.indexOf('return', arrStart);
+      if (retIdx === -1 || retIdx > arrStart + 80) continue;
+      arrStart = retIdx + 6;
+      while (arrStart < sourceHtml.length && /\s/.test(sourceHtml[arrStart])) arrStart++;
+    }
+    if (sourceHtml[arrStart] !== '[') continue;
+
+    const jsonSlice = extractBalancedJson(sourceHtml, arrStart, '[');
+    if (!jsonSlice) continue;
+    try {
+      const parsedArr = JSON.parse(jsonSlice) as unknown[];
+      if (Array.isArray(parsedArr)) candidates.push({key, data: parsedArr});
+    } catch {
+      // Skip malformed callback block
+    }
+  }
+
+  const hasFlightOffers = (arr: unknown[]): boolean => {
+    const b = Array.isArray((arr[2] as unknown[])?.[0]) ? ((arr[2] as unknown[])[0] as unknown[]) : [];
+    const o = Array.isArray((arr[3] as unknown[])?.[0]) ? ((arr[3] as unknown[])[0] as unknown[]) : [];
+    return b.length > 0 || o.length > 0;
+  };
+
+  return (
+    candidates.find((c) => c.key === 'ds:1' && hasFlightOffers(c.data))?.data ||
+    candidates.find((c) => hasFlightOffers(c.data))?.data ||
+    candidates.find((c) => c.key === 'ds:1')?.data ||
+    null
+  );
+}
+
+async function fetchLiveGoogleFlights(opts: {
+  originIata: string;
+  destIata: string;
+  departureDate: string;
+  returnDate?: string;
+  tripType: 'roundtrip' | 'oneway';
+  passengers: number;
+  cabinClass: FlightComparisonResult['cabinClass'];
+  forceRefresh?: boolean;
+}): Promise<LiveFlightsCachePayload> {
+  const cacheKey = `${opts.originIata}|${opts.destIata}|${opts.departureDate}|${opts.returnDate || ''}|${opts.tripType}|${opts.passengers}|${opts.cabinClass}`;
+  const cached = flightLiveCache.get(cacheKey);
+  if (!opts.forceRefresh && cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+
+  const searchUrl = buildGoogleFlightsTfsUrl(opts);
+  const resp = await fetch(searchUrl, {
+    headers: {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      Cookie: 'CONSENT=PENDING+987; SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiAo_CmBg',
+    },
+    signal: AbortSignal.timeout(14_000),
+  });
+
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status} ao consultar tarifas em tempo real`);
+  }
+
+  const data = extractGoogleFlightsPayload(await resp.text());
+  if (!data) {
+    throw new Error('Não foi possível extrair os dados de tarifas ao vivo para esta consulta.');
+  }
+
+  const bestArr = Array.isArray((data[2] as unknown[])?.[0]) ? ((data[2] as unknown[])[0] as unknown[]) : [];
+  const otherArr = Array.isArray((data[3] as unknown[])?.[0]) ? ((data[3] as unknown[])[0] as unknown[]) : [];
+  const flights: ParsedLiveFlight[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const rawItem of [...bestArr, ...otherArr]) {
+    if (!Array.isArray(rawItem) || !Array.isArray(rawItem[0])) continue;
+    const info = rawItem[0] as unknown[];
+    const priceTuple = Array.isArray(rawItem[1]) && Array.isArray((rawItem[1] as unknown[])[0])
+      ? ((rawItem[1] as unknown[])[0] as unknown[])
+      : [];
+    const priceBrl = typeof priceTuple[1] === 'number' ? Math.round(priceTuple[1]) : 0;
+    if (priceBrl <= 0) continue;
+
+    const segments = Array.isArray(info[2]) ? (info[2] as unknown[][]) : [];
+    const rawCarrierCode = typeof info[0] === 'string' ? info[0] : '';
+    const airlineNames = Array.isArray(info[1])
+      ? (info[1] as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : [];
+    const firstSegCarrier =
+      segments[0] && Array.isArray(segments[0][22]) && typeof segments[0][22][0] === 'string'
+        ? String(segments[0][22][0]).toUpperCase()
+        : '';
+    const isMultiAirline =
+      rawCarrierCode.toLowerCase() === 'multi' || airlineNames.length > 1 || !rawCarrierCode;
+    const carrierCode = isMultiAirline ? firstSegCarrier || 'MULTI' : rawCarrierCode.toUpperCase();
+
+    const flightNumbers = segments
+      .map((seg) => {
+        const meta = Array.isArray(seg[22]) ? seg[22] : [];
+        const c = typeof meta[0] === 'string' ? meta[0].toUpperCase() : '';
+        const n = typeof meta[1] === 'string' || typeof meta[1] === 'number' ? String(meta[1]) : '';
+        return c && n ? `${c} ${n}` : '';
+      })
+      .filter(Boolean);
+
+    const flightNumber = flightNumbers.length > 0 ? flightNumbers.join(' + ') : `${carrierCode} —`;
+    const aircraft =
+      segments[0] && typeof segments[0][17] === 'string' && segments[0][17].trim()
+        ? segments[0][17].trim()
+        : undefined;
+    const departureTime = formatGoogleHm(info[5]);
+    const arrivalTime = `${formatGoogleHm(info[8])}${computeDayOffsetSuffix(info[4], info[7])}`;
+    const durationMinutes = typeof info[9] === 'number' && info[9] > 0 ? Math.round(info[9]) : 0;
+    const stops = Math.max(0, segments.length - 1);
+    const stopAirports = segments
+      .slice(0, -1)
+      .map((seg) => (typeof seg[6] === 'string' ? seg[6].toUpperCase() : ''))
+      .filter(Boolean);
+
+    const dedupeKey = `${carrierCode}|${flightNumber}|${departureTime}|${arrivalTime}|${priceBrl}`;
+    if (seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+
+    flights.push({
+      carrierCode,
+      airlineNames: airlineNames.length > 0 ? airlineNames : [carrierCode],
+      isMultiAirline,
+      flightNumber,
+      aircraft,
+      departureTime,
+      arrivalTime,
+      durationMinutes,
+      stops,
+      stopAirports,
+      priceBrl,
+    });
+  }
+
+  const insights = Array.isArray(data[5]) ? (data[5] as unknown[]) : [];
+  const typicalPriceLow =
+    Array.isArray(insights[4]) && typeof (insights[4] as unknown[])[1] === 'number'
+      ? Math.round(Number((insights[4] as unknown[])[1]))
+      : undefined;
+  const typicalPriceHigh =
+    Array.isArray(insights[5]) && typeof (insights[5] as unknown[])[1] === 'number'
+      ? Math.round(Number((insights[5] as unknown[])[1]))
+      : undefined;
+  const historyRaw =
+    Array.isArray(insights[10]) && Array.isArray((insights[10] as unknown[])[0])
+      ? ((insights[10] as unknown[])[0] as unknown[])
+      : [];
+  const historyPoints: Array<{timestampMs: number; priceBrl: number}> = [];
+  for (const pt of historyRaw) {
+    if (Array.isArray(pt) && typeof pt[0] === 'number' && typeof pt[1] === 'number' && pt[1] > 0) {
+      historyPoints.push({timestampMs: pt[0], priceBrl: Math.round(pt[1])});
+    }
+  }
+
+  const payload: LiveFlightsCachePayload = {
+    flights,
+    historyPoints,
+    typicalPriceLow,
+    typicalPriceHigh,
+    fetchedAt: new Date().toISOString(),
+  };
+
+  const nowTs = Date.now();
+  for (const [k, entry] of flightLiveCache.entries()) {
+    if (entry.expiresAt <= nowTs) flightLiveCache.delete(k);
+  }
+  while (flightLiveCache.size >= 200) {
+    const oldestKey = flightLiveCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    flightLiveCache.delete(oldestKey);
+  }
+  flightLiveCache.set(cacheKey, {expiresAt: nowTs + FLIGHT_CACHE_TTL_MS, data: payload});
+
+  return payload;
+}
+
+function suggestBestInternationalHub(domestic: Airport, foreign: Airport): Airport {
+  const findHub = (code: string) =>
+    BRAZILIAN_INTERNATIONAL_AIRPORTS.find((a) => a.iata === code) || BRAZILIAN_INTERNATIONAL_AIRPORTS[0];
+  if (domestic.hasInternationalFlights) return domestic;
+
+  const pickNearest = (codes: string[]): Airport => {
+    const candidates = codes
+      .map((c) => BRAZILIAN_INTERNATIONAL_AIRPORTS.find((a) => a.iata === c))
+      .filter((a): a is Airport => Boolean(a));
+    if (candidates.length === 0) return findHub('GRU');
+    return candidates.sort((a, b) => calcHaversineKm(domestic, a) - calcHaversineKm(domestic, b))[0];
+  };
+
+  if (domestic.region === 'Nordeste') {
+    if (['LIS', 'OPO', 'MAD', 'BCN', 'CDG', 'ORY'].includes(foreign.iata)) return pickNearest(['REC', 'FOR', 'SSA']);
+    if (['MIA', 'MCO', 'FLL', 'PTY'].includes(foreign.iata)) return pickNearest(['FOR', 'REC', 'BSB', 'GRU']);
+  } else if (domestic.region === 'Sul' && foreign.region === 'América do Sul') {
+    return pickNearest(['POA', 'CWB', 'FLN', 'GRU']);
+  } else if (
+    domestic.region === 'Centro-Oeste' &&
+    ['MIA', 'MCO', 'FLL', 'PTY', 'CUN', 'LIS', 'EZE', 'AEP', 'SCL', 'LIM', 'BOG'].includes(foreign.iata)
+  ) {
+    return findHub('BSB');
+  } else if (domestic.region === 'Norte' && ['MIA', 'FLL', 'PTY', 'LIS'].includes(foreign.iata)) {
+    return pickNearest(['MAO', 'BEL', 'BSB']);
+  }
+  return findHub('GRU');
+}
+
+export interface FlightsRouterDeps {
+  getState: () => AppStateSnapshot;
+  saveState: (next: AppStateSnapshot) => void;
+  broadcast: (event: string, payload: unknown) => void;
+  buildAffiliateUrl: (rawUrl: string, store?: StoreConfig | null) => string;
+  dispatchOptionalWebhook: (webhookUrl: string, alert: AlertNotification) => Promise<boolean>;
+}
+
+export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): void {
+  app.post('/api/flights/compare', async (req, res) => {
+    const state = deps.getState();
+    const body = req.body || {};
+    const scope: TravelScope = body.scope === 'international' ? 'international' : 'national';
+    const originCode = String(body.originIata || (scope === 'national' ? 'VIX' : 'GRU')).toUpperCase();
+    const destCode = String(body.destinationIata || (scope === 'national' ? 'GRU' : 'LIS')).toUpperCase();
+    const rawHubInput = String(body.connectionHubIata || 'auto').trim().toUpperCase();
+    const rawDepartureDate = String(
+      body.departureDate || new Date(Date.now() + 21 * 86400000).toISOString().slice(0, 10),
+    );
+    const returnDate = body.returnDate ? String(body.returnDate) : undefined;
+    const tripType: 'roundtrip' | 'oneway' | 'returnonly' =
+      body.tripType === 'returnonly' ? 'returnonly' : body.tripType === 'oneway' ? 'oneway' : 'roundtrip';
+    const googleTripType: 'roundtrip' | 'oneway' = tripType === 'roundtrip' ? 'roundtrip' : 'oneway';
+    const departureDate = tripType === 'returnonly' && returnDate ? returnDate : rawDepartureDate;
+    const effectiveReturnDate = googleTripType === 'roundtrip' ? returnDate : undefined;
+    const passengers = Math.max(1, Math.min(9, Number(body.passengers) || 1));
+    const avoidThirdParty = body.avoidThirdParty !== false;
+    const forceRefresh = body.forceRefresh === true;
+    const cabinClass: FlightComparisonResult['cabinClass'] =
+      body.cabinClass === 'Executiva' || body.cabinClass === 'Econômica Premium'
+        ? body.cabinClass
+        : 'Econômica';
+
+    const {origin, destination} = resolveAirportPair(scope, originCode, destCode);
+    if (!origin || !destination) {
+      res.status(400).json({
+        error:
+          scope === 'international'
+            ? 'Para voos internacionais, selecione uma rota entre qualquer aeroporto brasileiro e um destino internacional válido.'
+            : 'Selecione aeroportos brasileiros válidos de origem e destino.',
+      });
+      return;
+    }
+    if (origin.iata === destination.iata) {
+      res.status(400).json({error: 'O aeroporto de origem e destino não podem ser iguais.'});
+      return;
+    }
+    if (tripType === 'roundtrip' && effectiveReturnDate && effectiveReturnDate < departureDate) {
+      res.status(400).json({error: 'A data de volta deve ser igual ou posterior à data de ida.'});
+      return;
+    }
+
+    const brazilianEndpoint = scope === 'international' ? (origin.isBrazilian ? origin : destination) : undefined;
+    const foreignEndpoint = scope === 'international' ? (origin.isBrazilian ? destination : origin) : undefined;
+    const explicitHubCandidate =
+      scope === 'international' && rawHubInput && rawHubInput !== 'AUTO'
+        ? BRAZILIAN_INTERNATIONAL_AIRPORTS.find((a) => a.iata === rawHubInput)
+        : undefined;
+    const requestedHub =
+      explicitHubCandidate && brazilianEndpoint && explicitHubCandidate.iata !== brazilianEndpoint.iata
+        ? explicitHubCandidate
+        : undefined;
+    const needsConnectionHub =
+      scope === 'international' &&
+      Boolean(brazilianEndpoint && foreignEndpoint) &&
+      (!brazilianEndpoint!.hasInternationalFlights || Boolean(requestedHub));
+
+    let selectedHub: Airport | undefined = needsConnectionHub
+      ? requestedHub || suggestBestInternationalHub(brazilianEndpoint!, foreignEndpoint!)
+      : undefined;
+
+    const distanceKm = selectedHub
+      ? calcHaversineKm(origin, selectedHub) + calcHaversineKm(selectedHub, destination)
+      : calcHaversineKm(origin, destination);
+
+    const googleFlightsAllUrl = buildGoogleFlightsTfsUrl({
+      originIata: origin.iata,
+      destIata: destination.iata,
+      departureDate,
+      returnDate: effectiveReturnDate,
+      tripType: googleTripType,
+      passengers,
+      cabinClass,
+    });
+
+    const travelStore = !avoidThirdParty
+      ? state.stores.find(
+          (s) =>
+            s.active &&
+            /decolar|skyscanner|kayak|maxmilhas|booking/i.test(s.domain),
+        )
+      : undefined;
+
+    const buildFlightItineraryUrls = (
+      legOriginIata: string,
+      legDestIata: string,
+      carrierCode: string,
+      isMultiAirline: boolean,
+      knownOfficialUrl: string,
+      stopsCount: number,
+    ) => {
+      const isRT = googleTripType === 'roundtrip' && Boolean(effectiveReturnDate);
+      const [depY, depM, depD] = departureDate.split('-');
+      const [retY, retM, retD] = effectiveReturnDate ? effectiveReturnDate.split('-') : ['', '', ''];
+      const depDDMMYYYY = `${depD}-${depM}-${depY}`;
+      const retDDMMYYYY = effectiveReturnDate ? `${retD}-${retM}-${retY}` : '';
+      const depMMDDYYYY = `${depM}/${depD}/${depY}`;
+      const retMMDDYYYY = effectiveReturnDate ? `${retM}/${retD}/${retY}` : '';
+      const depDotDate = `${depD}.${depM}.${depY}`;
+      const retDotDate = effectiveReturnDate ? `${retD}.${retM}.${retY}` : '';
+      const depYYMMDD = departureDate.replace(/-/g, '').slice(2);
+      const retYYMMDD = effectiveReturnDate ? effectiveReturnDate.replace(/-/g, '').slice(2) : '';
+
+      const isBiz = cabinClass === 'Executiva';
+      const isPrem = cabinClass === 'Econômica Premium';
+      const rawUrl = buildGoogleFlightsTfsUrl({
+        originIata: legOriginIata,
+        destIata: legDestIata,
+        departureDate,
+        returnDate: effectiveReturnDate,
+        tripType: googleTripType,
+        passengers,
+        cabinClass,
+        airlineCode: isMultiAirline ? undefined : carrierCode,
+      });
+
+      let officialUrl = knownOfficialUrl || rawUrl;
+      let hasDirectAirlineDeepLink = false;
+
+      if (!isMultiAirline) {
+        if (carrierCode === 'LA') {
+          officialUrl = `https://www.latamairlines.com/br/pt/oferta-voos?origin=${legOriginIata}&outbound=${departureDate}T00%3A00%3A00.000Z&destination=${legDestIata}${isRT && effectiveReturnDate ? `&inbound=${effectiveReturnDate}T00%3A00%3A00.000Z` : ''}&adt=${passengers}&chd=0&inf=0&trip=${isRT ? 'RT' : 'OW'}&cabin=${isBiz ? 'PremiumBusiness' : isPrem ? 'PremiumEconomy' : 'Economy'}&redemption=false&sort=RECOMMENDED`;
+          hasDirectAirlineDeepLink = true;
+        } else if (carrierCode === 'G3') {
+          officialUrl = `https://b2c.voegol.com.br/compra/busca-parceiros?pv=br&tipo=${isRT ? 'DF' : 'SO'}&de=${legOriginIata}&para=${legDestIata}&ida=${depDDMMYYYY}${isRT && retDDMMYYYY ? `&volta=${retDDMMYYYY}` : ''}&ADT=${passengers}&CHD=0&INF=0`;
+          hasDirectAirlineDeepLink = true;
+        } else if (carrierCode === 'AD') {
+          officialUrl = `https://www.voeazul.com.br/br/pt/home/selecao-voo?c[0].ds=${legOriginIata}&c[0].as=${legDestIata}&c[0].std=${encodeURIComponent(depMMDDYYYY)}${isRT && retMMDDYYYY ? `&c[1].ds=${legDestIata}&c[1].as=${legOriginIata}&c[1].std=${encodeURIComponent(retMMDDYYYY)}` : ''}&p[0].t=ADT&p[0].c=${passengers}&p[0].cp=false&f.dl=3&f.dr=3&cc=BRL`;
+          hasDirectAirlineDeepLink = true;
+        } else if (carrierCode === 'TP') {
+          officialUrl = `https://booking.flytap.com/booking/flights/deeplink?market=BR&language=pt&origin=${legOriginIata}&destination=${legDestIata}&depDate=${depDotDate}${isRT && retDotDate ? `&retDate=${retDotDate}` : ''}&adt=${passengers}&chd=0&inf=0&cabinClass=${isBiz ? 'C' : 'Y'}`;
+          hasDirectAirlineDeepLink = true;
+        } else if (carrierCode === 'H2') {
+          officialUrl = `https://www.skyairline.com/brasil/flujo-de-compra/busqueda-de-vuelos?origin=${legOriginIata}&destination=${legDestIata}&departureDate=${departureDate}${isRT && effectiveReturnDate ? `&returnDate=${effectiveReturnDate}` : ''}&adults=${passengers}`;
+          hasDirectAirlineDeepLink = true;
+        }
+      }
+
+      if (avoidThirdParty || !travelStore) {
+        return {
+          rawUrl,
+          officialUrl,
+          hasDirectAirlineDeepLink,
+          partnerSearchUrl: hasDirectAirlineDeepLink ? officialUrl : rawUrl,
+          sourceLabel: hasDirectAirlineDeepLink
+            ? 'Tarifa Real Ao Vivo · Seleção Direta na Cia'
+            : 'Tarifa Real Ao Vivo · Reserva Direta Google Voos',
+        };
+      }
+
+      const dom = travelStore.domain.toLowerCase();
+      let partnerBaseUrl = `https://www.kayak.com.br/flights/${legOriginIata}-${legDestIata}/${departureDate}${isRT && effectiveReturnDate ? `/${effectiveReturnDate}` : ''}/${isBiz ? 'business/' : isPrem ? 'premium/' : ''}${passengers}adults?sort=bestflight_a${!isMultiAirline ? `&fs=airlines=${carrierCode}${stopsCount === 0 ? ';stops=0' : ''}` : ''}`;
+      if (dom.includes('decolar')) {
+        partnerBaseUrl = `https://www.decolar.com/shop/flights/results/${isRT ? 'roundtrip' : 'oneway'}/${legOriginIata}/${legDestIata}/${departureDate}${isRT && effectiveReturnDate ? `/${effectiveReturnDate}` : ''}/${passengers}/0/0`;
+      } else if (dom.includes('skyscanner')) {
+        partnerBaseUrl = `https://www.skyscanner.com.br/transporte/passagens-aereas/${legOriginIata.toLowerCase()}/${legDestIata.toLowerCase()}/${depYYMMDD}/${isRT && retYYMMDD ? `${retYYMMDD}/` : ''}?adultsv2=${passengers}&cabinclass=${isBiz ? 'business' : isPrem ? 'premiumeconomy' : 'economy'}&rtn=${isRT ? '1' : '0'}${stopsCount === 0 ? '&preferdirects=true' : ''}`;
+      } else if (dom.includes('booking')) {
+        partnerBaseUrl = `https://flights.booking.com/flights/${legOriginIata}.AIRPORT-${legDestIata}.AIRPORT/?type=${isRT ? 'ROUNDTRIP' : 'ONEWAY'}&adults=${passengers}&cabinClass=${isBiz ? 'BUSINESS' : isPrem ? 'PREMIUM_ECONOMY' : 'ECONOMY'}&depart=${departureDate}${isRT && effectiveReturnDate ? `&return=${effectiveReturnDate}` : ''}`;
+      } else if (dom.includes('maxmilhas')) {
+        partnerBaseUrl = `https://www.maxmilhas.com.br/busca-passagens-aereas/${isRT ? 'RT' : 'OW'}/${legOriginIata}/${legDestIata}/${departureDate}${isRT && effectiveReturnDate ? `/${effectiveReturnDate}` : ''}/${passengers}/0/0/${isBiz ? 'EX' : 'EC'}`;
+      }
+
+      return {
+        rawUrl,
+        officialUrl,
+        hasDirectAirlineDeepLink,
+        partnerSearchUrl: deps.buildAffiliateUrl(partnerBaseUrl, travelStore),
+        sourceLabel: `Tarifa Real Ao Vivo · ${travelStore.name}`,
+      };
+    };
+
+    const mapSingleTicketOffer = (lf: ParsedLiveFlight, idx: number, hubTag?: Airport): FlightFareOffer => {
+      const {meta, airlineName, airlineAccent, stopLabel} = resolveAirlineDisplayMeta(lf, scope === 'national');
+      const urls = buildFlightItineraryUrls(origin.iata, destination.iata, lf.carrierCode, lf.isMultiAirline, meta?.officialUrl || '', lf.stops);
+      const matchedHubCode =
+        hubTag?.iata ||
+        lf.stopAirports.find((code) => BRAZILIAN_INTERNATIONAL_AIRPORTS.some((h) => h.iata === code.toUpperCase()));
+      const matchedHubObj = matchedHubCode
+        ? BRAZILIAN_INTERNATIONAL_AIRPORTS.find((h) => h.iata === matchedHubCode.toUpperCase())
+        : undefined;
+
+      return {
+        id: `live-${lf.carrierCode}-${origin.iata}-${destination.iata}-${idx}`,
+        airlineCode: lf.isMultiAirline ? 'MULTI' : lf.carrierCode,
+        airlineName,
+        airlineAccent,
+        flightNumber: lf.flightNumber,
+        aircraft: lf.aircraft,
+        isMultiAirline: lf.isMultiAirline,
+        departureTime: lf.departureTime,
+        arrivalTime: lf.arrivalTime,
+        durationMinutes: lf.durationMinutes || Math.round((distanceKm / 780) * 60) + 35,
+        stops: lf.stops,
+        stopLabel,
+        cabinClass,
+        baggageIncluded: meta?.baggage || (scope === 'national' ? '10kg mão + item pessoal' : 'Consulte franquia na tarifa'),
+        priceCash: lf.priceBrl,
+        taxIncluded: 0,
+        roundTripTotal: lf.priceBrl,
+        milesEstimate: Math.round(lf.priceBrl * (scope === 'national' ? 19 : 24)),
+        rawUrl: urls.rawUrl,
+        officialUrl: urls.officialUrl,
+        hasDirectAirlineDeepLink: urls.hasDirectAirlineDeepLink,
+        affiliatePartnerUrl: urls.partnerSearchUrl,
+        sourceLabel: matchedHubObj ? `Bilhete Único · Conexão em ${matchedHubObj.iata}` : urls.sourceLabel,
+        isLiveVerified: true,
+        connectionHubIata: matchedHubObj?.iata,
+        connectionHubCity: matchedHubObj?.city,
+        isSplitConnection: false,
+      };
+    };
+
+    const buildLegDetail = (lf: ParsedLiveFlight, legOrigin: Airport, legDest: Airport, isNationalLeg: boolean): FlightLegDetail => {
+      const {meta, airlineName, airlineAccent, stopLabel} = resolveAirlineDisplayMeta(lf, isNationalLeg);
+      const urls = buildFlightItineraryUrls(legOrigin.iata, legDest.iata, lf.carrierCode, lf.isMultiAirline, meta?.officialUrl || '', lf.stops);
+      return {
+        originIata: legOrigin.iata,
+        originCity: legOrigin.city,
+        destinationIata: legDest.iata,
+        destinationCity: legDest.city,
+        airlineCode: lf.isMultiAirline ? 'MULTI' : lf.carrierCode,
+        airlineName,
+        airlineAccent,
+        flightNumber: lf.flightNumber,
+        departureTime: lf.departureTime,
+        arrivalTime: lf.arrivalTime,
+        durationMinutes: lf.durationMinutes || Math.round((calcHaversineKm(legOrigin, legDest) / 780) * 60) + 35,
+        stops: lf.stops,
+        stopLabel,
+        priceBrl: lf.priceBrl,
+        rawUrl: urls.rawUrl,
+        officialUrl: urls.officialUrl,
+        hasDirectAirlineDeepLink: urls.hasDirectAirlineDeepLink,
+        affiliatePartnerUrl: urls.partnerSearchUrl,
+      };
+    };
+
+    const queryLeg = (fromIata: string, toIata: string) =>
+      fetchLiveGoogleFlights({
+        originIata: fromIata,
+        destIata: toIata,
+        departureDate,
+        returnDate: effectiveReturnDate,
+        tripType: googleTripType,
+        passengers,
+        cabinClass,
+        forceRefresh,
+      });
+
+    let primaryLiveData: LiveFlightsCachePayload | null = null;
+    let leg1Data: LiveFlightsCachePayload | null = null;
+    let leg2Data: LiveFlightsCachePayload | null = null;
+
+    if (needsConnectionHub && selectedHub) {
+      const [directSettled, leg1Settled, leg2Settled] = await Promise.allSettled([
+        queryLeg(origin.iata, destination.iata),
+        queryLeg(origin.iata, selectedHub.iata),
+        queryLeg(selectedHub.iata, destination.iata),
+      ]);
+      primaryLiveData = directSettled.status === 'fulfilled' ? directSettled.value : null;
+      leg1Data = leg1Settled.status === 'fulfilled' ? leg1Settled.value : null;
+      leg2Data = leg2Settled.status === 'fulfilled' ? leg2Settled.value : null;
+
+      if (!requestedHub && selectedHub.iata !== 'GRU' && (!leg1Data?.flights.length || !leg2Data?.flights.length)) {
+        const gruHub = BRAZILIAN_INTERNATIONAL_AIRPORTS.find((a) => a.iata === 'GRU');
+        if (gruHub && gruHub.iata !== origin.iata && gruHub.iata !== destination.iata) {
+          const [gruLeg1, gruLeg2] = await Promise.allSettled([
+            queryLeg(origin.iata, gruHub.iata),
+            queryLeg(gruHub.iata, destination.iata),
+          ]);
+          const g1 = gruLeg1.status === 'fulfilled' ? gruLeg1.value : null;
+          const g2 = gruLeg2.status === 'fulfilled' ? gruLeg2.value : null;
+          if (g1?.flights.length && g2?.flights.length) {
+            selectedHub = gruHub;
+            leg1Data = g1;
+            leg2Data = g2;
+          }
+        }
+      }
+
+      if (!primaryLiveData && (!leg1Data || !leg2Data)) {
+        const firstErr =
+          directSettled.status === 'rejected'
+            ? directSettled.reason
+            : leg1Settled.status === 'rejected'
+              ? leg1Settled.reason
+              : leg2Settled.status === 'rejected'
+                ? leg2Settled.reason
+                : new Error('Falha ao consultar tarifas ao vivo.');
+        res.status(502).json({
+          error: `Não foi possível carregar as tarifas reais agora (${firstErr instanceof Error ? firstErr.message : 'erro desconhecido'}). Tente novamente em alguns segundos.`,
+        });
+        return;
+      }
+    } else {
+      try {
+        primaryLiveData = await queryLeg(origin.iata, destination.iata);
+      } catch (err) {
+        res.status(502).json({
+          error: `Não foi possível carregar as tarifas reais agora (${err instanceof Error ? err.message : 'erro desconhecido'}). Tente novamente em alguns segundos.`,
+        });
+        return;
+      }
+    }
+
+    const offers: FlightFareOffer[] = [];
+    if (primaryLiveData?.flights.length) {
+      const mappedDirect = primaryLiveData.flights.map((lf, idx) => mapSingleTicketOffer(lf, idx, requestedHub));
+      offers.push(
+        ...(requestedHub
+          ? mappedDirect.filter((_, i) =>
+              primaryLiveData!.flights[i].stopAirports.some((code) => code.toUpperCase() === requestedHub.iata),
+            )
+          : mappedDirect),
+      );
+    }
+
+    if (needsConnectionHub && selectedHub && leg1Data?.flights.length && leg2Data?.flights.length) {
+      const pickTopDiverse = (flights: ParsedLiveFlight[], limit: number): ParsedLiveFlight[] => {
+        const sorted = [...flights].sort((a, b) => a.priceBrl - b.priceBrl);
+        const picked: ParsedLiveFlight[] = [];
+        const seenCarrier = new Set<string>();
+        for (const f of sorted) {
+          if (!seenCarrier.has(f.carrierCode)) {
+            picked.push(f);
+            seenCarrier.add(f.carrierCode);
+            if (picked.length >= limit) break;
+          }
+        }
+        for (const f of sorted) {
+          if (picked.length >= limit) break;
+          if (!picked.includes(f)) picked.push(f);
+        }
+        return picked;
+      };
+
+      const topLeg1 = pickTopDiverse(leg1Data.flights, 3);
+      const topLeg2 = pickTopDiverse(leg2Data.flights, 4);
+      const leg1IsNational = origin.isBrazilian && selectedHub.isBrazilian;
+      const leg2IsNational = selectedHub.isBrazilian && destination.isBrazilian;
+      const splitCandidates: FlightFareOffer[] = [];
+      let splitIdx = 0;
+
+      for (const f1 of topLeg1) {
+        for (const f2 of topLeg2) {
+          const d1 = buildLegDetail(f1, origin, selectedHub, leg1IsNational);
+          const d2 = buildLegDetail(f2, selectedHub, destination, leg2IsNational);
+          const combinedPrice = d1.priceBrl + d2.priceBrl;
+          const sameCarrier = d1.airlineCode === d2.airlineCode && d1.airlineCode !== 'MULTI';
+          splitCandidates.push({
+            id: `split-${origin.iata}-${selectedHub.iata}-${destination.iata}-${splitIdx++}`,
+            airlineCode: sameCarrier ? d1.airlineCode : 'CONEX',
+            airlineName: sameCarrier ? d1.airlineName : `${d1.airlineName} + ${d2.airlineName}`,
+            airlineAccent: sameCarrier ? d1.airlineAccent : '#D97706',
+            flightNumber: `${d1.flightNumber} + ${d2.flightNumber}`,
+            isMultiAirline: !sameCarrier,
+            departureTime: d1.departureTime,
+            arrivalTime: d2.arrivalTime,
+            durationMinutes: d1.durationMinutes + d2.durationMinutes + 150,
+            stops: d1.stops + d2.stops + 1,
+            stopLabel: `Conexão em ${selectedHub.iata} (${origin.iata} → ${selectedHub.iata} → ${destination.iata})`,
+            cabinClass,
+            baggageIncluded: '2 bilhetes separados · confira franquia por trecho',
+            priceCash: combinedPrice,
+            taxIncluded: 0,
+            roundTripTotal: combinedPrice,
+            milesEstimate: Math.round(combinedPrice * 22),
+            rawUrl: d2.rawUrl,
+            officialUrl: d2.officialUrl,
+            hasDirectAirlineDeepLink: d2.hasDirectAirlineDeepLink,
+            affiliatePartnerUrl: d2.affiliatePartnerUrl,
+            sourceLabel: `2 Trechos Reais · Conexão em ${selectedHub.iata}`,
+            isLiveVerified: true,
+            connectionHubIata: selectedHub.iata,
+            connectionHubCity: selectedHub.city,
+            isSplitConnection: true,
+            legs: [d1, d2],
+          });
+        }
+      }
+      splitCandidates.sort((a, b) => a.roundTripTotal - b.roundTripTotal);
+      offers.push(...splitCandidates.slice(0, requestedHub ? 8 : 5));
+    }
+
+    offers.sort((a, b) => a.roundTripTotal - b.roundTripTotal);
+    const totals = offers.map((o) => o.roundTripTotal);
+    const lowestPrice = totals[0] || 0;
+    const highestPrice = totals[totals.length - 1] || 0;
+    const avgPrice = totals.length > 0 ? Math.round(totals.reduce((s, v) => s + v, 0) / totals.length) : 0;
+
+    const historySource =
+      primaryLiveData?.historyPoints.length
+        ? primaryLiveData
+        : !destination.isBrazilian && leg2Data?.historyPoints.length
+          ? leg2Data
+          : !origin.isBrazilian && leg1Data?.historyPoints.length
+            ? leg1Data
+            : primaryLiveData || leg2Data || leg1Data;
+
+    const priceHistory: FlightPriceHistoryPoint[] = [];
+    if (historySource?.historyPoints.length) {
+      const recent = historySource.historyPoints.slice(-30);
+      const step = recent.length > 15 ? 2 : 1;
+      for (let i = 0; i < recent.length; i += step) {
+        const pt = recent[i];
+        priceHistory.push({
+          date: new Date(pt.timestampMs).toLocaleDateString('pt-BR', {day: '2-digit', month: 'short'}),
+          minPrice: pt.priceBrl,
+          avgPrice: historySource.typicalPriceHigh
+            ? Math.round((pt.priceBrl + historySource.typicalPriceHigh) / 2)
+            : pt.priceBrl,
+        });
+      }
+      if (lowestPrice > 0) {
+        const lastLabel = new Date(recent[recent.length - 1].timestampMs).toLocaleDateString('pt-BR', {
+          day: '2-digit',
+          month: 'short',
+        });
+        if (priceHistory[priceHistory.length - 1]?.date !== lastLabel) {
+          priceHistory.push({date: lastLabel, minPrice: lowestPrice, avgPrice: avgPrice || lowestPrice});
+        } else if (priceHistory.length > 0) {
+          priceHistory[priceHistory.length - 1].minPrice = lowestPrice;
+        }
+      }
+    } else if (lowestPrice > 0) {
+      priceHistory.push({
+        date: new Date().toLocaleDateString('pt-BR', {day: '2-digit', month: 'short'}),
+        minPrice: lowestPrice,
+        avgPrice: avgPrice || lowestPrice,
+      });
+    }
+
+    const result: FlightComparisonResult = {
+      scope,
+      origin,
+      destination,
+      connectionHub: selectedHub,
+      connectionMode: !needsConnectionHub ? 'direct_international' : requestedHub ? 'custom_hub' : 'auto_hub',
+      recommendedHubIata: selectedHub?.iata,
+      departureDate,
+      returnDate:
+        tripType === 'returnonly' ? departureDate : tripType === 'roundtrip' ? effectiveReturnDate : undefined,
+      tripType,
+      passengers,
+      cabinClass,
+      distanceKm,
+      lowestPrice,
+      avgPrice,
+      highestPrice,
+      typicalPriceLow: primaryLiveData?.typicalPriceLow,
+      typicalPriceHigh: primaryLiveData?.typicalPriceHigh,
+      bestAirlineName: offers[0]?.airlineName || '',
+      offers,
+      priceHistory,
+      isLiveData: true,
+      fetchedAt: (primaryLiveData || leg1Data || leg2Data)?.fetchedAt || new Date().toISOString(),
+      googleFlightsAllUrl,
+    };
+
+    res.json(result);
+  });
+
+  app.post('/api/flights/live-search', async (req, res) => {
+    if (!getGeminiClient()) {
+      res.status(503).json({
+        error:
+          'A pesquisa ao vivo nos sites oficiais das companhias aéreas requer GEMINI_API_KEY configurada no painel Settings > Secrets.',
+      });
+      return;
+    }
+
+    const body = req.body || {};
+    const scope: TravelScope = body.scope === 'international' ? 'international' : 'national';
+    const originCode = String(body.originIata || (scope === 'national' ? 'VIX' : 'GRU')).toUpperCase();
+    const destCode = String(body.destinationIata || (scope === 'national' ? 'GRU' : 'LIS')).toUpperCase();
+    const rawDepartureDate = String(body.departureDate || new Date(Date.now() + 21 * 86400000).toISOString().slice(0, 10));
+    const returnDate = body.returnDate ? String(body.returnDate) : '';
+    const tripType: 'roundtrip' | 'oneway' | 'returnonly' =
+      body.tripType === 'returnonly' ? 'returnonly' : body.tripType === 'oneway' ? 'oneway' : 'roundtrip';
+    const departureDate = tripType === 'returnonly' && returnDate ? returnDate : rawDepartureDate;
+    const passengers = Math.max(1, Math.min(9, Number(body.passengers) || 1));
+    const cabinClass = String(body.cabinClass || 'Econômica');
+
+    const {origin, destination} = resolveAirportPair(scope, originCode, destCode);
+    if (!origin || !destination) {
+      res.status(400).json({error: 'Aeroportos inválidos para pesquisa ao vivo.'});
+      return;
+    }
+
+    const intlAirport = !destination.isBrazilian ? destination : origin;
+    const relevantAirlines =
+      scope === 'national'
+        ? NATIONAL_AIRLINES
+        : INTERNATIONAL_AIRLINES.filter((al) => !al.regions || al.regions.includes(intlAirport.region));
+    const officialDomains = relevantAirlines.map((a) => a.domain).join(',');
+    const tripDesc =
+      tripType === 'roundtrip'
+        ? `Ida/volta ${departureDate} a ${returnDate || departureDate}`
+        : tripType === 'returnonly'
+          ? `Volta ${departureDate}`
+          : `Ida ${departureDate}`;
+
+    try {
+      // Ultra-compact prompt & short JSON keys; airlineName/stopLabel/sourceName resolved deterministically
+      const prompt =
+        `Tarifas reais BRL ${origin.iata}->${destination.iata}, ${tripDesc}, ${passengers}pax, ${cabinClass}. Max 6 voos.\n` +
+        `Apenas domínios oficiais (${officialDomains}) e Google Flights; zero OTAs.\n` +
+        `JSON:{"s":"resumo curto pt-BR","f":[{"ac":"LA","p":950,"st":0,"fn":"LA3210","u":"https://..."}]}`;
+
+      const result = await runGroundedJsonSearch<{
+        s?: string;
+        f?: Array<{ac?: string; p?: number; st?: number; fn?: string; u?: string}>;
+      }>({
+        cacheKey: buildNormalizedCacheKey(
+          'flight',
+          origin.iata,
+          destination.iata,
+          tripType,
+          departureDate,
+          returnDate,
+          passengers,
+          cabinClass,
+        ),
+        prompt,
+        ttlMs: 10 * 60_000,
+        maxOutputTokens: 1200,
+      });
+
+      const chunks = result?.groundingChunks || [];
+      const seenUrls = new Set<string>();
+      const groundingSources: FlightGroundingSource[] = [];
+
+      for (const ch of chunks) {
+        const uri = ch.web?.uri;
+        if (!uri || seenUrls.has(uri) || isThirdPartyOtaUrl(uri)) continue;
+        seenUrls.add(uri);
+        let domain = uri;
+        try {
+          domain = new URL(uri).hostname.replace(/^www\./, '');
+        } catch {
+          // keep uri
+        }
+        groundingSources.push({
+          title: ch.web?.title || domain,
+          url: uri,
+          domain,
+          isOfficialAirline: isOfficialAirlineUrl(uri),
+        });
+      }
+
+      const parsed = result?.parsed || {};
+      const fares = Array.isArray(parsed.f)
+        ? parsed.f
+            .filter((f) => Number(f.p) > 0 && (!f.u || !isThirdPartyOtaUrl(f.u)))
+            .map((f) => {
+              const code = String(f.ac || '').trim().toUpperCase() || 'CIA';
+              const airline = relevantAirlines.find((a) => a.code === code);
+              const stops = Math.max(0, Math.min(3, Math.round(Number(f.st) || 0)));
+              let sourceName = 'Site Oficial';
+              if (f.u) {
+                try {
+                  sourceName = new URL(f.u).hostname.replace(/^www\./, '');
+                } catch {
+                  // keep default
+                }
+              }
+              return {
+                airlineCode: code,
+                airlineName: airline?.name || code,
+                totalBrl: Math.round(Number(f.p)),
+                stops,
+                stopLabel: stops === 0 ? 'Voo direto' : stops === 1 ? '1 parada' : `${stops} paradas`,
+                flightNumber: f.fn ? String(f.fn).trim().slice(0, 20) : undefined,
+                officialUrl: f.u,
+                sourceName,
+              };
+            })
+        : [];
+
+      res.json({
+        summary:
+          parsed.s ||
+          `Pesquisa ao vivo concluída em ${groundingSources.length} fontes oficiais (terceiros filtrados).`,
+        fares,
+        groundingSources,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao consultar fontes oficiais de passagens.';
+      if (isGeminiAuthKeyError(err)) {
+        markGeminiKeyRejected();
+        res.status(403).json({
+          error: 'Chave GEMINI_API_KEY inválida ou sem permissão. Verifique em Settings > Secrets.',
+        });
+        return;
+      }
+      if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+        res.status(429).json({
+          error: 'Limite de consultas ao vivo atingido temporariamente. Tente novamente em instantes.',
+        });
+        return;
+      }
+      res.status(502).json({error: `Falha na pesquisa ao vivo nos sites das companhias: ${msg}`});
+    }
+  });
+
+  app.post('/api/flights/alert', async (req, res) => {
+    const state = deps.getState();
+    const body = req.body || {};
+    const originIata = String(body.originIata || 'GRU').toUpperCase();
+    const destinationIata = String(body.destinationIata || 'LIS').toUpperCase();
+    const airlineName = String(body.airlineName || 'Melhor Companhia');
+    const newPrice = Math.max(100, Number(body.price) || 1200);
+    const oldPrice = Math.max(newPrice + 50, Number(body.avgPrice) || Math.round(newPrice * 1.18));
+    const targetMaxPrice = Math.max(100, Number(body.targetMaxPrice) || newPrice);
+    const bookingUrl = String(body.bookingUrl || `https://www.google.com/travel/flights?q=${originIata}%20to%20${destinationIata}`);
+    const scopeLabel = body.scope === 'international' ? 'Voo Internacional' : 'Voo Nacional';
+
+    const originObj = ALL_AIRPORTS.find((a) => a.iata === originIata);
+    const destObj = ALL_AIRPORTS.find((a) => a.iata === destinationIata);
+    const routeTitle = `${scopeLabel}: ${originObj?.city || originIata} (${originIata}) → ${destObj?.city || destinationIata} (${destinationIata})`;
+    const discountPercent = Number((((oldPrice - newPrice) / oldPrice) * 100).toFixed(1));
+
+    const whatsappMessage = formatWhatsAppPromoMessage({
+      template: state.botConfig.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE,
+      productName: routeTitle,
+      storeName: airlineName,
+      oldPrice,
+      newPrice,
+      discountPercent,
+      affiliateUrl: bookingUrl,
+      groupName: state.botConfig.whatsappGroupName,
+    });
+
+    const alert: AlertNotification = {
+      id: `alert-flt-${Date.now()}`,
+      productId: `route-${originIata}-${destinationIata}`,
+      productName: routeTitle,
+      storeId: 'travel',
+      storeName: airlineName,
+      oldPrice,
+      newPrice,
+      discountPercent,
+      targetMaxPrice,
+      rawUrl: bookingUrl,
+      affiliateUrl: bookingUrl,
+      channels: ['whatsapp', 'push', 'dashboard'],
+      whatsappStatus: state.botConfig.autoDispatchWhatsApp ? 'dispatched' : 'manual_ready',
+      whatsappMessage,
+      createdAt: new Date().toISOString(),
+      read: false,
+      purchased: false,
+      savedAmount: 0,
+    };
+
+    if (state.botConfig.whatsappWebhookUrl.trim()) {
+      const sent = await deps.dispatchOptionalWebhook(state.botConfig.whatsappWebhookUrl, alert);
+      if (sent) alert.whatsappStatus = 'webhook_sent';
+    }
+
+    state.alerts = [alert, ...state.alerts].slice(0, 60);
+    deps.saveState(state);
+    deps.broadcast('alert:triggered', alert);
+    res.status(201).json(alert);
+  });
+}

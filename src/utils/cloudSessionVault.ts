@@ -81,12 +81,28 @@ export async function saveWhatsappSessionToCloud(
       return {ok: false, error: data.error || 'Backup da sessão WhatsApp inválido.'};
     }
 
+    let finalGroupJid = String(overrides?.groupJid ?? data.groupJid ?? '')
+      .trim()
+      .slice(0, 120);
+    let finalGroupName = String(overrides?.groupName ?? data.groupName ?? '')
+      .trim()
+      .slice(0, 120);
+    if (!finalGroupJid) {
+      const existingCloud = await readWhatsappSessionFromCloud().catch(() => null);
+      if (existingCloud?.groupJid) {
+        finalGroupJid = existingCloud.groupJid.trim().slice(0, 120);
+        if (!finalGroupName && existingCloud.groupName) {
+          finalGroupName = existingCloud.groupName.trim().slice(0, 120);
+        }
+      }
+    }
+
     const payload = {
       sessionBundle: bundle,
       connectedPhone: String(data.connectedPhone || '').trim().slice(0, 24),
       connectedName: String(data.connectedName || '').trim().slice(0, 100),
-      groupJid: String(overrides?.groupJid ?? data.groupJid ?? '').trim().slice(0, 120),
-      groupName: String(overrides?.groupName ?? data.groupName ?? '').trim().slice(0, 120),
+      groupJid: finalGroupJid,
+      groupName: finalGroupName,
       revision: Math.max(1, Math.min(1_000_000_000, Number(data.revision) || 1)),
       updatedByUid: uid,
       updatedAt: serverTimestamp(),
@@ -240,7 +256,7 @@ export async function saveMlSessionToCloud(
   }
 }
 
-export async function readMlSessionFromCloud(): Promise<CloudMlBackupRecord | null> {
+async function readMlSessionFromCloud(): Promise<CloudMlBackupRecord | null> {
   const uid = getVerifiedAdminUid();
   if (!uid) return null;
 
@@ -315,7 +331,7 @@ export async function clearMlSessionFromCloud(): Promise<void> {
   }
 }
 
-export function sanitizeGroupMirrorForCloud(
+function sanitizeGroupMirrorForCloud(
   raw?: Partial<WhatsappGroupMirrorConfig> | null,
 ): WhatsappGroupMirrorConfig {
   const seen = new Set<string>();
@@ -345,7 +361,7 @@ export function sanitizeGroupMirrorForCloud(
   };
 }
 
-export function sanitizeChannelMirrorForCloud(
+function sanitizeChannelMirrorForCloud(
   raw?: Partial<WhatsappChannelMirrorConfig> | null,
 ): WhatsappChannelMirrorConfig {
   const seen = new Set<string>();
@@ -572,16 +588,5 @@ export async function restoreWhatsappMirrorFromCloud(
       restored: false,
       error: err instanceof Error ? err.message : 'Erro ao restaurar espelho da nuvem.',
     };
-  }
-}
-
-export async function clearWhatsappMirrorFromCloud(): Promise<void> {
-  const uid = getVerifiedAdminUid();
-  if (!uid) return;
-  try {
-    await deleteDoc(doc(db, 'whatsappMirrorVault', 'primary'));
-    lastMirrorSavedSignature = null;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, MIRROR_VAULT_PATH);
   }
 }

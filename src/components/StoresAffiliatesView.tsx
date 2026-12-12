@@ -6,6 +6,7 @@ import {
   Link2,
   Plus,
   Save,
+  Star,
   Trash2,
   X,
 } from 'lucide-react';
@@ -223,6 +224,33 @@ export const StoresAffiliatesView: React.FC<StoresAffiliatesViewProps> = ({
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void onUpdateStore(store.id, {isFavorite: !store.isFavorite})}
+                      aria-pressed={Boolean(store.isFavorite)}
+                      aria-label={
+                        store.isFavorite
+                          ? `Remover ${store.name} das lojas favoritas`
+                          : `Marcar ${store.name} como loja favorita`
+                      }
+                      title={
+                        store.isFavorite
+                          ? 'Remover das lojas favoritas'
+                          : 'Marcar como loja favorita'
+                      }
+                      className={`min-h-[36px] px-2.5 rounded-lg text-xs font-semibold border inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                        store.isFavorite
+                          ? 'border-amber-300 dark:border-yellow-400/50 bg-amber-50 dark:bg-yellow-400/15 text-amber-700 dark:text-yellow-300'
+                          : 'border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400 hover:text-amber-600 dark:hover:text-yellow-400'
+                      }`}
+                    >
+                      <Star
+                        className={`w-3.5 h-3.5 ${
+                          store.isFavorite ? 'fill-amber-400 text-amber-500 dark:fill-yellow-400 dark:text-yellow-400' : ''
+                        }`}
+                      />
+                      <span>{store.isFavorite ? 'Favorita' : 'Favoritar'}</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => void onUpdateStore(store.id, {active: !store.active})}

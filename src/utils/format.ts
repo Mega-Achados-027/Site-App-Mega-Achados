@@ -7,13 +7,6 @@ export function formatBRL(value: number): string {
   });
 }
 
-export function formatCompactBRL(value: number): string {
-  if (value >= 1000) {
-    return `R$ ${(value / 1000).toFixed(1).replace('.', ',')}k`;
-  }
-  return formatBRL(value);
-}
-
 export function formatPercent(value: number): string {
   const sign = value > 0 ? '+' : '';
   return `${sign}${value.toFixed(1).replace('.', ',')}%`;

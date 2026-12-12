@@ -12,6 +12,7 @@ export interface StoreConfig {
   affiliateTemplate: string;
   defaultShipping: string;
   installmentsInfo: string;
+  isFavorite?: boolean;
   isCustom?: boolean;
 }
 

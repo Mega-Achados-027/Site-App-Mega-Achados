@@ -19,6 +19,7 @@ import {
   Search,
   Send,
   ShieldCheck,
+  Star,
   Store,
   Sun,
   Tag,
@@ -56,7 +57,7 @@ import {
 } from './utils/soundAlerts.ts';
 import {PWAInstallButton} from './components/PWAInstallButton.tsx';
 import {OfflineIndicator} from './components/OfflineIndicator.tsx';
-import {ProductImage} from './components/ProductImage.tsx';
+import {ProductImage, isValidImageUrl} from './components/ProductImage.tsx';
 import {PriceHistoryPanel} from './components/PriceHistoryPanel.tsx';
 import {QuickCompareView} from './components/QuickCompareView.tsx';
 import {StoresAffiliatesView} from './components/StoresAffiliatesView.tsx';
@@ -143,6 +144,8 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [priceRangeFilter, setPriceRangeFilter] = useState<RadarPriceRange>('all');
+  const [favoriteStoresOnly, setFavoriteStoresOnly] = useState(false);
+  const [showFavoriteStoresPicker, setShowFavoriteStoresPicker] = useState(false);
   const [showAddModal, setShowAddModal] = useState(false);
   const [shareTarget, setShareTarget] = useState<{
     product: MonitoredProduct;
@@ -274,9 +277,41 @@ export default function App() {
     return Array.from(set);
   }, [products]);
 
+  const favoriteStoreIds = useMemo(
+    () => new Set(stores.filter((s) => s.isFavorite).map((s) => s.id)),
+    [stores],
+  );
+
+  const matchesFavoriteStore = useCallback(
+    (product: MonitoredProduct): boolean => {
+      if (favoriteStoreIds.size === 0) return false;
+      if (product.bestStoreId && favoriteStoreIds.has(product.bestStoreId)) {
+        return true;
+      }
+      if (!product.bestStoreId) {
+        return product.offers.some((o) => o.inStock && favoriteStoreIds.has(o.storeId));
+      }
+      return false;
+    },
+    [favoriteStoreIds],
+  );
+
+  const favoriteStoresCountForFilter = useMemo(
+    () =>
+      products.filter(
+        (p) =>
+          (categoryFilter === 'all' || p.category === categoryFilter) &&
+          matchesRadarPriceRange(p, priceRangeFilter) &&
+          matchesFavoriteStore(p),
+      ).length,
+    [products, categoryFilter, priceRangeFilter, matchesFavoriteStore],
+  );
+
   const priceRangeCounts = useMemo(() => {
     const baseByCategory = products.filter(
-      (p) => categoryFilter === 'all' || p.category === categoryFilter,
+      (p) =>
+        (categoryFilter === 'all' || p.category === categoryFilter) &&
+        (!favoriteStoresOnly || matchesFavoriteStore(p)),
     );
     return {
       all: baseByCategory.length,
@@ -287,14 +322,15 @@ export default function App() {
       above_1000: baseByCategory.filter((p) => matchesRadarPriceRange(p, 'above_1000')).length,
       in_target: baseByCategory.filter((p) => matchesRadarPriceRange(p, 'in_target')).length,
     };
-  }, [products, categoryFilter]);
+  }, [products, categoryFilter, favoriteStoresOnly, matchesFavoriteStore]);
 
   const filteredProducts = useMemo(() => {
     const q = searchQuery.trim();
     const candidates = products.filter(
       (p) =>
         (categoryFilter === 'all' || p.category === categoryFilter) &&
-        matchesRadarPriceRange(p, priceRangeFilter),
+        matchesRadarPriceRange(p, priceRangeFilter) &&
+        (!favoriteStoresOnly || matchesFavoriteStore(p)),
     );
     if (!q) return candidates;
     return candidates
@@ -309,7 +345,14 @@ export default function App() {
       .filter((item) => item.evalRes.matches)
       .sort((a, b) => b.evalRes.score - a.evalRes.score)
       .map((item) => item.product);
-  }, [products, searchQuery, categoryFilter, priceRangeFilter]);
+  }, [
+    products,
+    searchQuery,
+    categoryFilter,
+    priceRangeFilter,
+    favoriteStoresOnly,
+    matchesFavoriteStore,
+  ]);
 
   const selectedProduct =
     filteredProducts.find((p) => p.id === selectedProductId) ||
@@ -1357,12 +1400,49 @@ export default function App() {
                           </select>
                         </div>
 
-                        {/* Quick Budget Filter Buttons */}
+                        {/* Quick Budget & Favorite Stores Filter Buttons */}
                         <div
                           role="group"
-                          aria-label="Atalhos de faixa de preço"
+                          aria-label="Filtros rápidos do radar"
                           className="flex flex-wrap items-center gap-1.5"
                         >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next = !favoriteStoresOnly;
+                              setFavoriteStoresOnly(next);
+                              if (next && favoriteStoreIds.size === 0) {
+                                setShowFavoriteStoresPicker(true);
+                              }
+                            }}
+                            aria-pressed={favoriteStoresOnly}
+                            className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors inline-flex items-center gap-1.5 ${
+                              favoriteStoresOnly
+                                ? 'bg-amber-500 dark:bg-yellow-400 text-white dark:text-zinc-950 border-amber-500 dark:border-yellow-400'
+                                : 'bg-white dark:bg-[#13141A] text-zinc-700 dark:text-zinc-200 border-zinc-200 dark:border-zinc-800 hover:border-amber-400 dark:hover:border-yellow-400/60'
+                            }`}
+                          >
+                            <Star
+                              className={`w-3 h-3 ${
+                                favoriteStoresOnly
+                                  ? 'fill-current'
+                                  : favoriteStoreIds.size > 0
+                                    ? 'fill-amber-400 text-amber-500 dark:fill-yellow-400 dark:text-yellow-400'
+                                    : ''
+                              }`}
+                            />
+                            <span>Lojas Favoritas</span>
+                            <span
+                              className={`font-mono-num text-[10px] ${
+                                favoriteStoresOnly
+                                  ? 'text-amber-50 dark:text-zinc-900 font-bold'
+                                  : 'text-zinc-400 dark:text-zinc-500'
+                              }`}
+                            >
+                              ({favoriteStoresCountForFilter})
+                            </span>
+                          </button>
+
                           {(
                             [
                               {id: 'all', label: 'Todos'},
@@ -1398,7 +1478,70 @@ export default function App() {
                               </button>
                             );
                           })}
+
+                          <button
+                            type="button"
+                            onClick={() => setShowFavoriteStoresPicker((prev) => !prev)}
+                            aria-expanded={showFavoriteStoresPicker}
+                            className="min-h-[30px] px-2.5 rounded-lg text-[11px] font-medium border border-dashed border-zinc-300 dark:border-zinc-700 text-zinc-600 dark:text-zinc-400 hover:border-amber-400 hover:text-amber-700 dark:hover:text-yellow-400 transition-colors inline-flex items-center gap-1"
+                          >
+                            <Star className="w-3 h-3" />
+                            <span>
+                              {showFavoriteStoresPicker
+                                ? 'Ocultar favoritas'
+                                : favoriteStoreIds.size > 0
+                                  ? `Favoritas (${favoriteStoreIds.size})`
+                                  : 'Escolher favoritas'}
+                            </span>
+                          </button>
                         </div>
+
+                        {showFavoriteStoresPicker && (
+                          <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#13141A] p-2.5 space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-semibold text-zinc-700 dark:text-zinc-300">
+                                Marcar lojas favoritas no Radar:
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setShowFavoriteStoresPicker(false)}
+                                className="text-[11px] text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                              >
+                                Fechar
+                              </button>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {stores
+                                .filter((s) => s.active)
+                                .map((store) => (
+                                  <button
+                                    key={store.id}
+                                    type="button"
+                                    onClick={() =>
+                                      void handleUpdateStore(store.id, {
+                                        isFavorite: !store.isFavorite,
+                                      })
+                                    }
+                                    aria-pressed={Boolean(store.isFavorite)}
+                                    className={`min-h-[28px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors inline-flex items-center gap-1 ${
+                                      store.isFavorite
+                                        ? 'border-amber-300 dark:border-yellow-400/50 bg-amber-50 dark:bg-yellow-400/15 text-amber-800 dark:text-yellow-300'
+                                        : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#0B0C10] text-zinc-600 dark:text-zinc-400 hover:border-amber-300'
+                                    }`}
+                                  >
+                                    <Star
+                                      className={`w-3 h-3 ${
+                                        store.isFavorite
+                                          ? 'fill-amber-400 text-amber-500 dark:fill-yellow-400 dark:text-yellow-400'
+                                          : ''
+                                      }`}
+                                    />
+                                    <span>{store.name}</span>
+                                  </button>
+                                ))}
+                            </div>
+                          </div>
+                        )}
                       </div>
 
                       <div className="flex items-center justify-between gap-2 text-xs text-zinc-500 dark:text-zinc-400">
@@ -1426,15 +1569,26 @@ export default function App() {
                         {filteredProducts.length === 0 ? (
                           <div className="p-8 text-center">
                             <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
-                              Nenhum produto encontrado para este filtro
+                              {favoriteStoresOnly && favoriteStoreIds.size === 0
+                                ? 'Nenhuma loja marcada como favorita ainda'
+                                : 'Nenhum produto encontrado para este filtro'}
                             </p>
+                            {favoriteStoresOnly && favoriteStoreIds.size === 0 && (
+                              <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                                Selecione suas lojas favoritas acima ou na aba Lojas &amp; Afiliados para filtrar o Radar.
+                              </p>
+                            )}
                             <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
-                              {(priceRangeFilter !== 'all' || categoryFilter !== 'all' || searchQuery.trim()) && (
+                              {(priceRangeFilter !== 'all' ||
+                                categoryFilter !== 'all' ||
+                                favoriteStoresOnly ||
+                                searchQuery.trim()) && (
                                 <button
                                   type="button"
                                   onClick={() => {
                                     setPriceRangeFilter('all');
                                     setCategoryFilter('all');
+                                    setFavoriteStoresOnly(false);
                                     setSearchQuery('');
                                   }}
                                   className="min-h-[38px] px-4 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 text-zinc-800 dark:text-zinc-200 text-xs font-semibold whitespace-nowrap"
@@ -1483,8 +1637,9 @@ export default function App() {
                                 }`}
                               >
                                 <ProductImage
-                                  src={prod.imageUrl}
+                                  src={isValidImageUrl(prod.imageUrl) ? prod.imageUrl : null}
                                   alt={prod.name}
+                                  verifyAccessibility
                                   className="w-16 h-16 rounded-xl border border-zinc-200 dark:border-zinc-800 shrink-0"
                                 />
                                 <div className="flex-1 min-w-0">
@@ -1509,8 +1664,14 @@ export default function App() {
                                     <span className="text-base font-bold font-mono-num text-amber-700 dark:text-yellow-400">
                                       {formatBRL(prod.bestPrice)}
                                     </span>
-                                    <span className="text-xs text-zinc-500 dark:text-zinc-400">
-                                      em {bestStore?.name || 'Loja'}
+                                    <span className="text-xs text-zinc-500 dark:text-zinc-400 inline-flex items-center gap-1">
+                                      <span>em {bestStore?.name || 'Loja'}</span>
+                                      {bestStore?.isFavorite && (
+                                        <Star
+                                          className="w-3 h-3 fill-amber-400 text-amber-500 dark:fill-yellow-400 dark:text-yellow-400"
+                                          aria-label="Loja favorita"
+                                        />
+                                      )}
                                     </span>
                                   </div>
 
@@ -1599,7 +1760,12 @@ export default function App() {
 
               {/* TAB 4: RELATÓRIOS MENSAIS DE ECONOMIA */}
               {activeTab === 'savings' && (
-                <SavingsReportView monthlySavings={monthlySavings} alerts={alerts} />
+                <SavingsReportView
+                  monthlySavings={monthlySavings}
+                  alerts={alerts}
+                  products={products}
+                  announcedDeals={announcedDeals}
+                />
               )}
 
               {/* TAB 5: MÚLTIPLAS LOJAS, LINKS DE AFILIADOS & MINI TUTORIAL */}

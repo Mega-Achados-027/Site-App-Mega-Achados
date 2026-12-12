@@ -1,4 +1,3 @@
-import {GoogleGenAI} from '@google/genai';
 import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
@@ -7,8 +6,51 @@ import path from 'path';
 import {fileURLToPath} from 'url';
 import {WebSocketServer, WebSocket} from 'ws';
 import {buildSignedAndroidApkForUrl} from './server-utils/apkSigner.ts';
+import {registerFlightsRoutes} from './server-utils/flightsRouter.ts';
+import {
+  buildNormalizedCacheKey,
+  getGeminiClient,
+  isGeminiAuthKeyError,
+  markGeminiKeyRejected,
+  runGroundedJsonSearch,
+} from './server-utils/geminiClient.ts';
+import {
+  extractHintTitleFromPromoMessage,
+  isBlockedOrUnwrappedCompetitorUrl,
+  isCompetitorInviteOrChannelUrl,
+  normalizeKnownAffiliatePath,
+  parseSafePublicHttpUrl,
+  stripCompetitorAffiliateParams,
+  stripCompetitorBrandingLines,
+  unwrapPromoShortlinkUrl,
+} from './server-utils/mirrorUrlUtils.ts';
+import {
+  attachEligibleLiveCouponToDeal as attachEligibleLiveCouponToDealBase,
+  buildValidStoreSearchUrl,
+  cleanProductTitleForStoreSearch,
+  createDefaultStores,
+  DEFAULT_ML_AFFILIATE_TAG,
+  evaluateCouponCompatibilityForProduct as evaluateCouponCompatibilityForProductBase,
+  extractBrandFromProductTitle,
+  getStoreCouponLandingUrl,
+  isCouponTextExpired,
+  isFakeProductUrl,
+  isStoreSearchUrl,
+  mapRetailerCategory,
+  matchConfiguredStore,
+  normalizeDealCategory,
+  parseMaxPurchaseValue,
+  parseMinPurchaseValue,
+  PROMOBIT_COUPON_ROUTES,
+  resolvePromobitStoreSlug,
+  VERIFIED_MONSTER_FLAVOR_CATALOG,
+} from './server-utils/storeCatalogData.ts';
+import {parseTelegramMigrationPayload} from './server-utils/telegramParser.ts';
+import {
+  decodeHtmlEntities,
+  stripHtmlTags,
+} from './server-utils/textJsonUtils.ts';
 import type {
-  Airport,
   AlertNotification,
   AnnouncedDeal,
   AppStateSnapshot,
@@ -18,23 +60,16 @@ import type {
   CustomerLinkCompareResult,
   CustomerPriceWatch,
   DealFeedMeta,
-  FlightComparisonResult,
-  FlightFareOffer,
-  FlightGroundingSource,
-  FlightLegDetail,
-  FlightPriceHistoryPoint,
   GroupForwardEntry,
   LinkCompareStoreOffer,
   LiveProductStoreSearchResult,
   MonitoredProduct,
   MonthlySavingsEntry,
-  ParsedTelegramRule,
   PricePoint,
   StoreConfig,
   StoreCoupon,
   StoreOffer,
   StoreProductCoupon,
-  TravelScope,
   WhatsappChannelMirrorConfig,
   WhatsappChannelMirrorSource,
   WhatsappGroupMirrorConfig,
@@ -43,12 +78,6 @@ import type {
   WhatsappMirrorLogEntry,
   WhatsappQueueStatus,
 } from './src/types.ts';
-import {
-  ALL_AIRPORTS,
-  BRAZILIAN_AIRPORTS,
-  BRAZILIAN_INTERNATIONAL_AIRPORTS,
-  INTERNATIONAL_DESTINATIONS,
-} from './src/data/airports.ts';
 import {
   buildAffiliateUrl as buildBaseAffiliateUrl,
   DEFAULT_WHATSAPP_TEMPLATE,
@@ -65,12 +94,10 @@ import {
   exportMlSessionBundle,
   generateMlAffiliateLinkWithSession,
   getCachedMlShortUrl,
-  getMlSessionCookieForMlHost,
   getMlSessionStatus,
   importMlSessionBundle,
   isMlSessionConnected,
   isOfficialMlShortUrl,
-  normalizeAndValidateMlProductUrl,
   parseMlSessionInput,
   saveMlSession,
   searchMlDirectProductsWithSession,
@@ -82,6 +109,8 @@ import {
   ensureWhatsappDirectConnected,
   exportWhatsappDirectSessionBundle,
   fetchSafeWhatsappImage,
+  formatBrasiliaTimestamp,
+  getWhatsappConnectionHealth,
   getWhatsappDirectStatus,
   gracefulShutdownWhatsappDirect,
   importWhatsappDirectSessionBundle,
@@ -98,6 +127,7 @@ import {
   setWhatsappDirectIncomingChannelMessageListener,
   setWhatsappDirectIncomingGroupMessageListener,
   setWhatsappDirectStatusListener,
+  setWhatsappFatalExitHandler,
   startWhatsappDirectConnection,
   subscribeWhatsappDirectChannels,
   type IncomingWhatsappChannelMessage,
@@ -341,523 +371,7 @@ function commitPeriodGreetingSent(periodKey: string | null): void {
   saveState(state);
 }
 
-const DEFAULT_ML_AFFILIATE_TAG =
-  'matt_word=mh20241004134402&matt_tool=88747486&forceInApp=true';
-
-function createDefaultStores(): StoreConfig[] {
-  return [
-    {
-      id: 'amazon',
-      name: 'Amazon BR',
-      domain: 'amazon.com.br',
-      active: true,
-      accentHex: '#D97706',
-      affiliateMode: 'query',
-      affiliateParam: 'tag',
-      affiliateTag: 'megaachados027-20',
-      affiliateTemplate: '{raw_url}?tag={id}',
-      defaultShipping: 'Frete Grátis Prime',
-      installmentsInfo: '10x sem juros',
-    },
-    {
-      id: 'mercadolivre',
-      name: 'Mercado Livre',
-      domain: 'mercadolivre.com.br',
-      active: true,
-      accentHex: '#FACC15',
-      affiliateMode: 'query',
-      affiliateParam: 'matt_word',
-      affiliateTag: DEFAULT_ML_AFFILIATE_TAG,
-      affiliateTemplate: '{raw_url}?{id}',
-      defaultShipping: 'Chega amanhã Full',
-      installmentsInfo: '12x sem juros',
-    },
-    {
-      id: 'kabum',
-      name: 'KaBuM!',
-      domain: 'kabum.com.br',
-      active: true,
-      accentHex: '#EA580C',
-      affiliateMode: 'template',
-      affiliateParam: 'awinaffid',
-      affiliateTag: '847291',
-      affiliateTemplate: 'https://www.awin1.com/cread.php?awinmid=17729&awinaffid={id}&ued={url}',
-      defaultShipping: 'Sedex R$ 19,90',
-      installmentsInfo: '10x sem juros',
-    },
-    {
-      id: 'magalu',
-      name: 'Magazine Luiza',
-      domain: 'magazineluiza.com.br',
-      active: true,
-      accentHex: '#2563EB',
-      affiliateMode: 'path_prefix',
-      affiliateParam: 'partner_id',
-      affiliateTag: 'megaachados027',
-      affiliateTemplate: 'https://www.magazinevoce.com.br/{id}/{path}',
-      defaultShipping: 'Retira Grátis Loja',
-      installmentsInfo: '10x sem juros',
-    },
-    {
-      id: 'shopee',
-      name: 'Shopee BR',
-      domain: 'shopee.com.br',
-      active: true,
-      accentHex: '#DC2626',
-      affiliateMode: 'query',
-      affiliateParam: 'af_siteid',
-      affiliateTag: '18392040027',
-      affiliateTemplate: '{raw_url}?af_siteid={id}&utm_medium=affiliates',
-      defaultShipping: 'Cupom Frete Grátis',
-      installmentsInfo: '6x sem juros',
-    },
-    {
-      id: 'casasbahia',
-      name: 'Casas Bahia',
-      domain: 'casasbahia.com.br',
-      active: true,
-      accentHex: '#1D4ED8',
-      affiliateMode: 'query',
-      affiliateParam: 'utm_source',
-      affiliateTag: 'megaachados027',
-      affiliateTemplate: '{raw_url}?utm_source={id}',
-      defaultShipping: 'Entrega Expressa R$ 24,90',
-      installmentsInfo: '12x no cartão',
-    },
-  ];
-}
-
-function buildValidStoreSearchUrl(store: StoreConfig, productNameOrSlug: string): string {
-  const cleanDomain = store.domain.toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '');
-  const cleanQuery = productNameOrSlug
-    .replace(/-/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  const q = cleanQuery || 'ofertas';
-  const slugQuery = q
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '');
-
-  if (cleanDomain.includes('amazon.')) {
-    return `https://www.amazon.com.br/s?k=${encodeURIComponent(q)}`;
-  }
-  if (cleanDomain.includes('mercadolivre.') || cleanDomain.includes('mercadolibre.')) {
-    return `https://lista.mercadolivre.com.br/${encodeURIComponent(slugQuery || q)}`;
-  }
-  if (cleanDomain.includes('kabum.')) {
-    return `https://www.kabum.com.br/busca/${encodeURIComponent(slugQuery || q)}`;
-  }
-  if (cleanDomain.includes('magazineluiza.') || cleanDomain.includes('magalu.')) {
-    return `https://www.magazineluiza.com.br/busca/${encodeURIComponent(q)}/`;
-  }
-  if (cleanDomain.includes('shopee.')) {
-    return `https://shopee.com.br/search?keyword=${encodeURIComponent(q)}`;
-  }
-  if (cleanDomain.includes('casasbahia.')) {
-    return `https://www.casasbahia.com.br/${encodeURIComponent(slugQuery || q)}/b`;
-  }
-  if (cleanDomain.includes('aliexpress.')) {
-    return `https://pt.aliexpress.com/w/wholesale-${encodeURIComponent(slugQuery || q)}.html`;
-  }
-  return `https://www.${cleanDomain}/busca?q=${encodeURIComponent(q)}`;
-}
-
-function isFakeProductUrl(url: string): boolean {
-  if (!url) return true;
-  if (
-    /337492810/i.test(url) ||
-    /\b(?:B09X1Y2Z3W|B07FMF7J8K|B07FMF3G2M|B08L5MN29P|B084G8K1R2|B084G9W2L5|B07V39K8M4|B0B8M9N1P3|B09K4L7M2N|B08H5J6K7L|B09M7P8Q9R|B07V48X7L9)\b/i.test(
-      url,
-    )
-  ) {
-    return true;
-  }
-  // Real KaBuM! product URLs always have a numeric product ID: /produto/123456
-  if (/kabum\.com\.br\/produto\/\d+/i.test(url)) return false;
-  // Real Magazine Luiza / Magazine Você product URLs always contain /p/<sku>
-  if (/(?:magazineluiza|magazinevoce)\.com\.br\/.+\/p\/[a-z0-9]{5,14}/i.test(url)) return false;
-  // Legacy synthetic URLs used /produto/<text-slug> on Amazon, Magalu, ML, Shopee, etc.
-  return /\/produto\/[^/]+/i.test(url);
-}
-
-function isStoreSearchUrl(rawUrl: string): boolean {
-  if (!rawUrl || typeof rawUrl !== 'string') return true;
-  try {
-    const parsed = new URL(rawUrl);
-    const host = parsed.hostname.toLowerCase();
-    const path = parsed.pathname.toLowerCase();
-
-    if (host.includes('amazon.')) {
-      if (/\/(?:dp|gp\/product|gp\/aw\/d|product)\/[a-z0-9]{10}/i.test(parsed.pathname)) {
-        return false;
-      }
-      return true;
-    }
-
-    if (host.includes('mercadolivre.') || host.includes('mercadolibre.')) {
-      if (host.startsWith('lista.') || path.startsWith('/jm/search') || path.startsWith('/social/')) {
-        return true;
-      }
-      if (/\/p\/mlb\d+/i.test(parsed.pathname) || /\/mlb-?\d{6,}/i.test(parsed.pathname)) {
-        return false;
-      }
-      return true;
-    }
-
-    if (host.includes('kabum.')) {
-      if (/\/produto\/\d+/i.test(parsed.pathname)) return false;
-      return true;
-    }
-
-    if (host.includes('magazineluiza.') || host.includes('magazinevoce.') || host.includes('magalu.')) {
-      if (path.includes('/busca/') || path.includes('/lapromotion/')) return true;
-      if (/\/p\/[a-z0-9]{5,14}(?:\/|$)/i.test(parsed.pathname)) return false;
-      return true;
-    }
-
-    if (host.includes('shopee.')) {
-      if (path.startsWith('/search') || parsed.searchParams.has('keyword')) return true;
-      if (/-i\.\d+\.\d+/i.test(parsed.pathname) || /\/product\/\d+\/\d+/i.test(parsed.pathname)) {
-        return false;
-      }
-      return true;
-    }
-
-    if (host.includes('casasbahia.')) {
-      if (/\/b\/?$/i.test(path) || path.startsWith('/busca/')) return true;
-      if (/\/p(?:\/|$)/i.test(path)) return false;
-      return true;
-    }
-
-    if (host.includes('aliexpress.')) {
-      if (path.startsWith('/w/wholesale-')) return true;
-      if (/\/item\/\d+\.html/i.test(path)) return false;
-      return true;
-    }
-
-    if (
-      path === '/' ||
-      path === '' ||
-      path.includes('/busca') ||
-      path.includes('/search') ||
-      parsed.searchParams.has('q') ||
-      parsed.searchParams.has('k') ||
-      parsed.searchParams.has('keyword')
-    ) {
-      return true;
-    }
-    return false;
-  } catch {
-    return true;
-  }
-}
-
-const CANONICAL_DEAL_CATEGORIES = new Set<string>([
-  'Hardware',
-  'Smartphones',
-  'Áudio',
-  'TV & Casa',
-  'Eletroportáteis',
-  'Monitores',
-  'Notebooks',
-  'Periféricos',
-  'Tablets',
-  'Games',
-  'Wearables',
-  'Beleza & Saúde',
-  'Ferramentas',
-  'Esporte & Lazer',
-  'Bebidas & Mercado',
-  'Eletrônicos',
-  'Ofertas',
-]);
-
-function mapRetailerCategory(rawCat: string, fallback = 'Eletrônicos'): string {
-  const safeFallback = CANONICAL_DEAL_CATEGORIES.has(fallback) ? fallback : 'Eletrônicos';
-  const trimmed = String(rawCat || '').trim();
-  if (CANONICAL_DEAL_CATEGORIES.has(trimmed)) {
-    return trimmed;
-  }
-
-  const lower = trimmed
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
-
-  // Check energy drinks & Monster flavors first so Monster Energy 473ml -> Bebidas & Mercado
-  if (
-    /\bmonster\b/.test(lower) ||
-    lower.includes('energetico') ||
-    lower.includes('energy drink') ||
-    lower.includes('mango loco') ||
-    lower.includes('pipeline punch') ||
-    lower.includes('pacific punch') ||
-    lower.includes('aussie lemonade') ||
-    lower.includes('dragon ice tea') ||
-    lower.includes('red bull') ||
-    lower.includes('bebida')
-  ) {
-    return 'Bebidas & Mercado';
-  }
-
-  // Check wearables before smartphones/accessories so "Smartwatch Samsung Galaxy Fit3" -> Wearables
-  if (
-    lower.includes('smartwatch') ||
-    lower.includes('smartband') ||
-    lower.includes('relogio inteligente') ||
-    lower.includes('galaxy fit') ||
-    lower.includes('galaxy watch') ||
-    lower.includes('apple watch') ||
-    lower.includes('amazfit') ||
-    lower.includes('mi band') ||
-    lower.includes('garmin') ||
-    /\bwatch\b/.test(lower)
-  ) {
-    return 'Wearables';
-  }
-
-  // Check tablets before smartphones so "Galaxy Tab S10 Lite" -> Tablets
-  if (
-    lower.includes('tablet') ||
-    lower.includes('ipad') ||
-    lower.includes('galaxy tab') ||
-    lower.includes('kindle') ||
-    lower.includes('e-reader')
-  ) {
-    return 'Tablets';
-  }
-
-  // Check games/consoles/controllers before peripherals so "Controle Sony Dualsense PS5" -> Games
-  if (
-    lower.includes('playstation') ||
-    /\bps[45]\b/.test(lower) ||
-    lower.includes('dualsense') ||
-    lower.includes('xbox') ||
-    lower.includes('nintendo') ||
-    lower.includes('switch') ||
-    lower.includes('joystick') ||
-    lower.includes('console') ||
-    lower.includes('controle sem fio') ||
-    /\bgames?\b/.test(lower)
-  ) {
-    return 'Games';
-  }
-
-  if (
-    lower.includes('celular') ||
-    lower.includes('smartphone') ||
-    lower.includes('iphone') ||
-    /\bgalaxy\s+[sazm]\d/.test(lower) ||
-    lower.includes('motorola') ||
-    lower.includes('moto g') ||
-    lower.includes('xiaomi') ||
-    lower.includes('redmi') ||
-    lower.includes('poco ') ||
-    lower.includes('realme')
-  ) {
-    return 'Smartphones';
-  }
-
-  if (
-    lower.includes('notebook') ||
-    lower.includes('laptop') ||
-    lower.includes('macbook') ||
-    lower.includes('ultrabook') ||
-    lower.includes('chromebook') ||
-    lower.includes('ideapad') ||
-    lower.includes('vivobook') ||
-    lower.includes('aspire') ||
-    lower.includes('inspiron')
-  ) {
-    return 'Notebooks';
-  }
-
-  if (lower.includes('monitor')) {
-    return 'Monitores';
-  }
-
-  if (
-    lower.includes('fone') ||
-    lower.includes('headset') ||
-    lower.includes('headphone') ||
-    lower.includes('earbud') ||
-    lower.includes('airpods') ||
-    lower.includes('buds') ||
-    lower.includes('soundcore') ||
-    lower.includes('soundbar') ||
-    lower.includes('caixa de som') ||
-    lower.includes('home theater') ||
-    lower.includes('speaker') ||
-    lower.includes('audio')
-  ) {
-    return 'Áudio';
-  }
-
-  if (
-    lower.includes('placa de video') ||
-    lower.includes('placa mae') ||
-    lower.includes('placa-mae') ||
-    /\brtx\b|\brx\s*\d{3,4}\b|\bgeforce\b|\bradeon\b/.test(lower) ||
-    lower.includes('ssd') ||
-    lower.includes('nvme') ||
-    lower.includes('hd externo') ||
-    lower.includes('hardware') ||
-    lower.includes('processador') ||
-    lower.includes('ryzen') ||
-    lower.includes('intel core') ||
-    lower.includes('memoria ram') ||
-    lower.includes('ddr4') ||
-    lower.includes('ddr5') ||
-    lower.includes('water cooler') ||
-    lower.includes('gabinete') ||
-    lower.includes('roteador')
-  ) {
-    return 'Hardware';
-  }
-
-  if (
-    lower.includes('teclado') ||
-    lower.includes('mouse') ||
-    lower.includes('webcam') ||
-    lower.includes('microfone') ||
-    lower.includes('cadeira gamer') ||
-    lower.includes('cadeira de escritorio') ||
-    lower.includes('impressora') ||
-    lower.includes('multifuncional') ||
-    lower.includes('ecotank') ||
-    lower.includes('perifer') ||
-    lower.includes('carregador') ||
-    lower.includes('power bank') ||
-    lower.includes('base de carregamento') ||
-    lower.includes('hub usb')
-  ) {
-    return 'Periféricos';
-  }
-
-  if (
-    lower.includes('smart tv') ||
-    /\btv\b/.test(lower) ||
-    lower.includes('televis') ||
-    lower.includes('projetor') ||
-    lower.includes('ar condicionado') ||
-    lower.includes('ar-condicionado') ||
-    lower.includes('climatizador') ||
-    lower.includes('colchao') ||
-    lower.includes('travesseiro') ||
-    lower.includes('casa') ||
-    lower.includes('jardim')
-  ) {
-    return 'TV & Casa';
-  }
-
-  if (
-    lower.includes('eletro') ||
-    lower.includes('cozinha') ||
-    lower.includes('cafe') ||
-    lower.includes('nespresso') ||
-    lower.includes('fryer') ||
-    lower.includes('fritadeira') ||
-    lower.includes('geladeira') ||
-    lower.includes('refrigerador') ||
-    lower.includes('lavadora') ||
-    lower.includes('maquina de lavar') ||
-    lower.includes('microondas') ||
-    lower.includes('micro-ondas') ||
-    lower.includes('fogao') ||
-    lower.includes('cooktop') ||
-    lower.includes('forno') ||
-    lower.includes('liquidificador') ||
-    lower.includes('batedeira') ||
-    lower.includes('mixer') ||
-    lower.includes('sanduicheira') ||
-    lower.includes('grill') ||
-    lower.includes('torradeira') ||
-    lower.includes('aspirador') ||
-    lower.includes('ventilador') ||
-    lower.includes('panela') ||
-    lower.includes('purificador') ||
-    lower.includes('ferro de passar')
-  ) {
-    return 'Eletroportáteis';
-  }
-
-  if (
-    lower.includes('furadeira') ||
-    lower.includes('parafusadeira') ||
-    lower.includes('esmerilhadeira') ||
-    lower.includes('serra') ||
-    lower.includes('ferramenta') ||
-    lower.includes('makita') ||
-    lower.includes('dewalt') ||
-    lower.includes('bosch')
-  ) {
-    return 'Ferramentas';
-  }
-
-  if (
-    lower.includes('perfume') ||
-    lower.includes('secador') ||
-    lower.includes('chapinha') ||
-    lower.includes('barbeador') ||
-    lower.includes('skincare') ||
-    lower.includes('shampoo') ||
-    lower.includes('whey') ||
-    lower.includes('creatina') ||
-    lower.includes('suplemento') ||
-    lower.includes('beleza') ||
-    lower.includes('saude')
-  ) {
-    return 'Beleza & Saúde';
-  }
-
-  if (
-    lower.includes('tenis') ||
-    lower.includes('bicicleta') ||
-    lower.includes('mochila') ||
-    lower.includes('mala') ||
-    lower.includes('academia') ||
-    lower.includes('camping') ||
-    lower.includes('esporte')
-  ) {
-    return 'Esporte & Lazer';
-  }
-
-  return safeFallback;
-}
-
-function normalizeDealCategory(
-  rawCategory: string | undefined,
-  productName?: string,
-  fallback = 'Eletrônicos',
-): string {
-  const cleanCat = String(rawCategory || '').trim();
-  if (CANONICAL_DEAL_CATEGORIES.has(cleanCat)) {
-    return cleanCat;
-  }
-  if (cleanCat.toLowerCase() === 'esporte') return 'Esporte & Lazer';
-  return mapRetailerCategory(`${cleanCat} ${productName || ''}`, fallback);
-}
-
-function decodeHtmlEntities(input: string): string {
-  return input
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&#(\d+);/g, (_m, code) => String.fromCharCode(Number(code)))
-    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => String.fromCharCode(parseInt(hex, 16)));
-}
-
-function stripHtmlTags(input: string): string {
-  return decodeHtmlEntities(input.replace(/<[^>]*>/g, ' '))
-    .replace(/\s+/g, ' ')
-    .trim();
-}
+// Store defaults, URL checks, category mapping, and HTML/text utilities are imported from server-utils/storeCatalogData.ts & textJsonUtils.ts.
 
 function generateProductHistory(
   productId: string,
@@ -991,68 +505,7 @@ const LEGACY_STATIC_DEMO_PRODUCT_IDS = new Set([
 ]);
 const MAX_AUTO_RADAR_PRODUCTS = 24;
 
-function extractBrandFromProductTitle(title: string, fallbackStoreName: string): string {
-  const knownBrands = [
-    'Apple',
-    'Samsung',
-    'Motorola',
-    'Xiaomi',
-    'LG',
-    'Sony',
-    'JBL',
-    'Philips',
-    'Philco',
-    'Mondial',
-    'Electrolux',
-    'Brastemp',
-    'Consul',
-    'Midea',
-    'Acer',
-    'Asus',
-    'Dell',
-    'Lenovo',
-    'HP',
-    'Logitech',
-    'Redragon',
-    'HyperX',
-    'Corsair',
-    'Kingston',
-    'AMD',
-    'Intel',
-    'NVIDIA',
-    'Nintendo',
-    'PlayStation',
-    'Xbox',
-    'Intelbras',
-    'Vonder',
-    'Tramontina',
-    'Oster',
-    'Arno',
-    'Britânia',
-    'Cadence',
-    'Nespresso',
-    'Wap',
-    'Stanley',
-    'Nike',
-    'Adidas',
-    'Puma',
-    'Bosch',
-    'Makita',
-    'DeWalt',
-  ];
-  const lower = title.toLowerCase();
-  for (const brand of knownBrands) {
-    if (lower.includes(brand.toLowerCase())) {
-      return brand;
-    }
-  }
-  const firstWord = title
-    .replace(/[^\p{L}\p{N}\s-]/gu, ' ')
-    .trim()
-    .split(/\s+/)
-    .find((w) => w.length >= 3 && !/^(kit|com|para|jogo|mini|novo|nova|super)$/i.test(w));
-  return firstWord || fallbackStoreName || 'Oferta';
-}
+// extractBrandFromProductTitle is imported from server-utils/storeCatalogData.ts.
 
 function buildMonitoredProductFromAnnouncedDeal(
   deal: AnnouncedDeal,
@@ -1617,67 +1070,7 @@ function normalizeProductFingerprint(title: string): string {
   return tokens.slice(0, 6).join('-');
 }
 
-function extractBalancedJson(source: string, startIndex = 0, expectedOpen?: '{' | '['): string | null {
-  let idx = startIndex;
-  while (idx < source.length) {
-    const ch = source[idx];
-    if (expectedOpen) {
-      if (ch === expectedOpen) break;
-    } else if (ch === '{' || ch === '[') {
-      break;
-    }
-    idx++;
-  }
-  if (idx >= source.length) return null;
-
-  const openChar = source[idx];
-  const closeChar = openChar === '{' ? '}' : ']';
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-
-  for (let i = idx; i < source.length; i++) {
-    const ch = source[i];
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === '\\') {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-
-    if (ch === '"') {
-      inString = true;
-    } else if (ch === openChar) {
-      depth++;
-    } else if (ch === closeChar) {
-      depth--;
-      if (depth === 0) {
-        return source.slice(idx, i + 1);
-      }
-    }
-  }
-  return null;
-}
-
-function parseFirstBalancedJsonObject<T>(rawText: string): T | null {
-  let cursor = 0;
-  while (cursor < rawText.length) {
-    const bracePos = rawText.indexOf('{', cursor);
-    if (bracePos === -1) return null;
-    const candidate = extractBalancedJson(rawText, bracePos, '{');
-    if (!candidate) return null;
-    try {
-      return JSON.parse(candidate) as T;
-    } catch {
-      cursor = bracePos + 1;
-    }
-  }
-  return null;
-}
+// extractBalancedJson & parseFirstBalancedJsonObject are imported from server-utils/textJsonUtils.ts.
 
 function loadState(): AppStateSnapshot {
   try {
@@ -2202,8 +1595,12 @@ const WHATSAPP_QUEUE_MAX_DELAY_SEC = 100;
 
 const whatsappGroupQueue: WhatsappQueuedGroupItem[] = [];
 const whatsappGroupQueueIds = new Set<string>();
+const whatsappDealAutoRetryCount = new Map<string, number>();
 let isWhatsappQueueWorkerRunning = false;
+let whatsappQueueWorkerStartedAtMs = 0;
+let whatsappQueueItemStartedAtMs = 0;
 let lastWhatsappQueueDispatchMs = 0;
+let lastPendingGroupRequeueMs = 0;
 
 let whatsappQueueStatus: WhatsappQueueStatus = {
   pendingCount: 0,
@@ -2725,13 +2122,106 @@ async function dispatchSingleDealToWhatsappGroup(
   return status === 'webhook_sent';
 }
 
+function requeuePendingGroupDealsOnReady(options?: {
+  forceResetRetries?: boolean;
+}): number {
+  if (!state.botConfig.enabled || !isWithinBotSchedule(state.botConfig)) return 0;
+  if (state.botConfig.autoForwardAllDealsToGroup === false) return 0;
+
+  const groupJid = String(state.botConfig.whatsappGroupJid || '').trim();
+  const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
+  const hasDirectQrReady = Boolean(groupJid) && (isWhatsappDirectConnected() || canAutoHealWhatsappDirect());
+  if (!hasDirectQrReady && !parsedWebhook) return 0;
+
+  if (options?.forceResetRetries) {
+    whatsappDealAutoRetryCount.clear();
+  }
+
+  const nowMs = Date.now();
+  const dealById = new Map<string, AnnouncedDeal>();
+  for (const d of state.announcedDeals) {
+    if (d.expiresAt && new Date(d.expiresAt).getTime() <= nowMs) continue;
+    dealById.set(d.id, d);
+  }
+  for (const trackedId of whatsappDealAutoRetryCount.keys()) {
+    if (!dealById.has(trackedId)) {
+      whatsappDealAutoRetryCount.delete(trackedId);
+    }
+  }
+
+  const mlConnected = isMlSessionConnected();
+  const entries = [...(Array.isArray(state.groupForwardLog) ? state.groupForwardLog : [])].reverse();
+  let requeuedCount = 0;
+
+  for (const entry of entries) {
+    if (entry.status !== 'ready_for_group') continue;
+    const deal = dealById.get(entry.dealId);
+    if (!deal || whatsappGroupQueueIds.has(deal.id)) continue;
+
+    if (
+      entry.lastAttemptDetail &&
+      /Sem permissão|HTTP 403|removido do grupo/i.test(entry.lastAttemptDetail)
+    ) {
+      continue;
+    }
+    if (
+      deal.storeId === 'mercadolivre' &&
+      !isOfficialMlShortUrl(deal.affiliateUrl) &&
+      !mlConnected
+    ) {
+      continue;
+    }
+
+    const retries = whatsappDealAutoRetryCount.get(deal.id) || 0;
+    if (retries >= 3) continue;
+
+    whatsappDealAutoRetryCount.set(deal.id, retries + 1);
+    whatsappGroupQueueIds.add(deal.id);
+    whatsappGroupQueue.push({
+      kind: 'deal',
+      queueKey: deal.id,
+      deal,
+      entryId: entry.id,
+    });
+    requeuedCount += 1;
+  }
+
+  if (requeuedCount > 0) {
+    whatsappQueueStatus = {
+      ...whatsappQueueStatus,
+      pendingCount: whatsappGroupQueue.length,
+    };
+    broadcastWhatsappQueueStatus();
+    void runWhatsappGroupQueueWorker();
+  }
+  return requeuedCount;
+}
+
+let consecutiveWhatsappQueueFailures = 0;
+
 async function runWhatsappGroupQueueWorker(): Promise<void> {
-  // Single-worker lock: never run two queues concurrently
-  if (isWhatsappQueueWorkerRunning) return;
+  // Single-worker lock with stale-lock recovery (> 4 min)
+  if (isWhatsappQueueWorkerRunning) {
+    if (
+      whatsappQueueWorkerStartedAtMs > 0 &&
+      Date.now() - whatsappQueueWorkerStartedAtMs > 240_000
+    ) {
+      console.warn(
+        `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Lock antigo detectado (>4min); reiniciando worker da fila e verificando saúde do socket.`,
+      );
+      isWhatsappQueueWorkerRunning = false;
+      whatsappQueueWorkerStartedAtMs = 0;
+      whatsappQueueItemStartedAtMs = 0;
+      void runWhatsappDirectHealthCheck({autoHeal: true, source: 'watchdog'});
+    } else {
+      return;
+    }
+  }
   if (whatsappGroupQueue.length === 0) return;
   if (!state.botConfig.enabled || !isWithinBotSchedule(state.botConfig)) return;
 
   isWhatsappQueueWorkerRunning = true;
+  whatsappQueueWorkerStartedAtMs = Date.now();
   whatsappQueueStatus = {
     ...whatsappQueueStatus,
     isProcessing: true,
@@ -2741,6 +2231,7 @@ async function runWhatsappGroupQueueWorker(): Promise<void> {
 
   try {
     while (whatsappGroupQueue.length > 0) {
+      whatsappQueueWorkerStartedAtMs = Date.now();
       if (!state.botConfig.enabled || !isWithinBotSchedule(state.botConfig)) {
         break;
       }
@@ -2780,6 +2271,8 @@ async function runWhatsappGroupQueueWorker(): Promise<void> {
       const item = whatsappGroupQueue.shift();
       if (!item) break;
       whatsappGroupQueueIds.delete(item.queueKey);
+      whatsappQueueItemStartedAtMs = Date.now();
+      whatsappQueueWorkerStartedAtMs = whatsappQueueItemStartedAtMs;
 
       const itemTitle = item.kind === 'deal' ? item.deal.productName : item.title;
 
@@ -2794,25 +2287,62 @@ async function runWhatsappGroupQueueWorker(): Promise<void> {
       broadcastWhatsappQueueStatus();
 
       try {
-        const sent =
+        const dispatchPromise =
           item.kind === 'deal'
-            ? await dispatchSingleDealToWhatsappGroup(item.deal, item.entryId)
-            : await dispatchMirroredPromoToWhatsappGroup({
+            ? dispatchSingleDealToWhatsappGroup(item.deal, item.entryId)
+            : dispatchMirroredPromoToWhatsappGroup({
                 mirrorEntryId: item.mirrorEntryId,
                 message: item.message,
                 imageBuffer: item.imageBuffer,
                 imageMimetype: item.imageMimetype,
               });
+        const sent = await Promise.race<boolean>([
+          dispatchPromise,
+          new Promise<boolean>((_, reject) =>
+            setTimeout(
+              () => reject(new Error('Tempo limite (75s) excedido no disparo do item')),
+              75_000,
+            ),
+          ),
+        ]);
         if (sent) {
+          consecutiveWhatsappQueueFailures = 0;
+          if (item.kind === 'deal') {
+            whatsappDealAutoRetryCount.delete(item.deal.id);
+          }
           lastWhatsappQueueDispatchMs = Date.now();
           whatsappQueueStatus = {
             ...whatsappQueueStatus,
             lastSentAt: new Date(lastWhatsappQueueDispatchMs).toISOString(),
             lastSentTitle: itemTitle,
           };
+        } else {
+          consecutiveWhatsappQueueFailures += 1;
+          console.warn(
+            `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Envio sem confirmação para "${itemTitle}" (falhas consecutivas na fila=${consecutiveWhatsappQueueFailures}).`,
+          );
+          if (consecutiveWhatsappQueueFailures >= 3) {
+            consecutiveWhatsappQueueFailures = 0;
+            console.warn(
+              `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] 3 falhas consecutivas na fila — executando verificação real de saúde e auto-recuperação do WhatsApp.`,
+            );
+            await runWhatsappDirectHealthCheck({autoHeal: true, source: 'watchdog'});
+          }
         }
       } catch (err) {
-        console.warn('[WhatsApp Queue] Falha ao disparar item da fila:', err);
+        consecutiveWhatsappQueueFailures += 1;
+        const errMsg = err instanceof Error ? err.message : String(err || 'erro desconhecido');
+        console.warn(
+          `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Falha #${consecutiveWhatsappQueueFailures} ao disparar "${itemTitle}": ${errMsg}`,
+        );
+        if (/Tempo limite|timeout|esgotado/i.test(errMsg)) {
+          recoverWhatsappDirectAfterSocketError('queue-dispatch-timeout', {force: true});
+        } else if (consecutiveWhatsappQueueFailures >= 3) {
+          consecutiveWhatsappQueueFailures = 0;
+          await runWhatsappDirectHealthCheck({autoHeal: true, source: 'watchdog'});
+        }
+      } finally {
+        whatsappQueueItemStartedAtMs = 0;
       }
 
       // If more deals remain in the queue (including any added by a 5-min scan while we were busy), wait a random 30-100s delay
@@ -2832,6 +2362,8 @@ async function runWhatsappGroupQueueWorker(): Promise<void> {
     }
   } finally {
     isWhatsappQueueWorkerRunning = false;
+    whatsappQueueWorkerStartedAtMs = 0;
+    whatsappQueueItemStartedAtMs = 0;
     whatsappQueueStatus = {
       ...whatsappQueueStatus,
       isProcessing: false,
@@ -2934,896 +2466,6 @@ const MIRROR_SITE_FOOTER = [
 const mirroredPromoDedupeMap = new Map<string, number>();
 const MIRROR_DEDUPE_TTL_MS = 6 * 60 * 60 * 1000;
 
-function isPrivateOrLocalHostname(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (
-    !lower ||
-    lower === 'localhost' ||
-    lower === '0.0.0.0' ||
-    lower === '::1' ||
-    lower.endsWith('.local') ||
-    lower.endsWith('.internal') ||
-    lower.endsWith('.localhost')
-  ) {
-    return true;
-  }
-  const ipv4Match = lower.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (ipv4Match) {
-    const parts = ipv4Match.slice(1).map(Number);
-    if (parts[0] === 10 || parts[0] === 127 || parts[0] === 0) return true;
-    if (parts[0] === 169 && parts[1] === 254) return true;
-    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
-    if (parts[0] === 192 && parts[1] === 168) return true;
-    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
-  }
-  if (
-    lower.includes(':') &&
-    (lower === '::1' ||
-      lower.startsWith('fc') ||
-      lower.startsWith('fd') ||
-      lower.startsWith('fe80') ||
-      lower.startsWith('::ffff:127.') ||
-      lower.startsWith('::ffff:10.') ||
-      lower.startsWith('::ffff:192.168.') ||
-      lower.startsWith('::ffff:169.254.'))
-  ) {
-    return true;
-  }
-  return false;
-}
-
-function parseSafePublicHttpUrl(raw: string): URL | null {
-  try {
-    const parsed = new URL(raw.trim());
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
-    if (parsed.username || parsed.password) return null;
-    if (isPrivateOrLocalHostname(parsed.hostname)) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-function normalizeMagazineVoceToMagalu(rawUrl: string): string {
-  try {
-    const parsed = new URL(rawUrl);
-    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
-    if (host === 'magazinevoce.com.br' || host.endsWith('.magazinevoce.com.br')) {
-      const segments = parsed.pathname.split('/').filter(Boolean);
-      // magazinevoce.com.br/{affiliateStoreSlug}/produto/... -> magazineluiza.com.br/produto/...
-      // Do NOT convert bare competitor storefront root (magazinevoce.com.br/{slug}) into homepage!
-      if (segments.length >= 2) {
-        const restPath = `/${segments.slice(1).join('/')}`;
-        return `https://www.magazineluiza.com.br${restPath}`;
-      }
-      return rawUrl;
-    }
-    return rawUrl;
-  } catch {
-    return rawUrl;
-  }
-}
-
-function canonicalizeShopeeProductUrl(rawUrl: string): string {
-  try {
-    const parsed = new URL(rawUrl);
-    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
-    if (
-      host === 's.shopee.com.br' ||
-      host === 'shp.ee' ||
-      host === 'shope.ee' ||
-      !host.includes('shopee.')
-    ) {
-      return rawUrl;
-    }
-    const cleanHost = host.endsWith('shopee.com.br') ? 'shopee.com.br' : host;
-    const opaanlpMatch = parsed.pathname.match(/^\/opaanlp\/(\d+)\/(\d+)(?:\/|$)/i);
-    if (opaanlpMatch) {
-      return `https://${cleanHost}/product/${opaanlpMatch[1]}/${opaanlpMatch[2]}`;
-    }
-    const productMatch = parsed.pathname.match(
-      /^\/(?:universal-link\/)?product\/(\d+)\/(\d+)(?:\/|$)/i,
-    );
-    if (productMatch) {
-      return `https://${cleanHost}/product/${productMatch[1]}/${productMatch[2]}`;
-    }
-    const slugItemMatch = parsed.pathname.match(
-      /^\/(?:universal-link\/)?([^/]+-i\.\d+\.\d+)(?:\/|$)/i,
-    );
-    if (slugItemMatch) {
-      return `https://${cleanHost}/${slugItemMatch[1]}`;
-    }
-    return rawUrl;
-  } catch {
-    return rawUrl;
-  }
-}
-
-function normalizeKnownAffiliatePath(rawUrl: string): string {
-  return canonicalizeShopeeProductUrl(normalizeMagazineVoceToMagalu(rawUrl));
-}
-
-const BLOCKED_COMPETITOR_OR_SHORTENER_HOSTS = new Set([
-  'meli.la',
-  'amzn.to',
-  'a.co',
-  'amzn.eu',
-  'amzn.asia',
-  's.shopee.com.br',
-  'shp.ee',
-  'shope.ee',
-  'mycollection.shop',
-  'collshp.com',
-  'divulgador.magalu.com',
-  'magalu.lu',
-  'magazinevoce.com.br',
-  'awin1.com',
-  'tidd.ly',
-  'lomadee.com',
-  'redir.lomadee.com',
-  'linksynergy.com',
-  'click.linksynergy.com',
-  'rakuten.com',
-  'admitad.com',
-  'bit.ly',
-  'tinyurl.com',
-  'cutt.ly',
-  'abre.ai',
-  'encurtador.com.br',
-  'is.gd',
-  'rb.gy',
-  'shre.ink',
-  'rebrand.ly',
-  'shorturl.at',
-  'oferta.vc',
-  'pelando.com.br',
-  'promobit.com.br',
-  'gatry.com',
-  'l.wl.co',
-  'lnkd.in',
-  't.co',
-  'ow.ly',
-  'goo.gl',
-]);
-
-function isBlockedOrUnwrappedCompetitorUrl(urlStr: string): boolean {
-  try {
-    const parsed = new URL(urlStr);
-    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
-    const pathLower = parsed.pathname.toLowerCase();
-
-    if (
-      BLOCKED_COMPETITOR_OR_SHORTENER_HOSTS.has(host) ||
-      host.endsWith('.magazinevoce.com.br') ||
-      host.endsWith('.mycollection.shop') ||
-      host.endsWith('.collshp.com')
-    ) {
-      return true;
-    }
-
-    // Mercado Livre competitor social storefronts, /sec/ shortlinks, and auth walls
-    if (host.includes('mercadolivre.') || host.includes('mercadolibre.')) {
-      if (
-        pathLower.startsWith('/social/') ||
-        pathLower === '/social' ||
-        pathLower.startsWith('/sec/') ||
-        pathLower.startsWith('/gz/account-verification') ||
-        pathLower.startsWith('/jms/') ||
-        pathLower.startsWith('/login')
-      ) {
-        return true;
-      }
-    }
-
-    // Amazon influencer storefronts, wishlists, sponsored click redirectors, signin/captcha walls
-    if (host.includes('amazon.')) {
-      if (
-        pathLower.startsWith('/shop/') ||
-        pathLower === '/shop' ||
-        pathLower.startsWith('/live/') ||
-        pathLower.startsWith('/hz/wishlist') ||
-        pathLower.startsWith('/gp/slredirect') ||
-        pathLower.startsWith('/sspa/click') ||
-        pathLower.startsWith('/ap/signin') ||
-        pathLower.startsWith('/errors/validatecaptcha')
-      ) {
-        return true;
-      }
-    }
-
-    // Shopee affiliate collections, unresolved universal-links, login/verify walls
-    if (host.includes('shopee.')) {
-      if (
-        pathLower.startsWith('/coll/') ||
-        pathLower.startsWith('/buyer/login') ||
-        pathLower.startsWith('/verify/') ||
-        pathLower.startsWith('/universal-link')
-      ) {
-        return true;
-      }
-    }
-
-    return false;
-  } catch {
-    return true;
-  }
-}
-
-function tryExtractMlProductFromRefParam(parsed: URL): string | null {
-  const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
-  if (!host.includes('mercadolivre.') && !host.includes('mercadolibre.') && host !== 'meli.la') {
-    return null;
-  }
-
-  // 1. Explicit catalog or item ID query params
-  const catalogId = (
-    parsed.searchParams.get('catalog_product_id') ||
-    parsed.searchParams.get('product_id') ||
-    ''
-  ).trim();
-  if (/^MLB\d{6,14}$/i.test(catalogId)) {
-    return `https://www.mercadolivre.com.br/p/${catalogId.toUpperCase()}`;
-  }
-
-  const itemId = (
-    parsed.searchParams.get('wid') ||
-    parsed.searchParams.get('item_id') ||
-    ''
-  ).trim();
-  const itemDigits = itemId.match(/^MLB-?(\d{7,14})$/i)?.[1];
-  if (itemDigits) {
-    return `https://produto.mercadolivre.com.br/MLB-${itemDigits}`;
-  }
-
-  const pdpFilters = parsed.searchParams.get('pdp_filters') || '';
-  const pdpItemDigits = pdpFilters.match(/item_id:MLB-?(\d{7,14})/i)?.[1];
-  if (pdpItemDigits) {
-    return `https://produto.mercadolivre.com.br/MLB-${pdpItemDigits}`;
-  }
-
-  // 2. Decode ?ref= (Mercado Livre /social/<user>?ref=... often embeds base64/JSON/URL target)
-  const rawRef = (parsed.searchParams.get('ref') || '').trim();
-  if (rawRef && rawRef.length >= 6 && rawRef.length <= 2048) {
-    const decodedCandidates: string[] = [];
-    try {
-      decodedCandidates.push(decodeURIComponent(rawRef));
-    } catch {
-      decodedCandidates.push(rawRef);
-    }
-    const baseCandidates = [...decodedCandidates];
-    for (const cand of baseCandidates) {
-      try {
-        const b64 = cand.replace(/-/g, '+').replace(/_/g, '/');
-        const pad = b64.length % 4 === 0 ? b64 : b64 + '='.repeat(4 - (b64.length % 4));
-        const buf = Buffer.from(pad, 'base64').toString('utf8');
-        if (buf && /[\x20-\x7E]{6,}/.test(buf)) {
-          decodedCandidates.push(buf);
-        }
-      } catch {
-        // Not base64
-      }
-    }
-
-    for (const text of decodedCandidates) {
-      const unescaped = text
-        .replace(/\\u002[fF]/g, '/')
-        .replace(/\\\//g, '/')
-        .replace(/\\u0026/g, '&');
-      const directUrlMatch = unescaped.match(
-        /https?:\/\/(?:www\.|produto\.)?mercadolivre\.com\.br\/[^"'\s<>\\]*(?:\/p\/MLB\d+|\/MLB-?\d+)[^"'\s<>\\]*/i,
-      );
-      if (directUrlMatch?.[0]) {
-        const clean = normalizeAndValidateMlProductUrl(directUrlMatch[0]);
-        if (clean) return clean;
-      }
-      const jsonCatalog = unescaped.match(
-        /"(?:catalog_product_id|product_id)"\s*:\s*"(MLB\d{6,14})"/i,
-      );
-      if (jsonCatalog?.[1]) {
-        return `https://www.mercadolivre.com.br/p/${jsonCatalog[1].toUpperCase()}`;
-      }
-      const jsonItem = unescaped.match(
-        /"(?:item_id|wid|id)"\s*:\s*"(MLB-?\d{7,14})"/i,
-      );
-      if (jsonItem?.[1]) {
-        const digits = jsonItem[1].replace(/^MLB-?/i, '');
-        return `https://produto.mercadolivre.com.br/MLB-${digits}`;
-      }
-    }
-  }
-
-  return null;
-}
-
-function extractEmbeddedRedirectTarget(parsed: URL): string | null {
-  const mlFromRef = tryExtractMlProductFromRefParam(parsed);
-  if (mlFromRef && mlFromRef !== parsed.toString()) {
-    return mlFromRef;
-  }
-
-  const redirectParams = [
-    'ued',
-    'url',
-    'u',
-    'redirect',
-    'redirect_url',
-    'target',
-    'dest',
-    'destination',
-    'link',
-    'to',
-    'next',
-    'redir',
-    'murl',
-    'ulp',
-    'go',
-    'origin_link',
-  ];
-
-  for (const key of redirectParams) {
-    const val = parsed.searchParams.get(key);
-    if (!val) continue;
-    let decoded = val.trim();
-    for (let i = 0; i < 2; i++) {
-      try {
-        const nextDecoded = decodeURIComponent(decoded).trim();
-        if (nextDecoded === decoded) break;
-        decoded = nextDecoded;
-      } catch {
-        break;
-      }
-    }
-    if (!decoded) continue;
-
-    let candidate: string | null = null;
-    if (/^https?:\/\//i.test(decoded)) {
-      candidate = decoded;
-    } else if (decoded.startsWith('/') && !decoded.startsWith('//')) {
-      // Relative target (e.g. Amazon /gp/slredirect?url=%2Fdp%2FB0... or Shopee /buyer/login?next=%2Fproduct%2F...)
-      try {
-        candidate = new URL(decoded, parsed.origin).toString();
-      } catch {
-        candidate = null;
-      }
-    }
-
-    if (candidate && candidate !== parsed.toString() && parseSafePublicHttpUrl(candidate)) {
-      const normalized = normalizeKnownAffiliatePath(candidate);
-      if (normalized !== parsed.toString()) {
-        return normalized;
-      }
-    }
-  }
-  return null;
-}
-
-const HINT_TITLE_STOPWORDS = new Set([
-  'para',
-  'com',
-  'sem',
-  'por',
-  'que',
-  'dos',
-  'das',
-  'nos',
-  'nas',
-  'uma',
-  'uns',
-  'umas',
-  'mais',
-  'menos',
-  'novo',
-  'nova',
-  'original',
-  'oficial',
-  'oferta',
-  'promo',
-  'promocao',
-  'desconto',
-  'cupom',
-  'frete',
-  'gratis',
-  'link',
-  'produto',
-  'mercado',
-  'livre',
-  'amazon',
-  'shopee',
-  'magalu',
-  'esperando',
-  'chegar',
-  'aproveite',
-  'corre',
-]);
-
-function tokenizeHintTitle(text?: string): string[] {
-  if (!text) return [];
-  const norm = text
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9\s]/g, ' ');
-  const tokens = norm
-    .split(/\s+/)
-    .filter((t) => t.length >= 2 && !HINT_TITLE_STOPWORDS.has(t));
-  return Array.from(new Set(tokens));
-}
-
-function extractDirectMlProductFromSocialHtmlForMirror(
-  html: string,
-  sourceUrl: string,
-  hintTitle?: string,
-): string | null {
-  const unescaped = html
-    .replace(/\\u002[fF]/g, '/')
-    .replace(/\\\//g, '/')
-    .replace(/\\u0026/g, '&')
-    .replace(/&amp;/g, '&');
-
-  type MlHtmlCandidate = {
-    url: string;
-    id: string;
-    context: string;
-    firstIndex: number;
-  };
-
-  const candidatesById = new Map<string, MlHtmlCandidate>();
-
-  const registerCandidate = (rawUrl: string, matchIndex: number) => {
-    const cleaned = normalizeAndValidateMlProductUrl(rawUrl);
-    if (!cleaned) return;
-    try {
-      const u = new URL(cleaned);
-      u.search = '';
-      u.hash = '';
-      const canonical = u.toString();
-      const idMatch = canonical.match(/(?:\/p\/|\/)(MLB-?\d{6,14})/i);
-      if (!idMatch?.[1]) return;
-      const id = idMatch[1].replace(/-/g, '').toUpperCase();
-      if (candidatesById.has(id)) return;
-      const start = Math.max(0, matchIndex - 380);
-      const end = Math.min(unescaped.length, matchIndex + rawUrl.length + 380);
-      candidatesById.set(id, {
-        url: canonical,
-        id,
-        context: unescaped.slice(start, end),
-        firstIndex: matchIndex,
-      });
-    } catch {
-      // Ignore malformed candidate
-    }
-  };
-
-  const urlRegex =
-    /https?:\/\/(?:www\.|produto\.)?mercadolivre\.com\.br\/[^"'\s<>\\]*(?:\/p\/MLB\d{6,14}|\/MLB-?\d{7,14})[^"'\s<>\\]*/gi;
-  let m: RegExpExecArray | null;
-  while ((m = urlRegex.exec(unescaped)) !== null) {
-    registerCandidate(m[0], m.index);
-    if (candidatesById.size >= 40) break;
-  }
-
-  // Also check structured JSON catalog_product_id if no full URLs were found for it
-  if (candidatesById.size < 20) {
-    const catRegex = /"catalog_product_id"\s*:\s*"(MLB\d{6,14})"/gi;
-    while ((m = catRegex.exec(unescaped)) !== null) {
-      registerCandidate(`https://www.mercadolivre.com.br/p/${m[1].toUpperCase()}`, m.index);
-      if (candidatesById.size >= 40) break;
-    }
-  }
-
-  const candidates = Array.from(candidatesById.values());
-  if (candidates.length === 0) return null;
-
-  let isSecOrRefUrl = false;
-  try {
-    const parsedSource = new URL(sourceUrl);
-    const pLower = parsedSource.pathname.toLowerCase();
-    isSecOrRefUrl =
-      parsedSource.hostname.toLowerCase() === 'meli.la' ||
-      pLower.startsWith('/sec/') ||
-      parsedSource.searchParams.has('ref');
-  } catch {
-    isSecOrRefUrl = false;
-  }
-
-  const hintTokens = tokenizeHintTitle(hintTitle);
-
-  const scoreCandidate = (cand: MlHtmlCandidate): {hits: number; ratio: number} => {
-    if (hintTokens.length === 0) return {hits: 0, ratio: 0};
-    const haystack = `${cand.url} ${cand.context}`
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/[^a-z0-9]+/g, ' ');
-    let hits = 0;
-    for (const tok of hintTokens) {
-      if (haystack.includes(tok)) hits++;
-    }
-    return {hits, ratio: hits / hintTokens.length};
-  };
-
-  if (candidates.length === 1) {
-    if (isSecOrRefUrl) {
-      return candidates[0].url;
-    }
-    if (hintTokens.length > 0) {
-      const {hits} = scoreCandidate(candidates[0]);
-      if (hits >= 1) return candidates[0].url;
-      return null;
-    }
-    return null;
-  }
-
-  // Multiple product cards on a /social/<user> page: require strong hintTitle match so we NEVER pick an unrelated product
-  if (hintTokens.length === 0) {
-    return null;
-  }
-
-  const scored = candidates
-    .map((cand) => ({cand, ...scoreCandidate(cand)}))
-    .sort((a, b) => b.hits - a.hits || b.ratio - a.ratio || a.cand.firstIndex - b.cand.firstIndex);
-
-  const best = scored[0];
-  const second = scored[1];
-  const minHitsRequired = Math.min(2, hintTokens.length);
-  if (
-    best &&
-    best.hits >= minHitsRequired &&
-    best.ratio >= 0.4 &&
-    (!second || best.hits > second.hits || best.ratio >= 0.65)
-  ) {
-    return best.cand.url;
-  }
-
-  return null;
-}
-
-function stripCompetitorAffiliateParams(rawUrl: string, store: StoreConfig): string {
-  const normalized = normalizeKnownAffiliatePath(rawUrl);
-  try {
-    const parsed = new URL(normalized);
-    const host = parsed.hostname.toLowerCase();
-
-    // Canonicalize Amazon product URLs cleanly (/dp/ASIN, /gp/product/ASIN, /gp/aw/d/ASIN, /exec/obidos/ASIN/ASIN)
-    if (host.includes('amazon.')) {
-      const asinMatch = parsed.pathname.match(
-        /\/(?:dp|gp\/product|gp\/aw\/d|product|exec\/obidos\/ASIN)\/([A-Z0-9]{10})(?:[\/?#]|$)/i,
-      );
-      if (asinMatch?.[1]) {
-        const canonicalHost = host.includes('amazon.com.br') ? 'www.amazon.com.br' : parsed.hostname;
-        return `https://${canonicalHost}/dp/${asinMatch[1].toUpperCase()}`;
-      }
-      // Non-ASIN Amazon page: strip embedded /ref=... from pathname
-      parsed.pathname = parsed.pathname.replace(/\/ref=[^/]+/gi, '') || '/';
-    }
-
-    // Canonicalize Shopee product URLs cleanly (remove all huge gads_t_sig / ad tracking params!)
-    if (host.includes('shopee.')) {
-      const shopeeCanonical = canonicalizeShopeeProductUrl(parsed.toString());
-      if (shopeeCanonical !== parsed.toString()) {
-        return shopeeCanonical;
-      }
-      const isProductPath =
-        /-i\.\d+\.\d+/i.test(parsed.pathname) || /\/product\/\d+\/\d+/i.test(parsed.pathname);
-      if (isProductPath) {
-        parsed.search = '';
-        parsed.hash = '';
-        return parsed.toString();
-      }
-    }
-
-    // Canonicalize direct Mercado Livre product URLs cleanly (strip ALL query params & hash)
-    if (host.includes('mercadolivre.') || host.includes('mercadolibre.')) {
-      if (/\/p\/MLB\d+/i.test(parsed.pathname) || /\/MLB-?\d+/i.test(parsed.pathname)) {
-        parsed.search = '';
-        parsed.hash = '';
-        return parsed.toString();
-      }
-    }
-
-    const paramsToStrip = [
-      'tag',
-      'ascsubtag',
-      'asc_contentid',
-      'asc_campaign',
-      'asc_refurl',
-      'linkCode',
-      'linkId',
-      'camp',
-      'creative',
-      'creativeASIN',
-      'ref',
-      'ref_',
-      'qid',
-      'sr',
-      'sprefix',
-      'crid',
-      'spLa',
-      'dib',
-      'dib_tag',
-      'social_share',
-      'starsLeft',
-      'skipTwisterOG',
-      'pf_rd_p',
-      'pf_rd_r',
-      'pf_rd_s',
-      'pf_rd_t',
-      'pf_rd_i',
-      'pf_rd_m',
-      'pd_rd_r',
-      'pd_rd_w',
-      'pd_rd_wg',
-      'pd_rd_i',
-      'matt_word',
-      'matt_tool',
-      'matt_source',
-      'matt_campaign',
-      'matt_campaign_id',
-      'matt_ad_group_id',
-      'matt_match_type',
-      'matt_network',
-      'matt_device',
-      'matt_creative',
-      'matt_keyword',
-      'matt_ad_position',
-      'matt_ad_type',
-      'matt_merchant_id',
-      'matt_product_id',
-      'matt_product_partition_id',
-      'matt_target_id',
-      'forceInApp',
-      'reco_item_pos',
-      'reco_backend',
-      'reco_backend_type',
-      'reco_client',
-      'reco_id',
-      'c_id',
-      'c_uid',
-      'polycard_client',
-      'tracking_id',
-      'deal_print_id',
-      'promotion_type',
-      'is_advertising',
-      'ad_domain',
-      'ad_position',
-      'ad_click_id',
-      'af_siteid',
-      'af_sub_siteid',
-      'af_click_lookback',
-      'gads_t_sig',
-      'uls_trackid',
-      'sp_atk',
-      'xptdk',
-      'mmp_pid',
-      'aff_short_key',
-      'smtt',
-      'evcode',
-      'publish_id',
-      'deep_and_web',
-      'exp_group',
-      'origin_link',
-      'is_from_login',
-      'redir',
-      '__mobile__',
-      'sub_id',
-      'sub_id1',
-      'sub_id2',
-      'sub_id3',
-      'utm_source',
-      'utm_medium',
-      'utm_campaign',
-      'utm_content',
-      'utm_term',
-      'partner_id',
-      'seller_id',
-      'awc',
-      'awinmid',
-      'awinaffid',
-      'gclid',
-      'fbclid',
-      'smid',
-    ];
-    for (const p of paramsToStrip) {
-      parsed.searchParams.delete(p);
-    }
-    // Also remove any dynamic tracking prefixes (matt_*, pf_rd_*, pd_rd_*, utm_*, asc_*)
-    for (const key of Array.from(parsed.searchParams.keys())) {
-      const k = key.toLowerCase();
-      if (
-        k.startsWith('matt_') ||
-        k.startsWith('pf_rd_') ||
-        k.startsWith('pd_rd_') ||
-        k.startsWith('utm_') ||
-        k.startsWith('asc_') ||
-        k.startsWith('reco_')
-      ) {
-        parsed.searchParams.delete(key);
-      }
-    }
-    if (store.affiliateParam) {
-      parsed.searchParams.delete(store.affiliateParam);
-    }
-    if (host.includes('mercadolivre.') || host.includes('mercadolibre.')) {
-      parsed.hash = '';
-    }
-    return parsed.toString();
-  } catch {
-    return normalized;
-  }
-}
-
-async function unwrapPromoShortlinkUrl(rawUrl: string, hintTitle?: string): Promise<string> {
-  const initialParsed = parseSafePublicHttpUrl(rawUrl);
-  if (!initialParsed) return rawUrl;
-
-  // Immediate check for embedded redirect params (Awin ued=, Shopee ?next=, ML ?ref=, etc.)
-  const embedded = extractEmbeddedRedirectTarget(initialParsed);
-  let currentUrl = normalizeKnownAffiliatePath(embedded || initialParsed.toString());
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 9_000);
-
-  try {
-    for (let hop = 0; hop < 8; hop++) {
-      const parsed = parseSafePublicHttpUrl(currentUrl);
-      if (!parsed) break;
-
-      const innerEmbedded = extractEmbeddedRedirectTarget(parsed);
-      if (innerEmbedded && innerEmbedded !== currentUrl) {
-        currentUrl = normalizeKnownAffiliatePath(innerEmbedded);
-        continue;
-      }
-
-      const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
-      const pathLower = parsed.pathname.toLowerCase();
-      // Already landed on a direct canonical store product page? Stop hopping!
-      const isDirectAmazon =
-        host.includes('amazon.') &&
-        /\/(?:dp|gp\/product|gp\/aw\/d|exec\/obidos\/ASIN)\/[A-Z0-9]{10}/i.test(parsed.pathname);
-      const isDirectMl =
-        (host === 'mercadolivre.com.br' || host === 'produto.mercadolivre.com.br') &&
-        !pathLower.startsWith('/social/') &&
-        (/\/p\/MLB\d+/i.test(parsed.pathname) || /\/MLB-?\d+/i.test(parsed.pathname));
-      const isDirectKabum = host.includes('kabum.com.br') && /\/produto\/\d+/i.test(parsed.pathname);
-      const isDirectMagalu =
-        host.includes('magazineluiza.com.br') && /\/p\/[a-z0-9]+/i.test(parsed.pathname);
-      const isDirectShopee =
-        host.includes('shopee.') &&
-        host !== 's.shopee.com.br' &&
-        !pathLower.startsWith('/universal-link') &&
-        (/-i\.\d+\.\d+/i.test(parsed.pathname) || /\/product\/\d+\/\d+/i.test(parsed.pathname));
-      if (isDirectAmazon || isDirectMl || isDirectKabum || isDirectMagalu || isDirectShopee) {
-        return currentUrl;
-      }
-
-      const headers: Record<string, string> = {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'pt-BR,pt;q=0.9',
-      };
-
-      // Only send ML session cookie to official Mercado Livre hosts (helps unwrap /social/ and /sec/ past datacenter walls)
-      const mlAuth = getMlSessionCookieForMlHost(parsed.hostname);
-      if (mlAuth) {
-        headers.Cookie = mlAuth.cookie;
-        headers['User-Agent'] = mlAuth.userAgent;
-      }
-
-      const resp = await fetch(currentUrl, {
-        method: 'GET',
-        redirect: 'manual',
-        signal: controller.signal,
-        headers,
-      });
-
-      const location = resp.headers.get('location');
-      if (location && resp.status >= 300 && resp.status < 400) {
-        const nextUrl = location.startsWith('http')
-          ? location
-          : new URL(location, currentUrl).toString();
-        if (!parseSafePublicHttpUrl(nextUrl)) break;
-        currentUrl = normalizeKnownAffiliatePath(nextUrl);
-        continue;
-      }
-
-      // Inspect HTML for JS/meta-refresh/embedded product redirects (meli.la, mercadolivre.com/sec, /social/, magalu.lu, divulgador.magalu, s.shopee, tidd.ly, bit.ly)
-      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
-      if (resp.ok && contentType.includes('text/html')) {
-        const isMlSocialOrSec =
-          (host.includes('mercadolivre.') || host === 'meli.la') &&
-          (pathLower.startsWith('/social/') || pathLower.startsWith('/sec/') || host === 'meli.la');
-        const maxHtmlBytes = isMlSocialOrSec ? 500_000 : 120_000;
-        const html = (await resp.text()).slice(0, maxHtmlBytes);
-
-        const metaRefresh = html.match(
-          /<meta[^>]+http-equiv=["']?refresh["']?[^>]+content=["'][^"']*url=([^"'\s>]+)/i,
-        );
-        const jsRedirect = html.match(
-          /(?:window\.location(?:\.href|\.replace)?|location\.replace)\s*(?:=|\()\s*["'](https?:\/\/[^"']+)["']/i,
-        );
-
-        // Mercado Livre /sec/ and /social/ HTML product extraction (strictly avoids picking unrelated storefront cards)
-        const mlEmbeddedProduct =
-          host.includes('mercadolivre.') || host === 'meli.la'
-            ? extractDirectMlProductFromSocialHtmlForMirror(html, currentUrl, hintTitle)
-            : null;
-
-        // Shopee shortlink HTML fallback (unescaped product link in JS/JSON)
-        let shopeeEmbeddedProduct: string | null = null;
-        if (!mlEmbeddedProduct && (host.includes('shopee.') || host === 'shp.ee' || host === 'shope.ee')) {
-          const unescapedHtml = html
-            .replace(/\\u002[fF]/g, '/')
-            .replace(/\\\//g, '/')
-            .replace(/&amp;/g, '&');
-          const shopeeMatch = unescapedHtml.match(
-            /https?:\/\/(?:www\.)?shopee\.com\.br\/(?:(?:universal-link\/)?(?:product\/\d+\/\d+|[^"'\s<>\\]+-i\.\d+\.\d+)|opaanlp\/\d+\/\d+)/i,
-          );
-          if (shopeeMatch?.[0]) {
-            shopeeEmbeddedProduct = canonicalizeShopeeProductUrl(shopeeMatch[0]);
-          }
-        }
-
-        // Amazon shortlink HTML fallback (only direct /dp/ASIN)
-        let amazonEmbeddedProduct: string | null = null;
-        if (!mlEmbeddedProduct && (host.includes('amazon.') || host === 'amzn.to' || host === 'a.co')) {
-          const amzMatch = html.match(
-            /https?:\/\/(?:www\.)?amazon\.com(?:\.br)?\/[^"'\s<>\\]*\/(?:dp|gp\/product)\/[A-Z0-9]{10}/i,
-          );
-          if (amzMatch?.[0]) {
-            amazonEmbeddedProduct = amzMatch[0];
-          }
-        }
-
-        const canonicalTag = html.match(
-          /<link[^>]+rel=["']canonical["'][^>]+href=["'](https?:\/\/[^"']+)["']/i,
-        );
-        const rawCanonical = canonicalTag?.[1]
-          ? canonicalTag[1].replace(/&amp;/g, '&').trim()
-          : '';
-        // CRITICAL: Never accept a canonical tag that points to a blocked competitor storefront/shortlink (e.g. /social/gabriellize420)
-        const safeCanonical =
-          rawCanonical && !isBlockedOrUnwrappedCompetitorUrl(rawCanonical) ? rawCanonical : '';
-
-        const nextCandidate = (
-          metaRefresh?.[1] ||
-          jsRedirect?.[1] ||
-          mlEmbeddedProduct ||
-          shopeeEmbeddedProduct ||
-          amazonEmbeddedProduct ||
-          safeCanonical ||
-          ''
-        )
-          .replace(/&amp;/g, '&')
-          .trim();
-
-        if (
-          nextCandidate &&
-          nextCandidate !== currentUrl &&
-          parseSafePublicHttpUrl(nextCandidate)
-        ) {
-          currentUrl = normalizeKnownAffiliatePath(nextCandidate);
-          if (mlEmbeddedProduct || shopeeEmbeddedProduct || amazonEmbeddedProduct) {
-            return currentUrl;
-          }
-          if (safeCanonical && nextCandidate === safeCanonical) {
-            return currentUrl;
-          }
-          continue;
-        }
-      }
-
-      break;
-    }
-  } catch {
-    // Return best URL resolved so far
-  } finally {
-    clearTimeout(timer);
-  }
-
-  return normalizeKnownAffiliatePath(currentUrl);
-}
-
 async function convertSinglePromoUrlToUserAffiliate(
   rawUrl: string,
   hintTitle?: string,
@@ -3900,186 +2542,6 @@ async function convertSinglePromoUrlToUserAffiliate(
   };
 }
 
-function isCompetitorInviteOrChannelUrl(urlStr: string): boolean {
-  try {
-    const parsed = new URL(urlStr);
-    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
-    if (host === 'chat.whatsapp.com') return true;
-    if (host === 'whatsapp.com' && parsed.pathname.toLowerCase().startsWith('/channel/')) return true;
-    if (host === 't.me' || host === 'telegram.me') return true;
-    if (
-      host === 'instagram.com' ||
-      host === 'tiktok.com' ||
-      host === 'linktr.ee' ||
-      host === 'bio.link' ||
-      host === 'beacons.ai' ||
-      host === 'youtube.com' ||
-      host === 'youtu.be' ||
-      host === 'x.com' ||
-      host === 'twitter.com'
-    ) {
-      return true;
-    }
-    if (host === 'wa.me') {
-      const ownDigits = String(state.botConfig.whatsappPhone || '').replace(/\D/g, '');
-      const linkDigits = parsed.pathname.replace(/\D/g, '');
-      if (!ownDigits || !linkDigits || !linkDigits.endsWith(ownDigits.slice(-8))) {
-        return true;
-      }
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-const GENERIC_SOURCE_NAME_WORDS = new Set([
-  'grupo',
-  'canal',
-  'ofertas',
-  'oferta',
-  'promocoes',
-  'promocao',
-  'promos',
-  'promo',
-  'descontos',
-  'desconto',
-  'achados',
-  'achadinhos',
-  'cupons',
-  'cupom',
-  'brasil',
-  'oficial',
-  'vip',
-  'gratis',
-  'melhores',
-  'diarias',
-  'loja',
-  'lojas',
-  'mega',
-  'tech',
-  'gamer',
-  'para',
-  'com',
-]);
-
-function normalizeTextForBrandCheck(input: string): string {
-  return input
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
-}
-
-function stripCompetitorBrandingLines(text: string, sourceName?: string): string {
-  const sourceKeywords = sourceName
-    ? normalizeTextForBrandCheck(sourceName)
-        .replace(/[^a-z0-9\s]+/g, ' ')
-        .split(/\s+/)
-        .filter((w) => w.length >= 4 && !GENERIC_SOURCE_NAME_WORDS.has(w))
-    : [];
-
-  const isProtectedOfferLine = (line: string): boolean => {
-    const trimmed = line.trim();
-    if (!trimmed) return false;
-    // Never remove lines that carry the product link, price, or coupon code
-    if (/https?:\/\//i.test(trimmed)) return true;
-    if (/\b(?:r\$|de:\s*~?\d|por:\s*\*?\d|cupom|c[óo]digo)\b/i.test(trimmed)) return true;
-    return false;
-  };
-
-  const isCompetitorPropagandaLine = (line: string): boolean => {
-    const trimmed = line.trim();
-    if (!trimmed || isProtectedOfferLine(trimmed)) return false;
-
-    const norm = normalizeTextForBrandCheck(trimmed);
-
-    // 1. Mentions any distinctive word from the source competitor group/channel name
-    if (sourceKeywords.length > 0 && !norm.includes('mega achados') && !norm.includes('027')) {
-      for (const kw of sourceKeywords) {
-        if (new RegExp(`\\b${kw}\\b`, 'i').test(norm)) {
-          return true;
-        }
-      }
-    }
-
-    // 2. Social handles (@canal, @loja, @fulano)
-    if (/(?:^|\s)@[a-z0-9._]{3,30}\b/i.test(trimmed)) {
-      return true;
-    }
-
-    // 3. Explicit competitor slogans, group/channel shoutouts, follow prompts, credits
-    if (
-      /\b(so\s+traz\s+promo|trazendo\s+promo|traz\s+as\s+melhores|so\s+aqui\s+no|siga\s+(?:o|a|nosso|nossa|a\s+gente)|segue\s+(?:o|a|la|nosso)|entre\s+(?:no|na|em)\s+(?:nosso|nossa|grupo|canal)|acesse\s+(?:nosso|o)\s+(?:grupo|canal|site)|participe\s+(?:do|da)\s+(?:grupo|canal)|link\s+na\s+bio|mais\s+(?:ofertas|promos|promocoes)\s+(?:no|na|em)|compartilhe\s+(?:nosso|o)\s+(?:grupo|canal)|convide\s+seus\s+amigos|creditos?:|postado\s+por|enviado\s+por|achados\s+do\s+|promos?\s+do\s+|ofertas\s+do\s+|canal\s+do\s+|grupo\s+do\s+|garimpo\s+do\s+|o\s+branquinho)\b/i.test(
-        norm,
-      )
-    ) {
-      return true;
-    }
-
-    // 4. Orphan invite/social label left behind after stripping competitor URL
-    if (
-      /^(?:👉|👇|📲|🔥|🚨|💬|📢|⚡|✅)?\s*(?:entre|acesse|participe|link|nosso\s+grupo|nosso\s+canal|grupo\s+vip|canal\s+vip|instagram|telegram|tiktok|youtube)\b[^a-z0-9]*$/i.test(
-        norm,
-      ) ||
-      /^(?:👉|👇|📲|🔥|🚨)?\s*(?:entre|acesse|participe|link)\s+(?:no|do|nosso)\s+(?:grupo|canal)\b/i.test(
-        norm,
-      )
-    ) {
-      return true;
-    }
-
-    return false;
-  };
-
-  let lines = text.split('\n').filter((line) => !isCompetitorPropagandaLine(line));
-
-  // 5. Inspect leading hype-only banner line (e.g. ALL CAPS shoutout before the real product title)
-  const firstNonEmptyIdx = lines.findIndex((l) => l.trim().length > 0);
-  if (firstNonEmptyIdx !== -1) {
-    const firstLine = lines[firstNonEmptyIdx].trim();
-    const remainingNonEmpty = lines
-      .slice(firstNonEmptyIdx + 1)
-      .filter((l) => l.trim().length > 0);
-    // Only consider stripping the first line if there are still >= 2 meaningful lines after it (e.g. product title + price/link)
-    if (remainingNonEmpty.length >= 2 && !isProtectedOfferLine(firstLine)) {
-      const normFirst = normalizeTextForBrandCheck(firstLine);
-      const lettersOnly = firstLine.replace(/[^a-zA-ZÀ-ÿ]/g, '');
-      const upperRatio =
-        lettersOnly.length >= 8
-          ? firstLine.replace(/[^A-ZÀ-Ý]/g, '').length / lettersOnly.length
-          : 0;
-      const looksLikeCompetitorHypeIntro =
-        /\b(promo\s+boa|so\s+traz|corre|olha\s+isso|olha\s+o\s+que|chegou\s+promo|bom\s+dia|boa\s+tarde|boa\s+noite|galera|pessoal|meu\s+povo|familia|aproveita\s+que|correee|bugou\s+tudo)\b/i.test(
-          normFirst,
-        ) &&
-        !/\b(gb|tb|ram|ssd|hz|w|v|pol|cm|mm|kg|ml|ddr\d|am\d|rtx|gtx|ryzen|intel|core|iphone|samsung|xiaomi|lg|sony|jbl|philips|mondial|arno|electrolux|brastemp|consul|placa|monitor|notebook|celular|tv|fone|teclado|mouse|cadeira|mesa|tenis|air\s*fryer)\b/i.test(
-          normFirst,
-        );
-      if (looksLikeCompetitorHypeIntro || (upperRatio >= 0.85 && firstLine.length <= 65 && /\b(promo|oferta|corre|chama|avisa|traz)\b/i.test(normFirst))) {
-        lines.splice(firstNonEmptyIdx, 1);
-      }
-    }
-  }
-
-  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
-}
-
-function extractHintTitleFromPromoMessage(rawText: string): string {
-  const candidateLines = rawText
-    .split('\n')
-    .map((line) => line.replace(/https?:\/\/\S+/gi, '').replace(/[*_~`]/g, '').trim())
-    .filter((line) => {
-      if (line.length < 4) return false;
-      if (/^(?:de|por)\s*:?\s*r\$/i.test(line)) return false;
-      if (/^r\$\s*\d/i.test(line)) return false;
-      if (/\b(?:cupom|c[óo]digo|link\s+do\s+produto|no\s+mercado\s+livre|na\s+amazon|na\s+shopee|clique\s+aqui|compre\s+aqui)\b/i.test(line)) {
-        return false;
-      }
-      return /[a-zA-ZÀ-ÿ]{3,}/.test(line);
-    });
-  return candidateLines.slice(0, 2).join(' ').slice(0, 180);
-}
-
 async function convertGroupPromoMessageWithAffiliates(
   rawText: string,
   options?: {
@@ -4115,7 +2577,7 @@ async function convertGroupPromoMessageWithAffiliates(
 
   await Promise.all(
     uniqueUrls.slice(0, 8).map(async (urlStr) => {
-      if (isCompetitorInviteOrChannelUrl(urlStr)) {
+      if (isCompetitorInviteOrChannelUrl(urlStr, state.botConfig.whatsappPhone)) {
         if (replaceCompetitorInvites) {
           replacements.set(urlStr, ownInviteUrl || '');
         }
@@ -5480,241 +3942,7 @@ interface PromobitOfferEntry {
   categorySlug?: string | null;
 }
 
-const PROMOBIT_COUPON_ROUTES: Array<{path: string; category: string; keywords: string[]}> = [
-  {path: '/', category: 'Destaques', keywords: []},
-  {
-    path: '/promocoes/smartphones-tablets-e-telefones/',
-    category: 'Smartphones',
-    keywords: ['celular', 'smartphone', 'samsung', 'galaxy', 'iphone', 'motorola', 'xiaomi', 'redmi', 'poco', 'tablet'],
-  },
-  {
-    path: '/promocoes/informatica/',
-    category: 'Hardware',
-    keywords: ['ryzen', 'intel', 'placa', 'rtx', 'rx', 'ssd', 'nvme', 'memoria', 'ram', 'monitor', 'pc', 'gamer', 'impressora', 'notebook'],
-  },
-  {
-    path: '/promocoes/tv/s/',
-    category: 'TV & Casa',
-    keywords: ['tv', 'smart tv', 'oled', 'qled', 'tcl', 'lg', 'samsung', '4k', '55', '65', '50', '43'],
-  },
-  {
-    path: '/promocoes/fone-de-ouvido/s/',
-    category: 'Áudio',
-    keywords: ['fone', 'bluetooth', 'headset', 'jbl', 'sony', 'anker', 'soundcore', 'airpods', 'buds', 'earbuds', 'audio'],
-  },
-  {
-    path: '/promocoes/eletrodomesticos/',
-    category: 'Eletroportáteis',
-    keywords: ['geladeira', 'lavadora', 'maquina', 'microondas', 'fogao', 'air fryer', 'fritadeira', 'eletro', 'electrolux', 'brastemp', 'consul'],
-  },
-  {
-    path: '/promocoes/games/',
-    category: 'Games',
-    keywords: ['game', 'ps5', 'playstation', 'xbox', 'nintendo', 'switch', 'controle', 'jogo', 'console'],
-  },
-  {
-    path: '/promocoes/notebooks/s/',
-    category: 'Notebooks',
-    keywords: ['notebook', 'laptop', 'macbook', 'vivobook', 'ideapad', 'nitro', 'loq', 'dell', 'asus', 'acer', 'lenovo'],
-  },
-  {
-    path: '/promocoes/eletronicos-audio-e-video/',
-    category: 'Áudio',
-    keywords: ['caixa de som', 'soundbar', 'projetor', 'home theater', 'eletronico', 'camera', 'drone'],
-  },
-  {
-    path: '/promocoes/cafeteiras/s/',
-    category: 'Eletroportáteis',
-    keywords: ['cafeteira', 'cafe', 'espresso', 'nespresso', 'dolce gusto', 'oster', 'tres'],
-  },
-  {
-    path: '/promocoes/caixa-de-som/s/',
-    category: 'Áudio',
-    keywords: ['caixa de som', 'jbl', 'boombox', 'flip', 'charge', 'partybox', 'torre'],
-  },
-  {
-    path: '/promocoes/smartwatch-smartband/s/',
-    category: 'Wearables',
-    keywords: ['smartwatch', 'relogio', 'watch', 'smartband', 'amazfit', 'garmin', 'huawei'],
-  },
-  {
-    path: '/promocoes/teclado/s/',
-    category: 'Periféricos',
-    keywords: ['teclado', 'mecanico', 'redragon', 'logitech', 'hyperx', 'razer', 'corsair'],
-  },
-  {
-    path: '/promocoes/mouse/s/',
-    category: 'Periféricos',
-    keywords: ['mouse', 'gamer', 'logitech', 'razer', 'hyperx', 'sem fio'],
-  },
-  {
-    path: '/promocoes/tablets/s/',
-    category: 'Tablets',
-    keywords: ['tablet', 'ipad', 'tab', 'kindle', 'e-reader'],
-  },
-  {
-    path: '/promocoes/eletroportateis/',
-    category: 'Eletroportáteis',
-    keywords: ['liquidificador', 'batedeira', 'mixer', 'sanduicheira', 'torradeira', 'ferro', 'panela', 'ventilador'],
-  },
-  {
-    path: '/promocoes/casa-e-jardim/',
-    category: 'TV & Casa',
-    keywords: ['casa', 'cozinha', 'aspirador', 'robo', 'colchao', 'travesseiro', 'panela', 'purificador'],
-  },
-  {
-    path: '/promocoes/beleza-e-saude/',
-    category: 'Beleza & Saúde',
-    keywords: ['perfume', 'secador', 'chapinha', 'escova', 'barbeador', 'skincare', 'shampoo'],
-  },
-  {
-    path: '/promocoes/esporte-e-lazer/',
-    category: 'Esporte & Lazer',
-    keywords: ['tenis', 'corrida', 'bicicleta', 'academia', 'suplemento', 'whey', 'creatina', 'mochila'],
-  },
-  {
-    path: '/promocoes/ferramentas/',
-    category: 'Ferramentas',
-    keywords: ['furadeira', 'parafusadeira', 'bosch', 'makita', 'dewalt', 'lavadora de alta pressao', 'ferramenta'],
-  },
-  {
-    path: '/promocoes/monitor/s/',
-    category: 'Monitores',
-    keywords: ['monitor', '144hz', '180hz', '240hz', 'ultrawide', 'ips', 'lg', 'samsung', 'aoc', 'dell'],
-  },
-  {
-    path: '/promocoes/ssd/s/',
-    category: 'Hardware',
-    keywords: ['ssd', 'nvme', 'm2', 'kingston', 'sandisk', 'wd', 'samsung', 'armazenamento'],
-  },
-  {
-    path: '/promocoes/geladeira/s/',
-    category: 'Eletroportáteis',
-    keywords: ['geladeira', 'refrigerador', 'frost free', 'duplex', 'inverse', 'brastemp', 'electrolux', 'consul'],
-  },
-  {
-    path: '/promocoes/ar-condicionado/s/',
-    category: 'TV & Casa',
-    keywords: ['ar condicionado', 'inverter', 'btu', 'split', 'midea', 'lg', 'samsung', 'daikin'],
-  },
-  {
-    path: '/promocoes/aspirador/s/',
-    category: 'Eletroportáteis',
-    keywords: ['aspirador', 'robo', 'vertical', 'wap', 'electrolux', 'mondial', 'kabum smart'],
-  },
-  {
-    path: '/promocoes/fritadeira/s/',
-    category: 'Eletroportáteis',
-    keywords: ['air fryer', 'fritadeira', 'mondial', 'philips', 'walita', 'oster', 'rita lobo', 'electrolux'],
-  },
-  {
-    path: '/promocoes/cadeira/s/',
-    category: 'Periféricos',
-    keywords: ['cadeira', 'gamer', 'escritorio', 'ergonomica', 'elements', 'dt3', 'husky', 'thunderx3'],
-  },
-  {
-    path: '/promocoes/impressora/s/',
-    category: 'Periféricos',
-    keywords: ['impressora', 'multifuncional', 'ecotank', 'epson', 'hp', 'canon', 'brother'],
-  },
-  {
-    path: '/promocoes/processador/s/',
-    category: 'Hardware',
-    keywords: ['processador', 'ryzen', 'intel', 'core', 'i5', 'i7', 'amd'],
-  },
-  {
-    path: '/promocoes/placa-de-video/s/',
-    category: 'Hardware',
-    keywords: ['placa de video', 'rtx', 'rx', 'geforce', 'radeon', 'gpu', 'nvidia', 'amd'],
-  },
-  {
-    path: '/promocoes/microondas/s/',
-    category: 'Eletroportáteis',
-    keywords: ['microondas', 'micro-ondas', 'electrolux', 'panasonic', 'brastemp', 'consul', 'philco'],
-  },
-  {
-    path: '/promocoes/iphone/s/',
-    category: 'Smartphones',
-    keywords: ['iphone', 'apple', 'ios', 'airpods', 'ipad', 'macbook'],
-  },
-  {
-    path: '/promocoes/bebidas/',
-    category: 'Bebidas & Mercado',
-    keywords: [
-      'monster',
-      'monster energy',
-      'energetico',
-      'energético',
-      'mango loco',
-      'ultra',
-      'pipeline punch',
-      'pacific punch',
-      'aussie lemonade',
-      'dragon ice tea',
-      'khaotic',
-    ],
-  },
-  {
-    path: '/promocoes/sem-alcool/s/',
-    category: 'Bebidas & Mercado',
-    keywords: ['energetico', 'energético', 'monster', 'monster energy', '473ml', 'fardo', 'pack'],
-  },
-  {
-    path: '/promocoes/loja/shopee/',
-    category: 'Destaques',
-    keywords: ['shopee', 'monster', 'energetico', 'cupom shopee'],
-  },
-  {
-    path: '/cupons/loja/shopee/',
-    category: 'Destaques',
-    keywords: ['shopee', 'monster', 'energetico', 'cupom shopee'],
-  },
-  {
-    path: '/cupons/loja/mercado-livre/',
-    category: 'Destaques',
-    keywords: ['mercado livre', 'mercadolivre', 'meli', 'full'],
-  },
-];
-
-function cleanProductTitleForStoreSearch(rawTitle: string): string {
-  const cleaned = rawTitle
-    .replace(/\b(com cupom|cupom|em at[eé]\s*\d+x|sem juros|frete gr[aá]tis|no pix|menor pre[çc]o|promo[çc][aã]o)\b/gi, '')
-    .replace(/[|•–—()[\]]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  const words = cleaned.split(' ').filter((w) => w.length > 0);
-  return words.slice(0, 8).join(' ') || rawTitle.slice(0, 60);
-}
-
-function matchConfiguredStore(
-  activeStores: StoreConfig[],
-  rawDomain?: string | null,
-  rawName?: string | null,
-): StoreConfig | undefined {
-  const dom = String(rawDomain || '')
-    .toLowerCase()
-    .replace(/^https?:\/\//, '')
-    .replace(/^www\./, '')
-    .trim();
-  const name = String(rawName || '')
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .trim();
-
-  return activeStores.find((s) => {
-    const sDom = s.domain.toLowerCase().replace(/^www\./, '');
-    const sName = s.name
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '');
-    if (dom && (sDom === dom || sDom.includes(dom) || dom.includes(sDom))) return true;
-    if (dom.includes('magalu') && sDom.includes('magazineluiza')) return true;
-    if (dom.includes('mercadolibre') && sDom.includes('mercadolivre')) return true;
-    if (name && (sName.includes(name) || name.includes(sName.replace(/\s+br$/, '')))) return true;
-    return false;
-  });
-}
+// PROMOBIT_COUPON_ROUTES, cleanProductTitleForStoreSearch, matchConfiguredStore are imported from server-utils/storeCatalogData.ts.
 
 async function fetchPromobitPageCouponOffers(opts: {
   routePath: string;
@@ -6080,152 +4308,7 @@ async function fetchLivePechinchouMercadoLivreDeals(opts: {
   }
 }
 
-interface VerifiedMonsterFlavorListing {
-  idKey: string;
-  flavorSlug: string;
-  title: string;
-  storeId: 'amazon' | 'shopee';
-  rawUrl: string;
-  imageUrl: string;
-  announcedPrice: number;
-  referencePrice: number;
-  couponCode?: string;
-}
-
-const VERIFIED_MONSTER_FLAVOR_CATALOG: VerifiedMonsterFlavorListing[] = [
-  {
-    idKey: 'monster-shp-pack6-khaotic-473-v2',
-    flavorSlug: 'pack 6x khaotic tropical laranja',
-    title: 'Pack Fechado 6x Latas Energético Monster Energy Khaotic 473ml',
-    storeId: 'shopee',
-    rawUrl:
-      'https://shopee.com.br/Energ%C3%A9tico-Monster-Khaotic-473Ml-6Un-i.943292360.26242968270',
-    imageUrl: 'https://i.promobit.com.br/300/197966933917967003958615277179.jpg',
-    announcedPrice: 49.57,
-    referencePrice: 61.97,
-  },
-  {
-    idKey: 'monster-amz-pack6-mango-loco-fiesta-473-v2',
-    flavorSlug: 'pack 6x mango loco ultra fiesta zero acucar',
-    title: 'Pack Fechado 6x Latas Monster Energy Mango Loco Ultra Fiesta Zero Açúcar 473ml',
-    storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B0F63PQS88',
-    imageUrl: 'https://m.media-amazon.com/images/I/71y6uDVolQL._AC_UL320_.jpg',
-    announcedPrice: 44.94,
-    referencePrice: 70.09,
-  },
-  {
-    idKey: 'monster-shp-pack6-pacific-punch-473-v2',
-    flavorSlug: 'pack 6x pacific punch frutas tropicais',
-    title: 'Pack Fechado 6x Latas Energético Monster Energy Pacific Punch 473ml',
-    storeId: 'shopee',
-    rawUrl:
-      'https://shopee.com.br/Energ%C3%A9tico-Monster-Pacific-Punch-473Ml-6Un-i.943292360.41324350515',
-    imageUrl: 'https://i.promobit.com.br/300/912016867717962131985803200955.png',
-    announcedPrice: 46.0,
-    referencePrice: 61.97,
-  },
-  {
-    idKey: 'monster-amz-pack6-mango-loco-473-v2',
-    flavorSlug: 'pack 6x mango loco juice',
-    title: 'Pack Fechado 6x Latas Energético Monster Energy Mango Loco 473ml',
-    storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B0BYTLPHBC',
-    imageUrl: 'https://m.media-amazon.com/images/I/61zJofTCTnL._AC_UL320_.jpg',
-    announcedPrice: 51.99,
-    referencePrice: 64.48,
-  },
-  {
-    idKey: 'monster-amz-pack6-ultra-zero-white-473-v2',
-    flavorSlug: 'pack 6x ultra zero white sem acucar',
-    title: 'Pack Fechado 6x Latas Energético Monster Ultra Zero Açúcar 473ml',
-    storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B0CQD3CQHY',
-    imageUrl: 'https://m.media-amazon.com/images/I/71yc08pWN4L._AC_UL320_.jpg',
-    announcedPrice: 53.94,
-    referencePrice: 64.9,
-  },
-  {
-    idKey: 'monster-amz-pack6-tradicional-green-473-v2',
-    flavorSlug: 'pack 6x green tradicional original',
-    title: 'Pack Fechado 6x Latas Bebida Energética Monster Energy Tradicional 473ml',
-    storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B0DSGJ3P61',
-    imageUrl: 'https://m.media-amazon.com/images/I/51631xl97GL._AC_UL320_.jpg',
-    announcedPrice: 48.0,
-    referencePrice: 70.2,
-  },
-  {
-    idKey: 'monster-amz-pack6-ultra-peachy-keen-473-v2',
-    flavorSlug: 'pack 6x ultra peachy keen pessego zero acucar',
-    title: 'Pack Fechado 6x Latas Energético Monster Ultra Peachy Keen Zero Açúcar 473ml',
-    storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B0DSGJH9L7',
-    imageUrl: 'https://m.media-amazon.com/images/I/51I3YX53qxL._AC_UL320_.jpg',
-    announcedPrice: 52.9,
-    referencePrice: 62.94,
-  },
-  {
-    idKey: 'monster-amz-pack6-ultra-violet-473-v2',
-    flavorSlug: 'pack 6x ultra violet uva zero acucar',
-    title: 'Pack Fechado 6x Latas Energético Monster Ultra Violet Zero Açúcar 473ml',
-    storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B0BYTLNLFH',
-    imageUrl: 'https://m.media-amazon.com/images/I/81DBI9E2xlL._AC_UL320_.jpg',
-    announcedPrice: 54.9,
-    referencePrice: 66.4,
-  },
-  {
-    idKey: 'monster-amz-pack6-absolutely-zero-473-v2',
-    flavorSlug: 'pack 6x absolutely zero sem acucar',
-    title: 'Pack Fechado 6x Latas Energético Monster Absolutely Zero 473ml',
-    storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B0BYTLY4K1',
-    imageUrl: 'https://m.media-amazon.com/images/I/61nygMB+VTL._AC_UL320_.jpg',
-    announcedPrice: 52.9,
-    referencePrice: 63.34,
-  },
-  {
-    idKey: 'monster-amz-pack6-pacific-punch-473-v2',
-    flavorSlug: 'pack 6x pacific punch juice',
-    title: 'Pack Fechado 6x Latas Energético Monster Pacific Punch Lata 473ml',
-    storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B0BVRVP2MM',
-    imageUrl: 'https://m.media-amazon.com/images/I/6183uVOHkTL._AC_UL320_.jpg',
-    announcedPrice: 58.9,
-    referencePrice: 75.04,
-  },
-  {
-    idKey: 'monster-amz-pack6-ultra-watermelon-473-v2',
-    flavorSlug: 'pack 6x ultra watermelon melancia zero acucar',
-    title: 'Pack Fechado 6x Latas Energético Monster Ultra Watermelon Melancia 473ml',
-    storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B0CQD3TY4T',
-    imageUrl: 'https://m.media-amazon.com/images/I/91UlNafSFmL._AC_UL320_.jpg',
-    announcedPrice: 53.9,
-    referencePrice: 64.28,
-  },
-  {
-    idKey: 'monster-amz-pack6-original-green-473-v2',
-    flavorSlug: 'pack 6x original green tradicional',
-    title: 'Pack Fechado 6x Latas Bebida Energética Monster Energy Original Green 473ml',
-    storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B0BYTMYXBJ',
-    imageUrl: 'https://m.media-amazon.com/images/I/71fUxeTKG9L._AC_UL320_.jpg',
-    announcedPrice: 54.9,
-    referencePrice: 66.4,
-  },
-  {
-    idKey: 'monster-amz-pack6-ultra-strawberry-dreams-473-v2',
-    flavorSlug: 'pack 6x ultra strawberry dreams morango zero acucar',
-    title: 'Pack Fechado 6x Latas Energético Monster Ultra Strawberry Dreams 473ml',
-    storeId: 'amazon',
-    rawUrl: 'https://www.amazon.com.br/dp/B0HF9JH62R',
-    imageUrl: 'https://m.media-amazon.com/images/I/71Aw0-WG5-L._AC_UL320_.jpg',
-    announcedPrice: 62.9,
-    referencePrice: 78.9,
-  },
-];
+// VERIFIED_MONSTER_FLAVOR_CATALOG is imported from server-utils/storeCatalogData.ts.
 
 let monsterFlavorRotationCursor = 0;
 
@@ -6548,435 +4631,16 @@ async function fetchLiveMonsterEnergyDealsForAmazonAndShopee(opts: {
   return collected.slice(0, maxResults);
 }
 
-const KNOWN_BRAND_TOKENS = [
-  'monster',
-  'jbl',
-  'samsung',
-  'lg',
-  'sony',
-  'apple',
-  'iphone',
-  'logitech',
-  'asus',
-  'acer',
-  'lenovo',
-  'motorola',
-  'xiaomi',
-  'redmi',
-  'philco',
-  'britania',
-  'electrolux',
-  'brastemp',
-  'consul',
-  'nintendo',
-  'playstation',
-  'xbox',
-  'hyperx',
-  'corsair',
-  'razer',
-  'redragon',
-  'dell',
-  'hp',
-  'epson',
-  'tcl',
-  'anker',
-  'soundcore',
-  'philips',
-  'mondial',
-  'oster',
-  'nespresso',
-  'nike',
-  'adidas',
-  'amd',
-  'ryzen',
-  'nvidia',
-  'intel',
-  'kingston',
-  'sandisk',
-  'husky',
-  'kabum',
-  'edifier',
-  'ps5',
-  'natura',
-  'boticario',
-  'wap',
-  'midea',
-  'aoc',
-  'karcher',
-  'garmin',
-  'tp-link',
-  'ugreen',
-  'baseus',
-  'qcy',
-  'haylou',
-  'amazfit',
-  'bosch',
-  'makita',
-  'dewalt',
-  'canon',
-  'brother',
-  'multilaser',
-  'positivo',
-  'vaio',
-  'elgin',
-  'intelbras',
-  'seagate',
-  'crucial',
-  'gigabyte',
-  'msi',
-  'asrock',
-  'galax',
-  'zotac',
-  'xpg',
-  'sennheiser',
-  'bose',
-  'marshall',
-  'stanley',
-  'tramontina',
-  'arno',
-  'walita',
-  'roborock',
-  'poco',
-  'realme',
-  'huawei',
-];
-
 // Tracks coupons that failed live re-verification or were confirmed exhausted
 const deadCouponKeys = new Set<string>();
 
-function getBrasiliaDateParts(nowMs = Date.now()): {year: number; month: number; day: number} {
-  try {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'America/Sao_Paulo',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).formatToParts(new Date(nowMs));
-    const year = Number(parts.find((p) => p.type === 'year')?.value);
-    const month = Number(parts.find((p) => p.type === 'month')?.value);
-    const day = Number(parts.find((p) => p.type === 'day')?.value);
-    if (Number.isFinite(year) && Number.isFinite(month) && Number.isFinite(day)) {
-      return {year, month, day};
-    }
-  } catch {
-    // fallback
-  }
-  const d = new Date(nowMs);
-  return {year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate()};
-}
-
-function isCouponTextExpired(text: string, nowMs = Date.now()): boolean {
-  const norm = String(text || '')
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
-  if (!norm.trim()) return false;
-
-  if (/\b(expirad[oa]|esgotad[oa]|encerrad[oa]|finalizad[oa]|acabou|inativ[oa]|indisponivel)\b/.test(norm)) {
-    return true;
-  }
-
-  const today = getBrasiliaDateParts(nowMs);
-  const todaySerial = today.year * 10000 + today.month * 100 + today.day;
-
-  // Check explicit dd/mm/yyyy dates (e.g., 12/08/2021)
-  const fullDateMatches = norm.matchAll(/\b(\d{1,2})\/(\d{1,2})\/(20\d{2})\b/g);
-  for (const m of fullDateMatches) {
-    const dd = Number(m[1]);
-    const mm = Number(m[2]);
-    const yyyy = Number(m[3]);
-    if (mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) {
-      const serial = yyyy * 10000 + mm * 100 + dd;
-      if (serial < todaySerial) return true;
-    }
-  }
-
-  // Check "valido ate [dia] dd/mm" without year
-  const shortDateMatch = norm.match(/\b(?:valido|valido\s+somente|ate(?:\s+o)?\s+dia|ate)\s+(?:dia\s+)?(\d{1,2})\/(\d{1,2})(?!\/\d)\b/);
-  if (shortDateMatch) {
-    const dd = Number(shortDateMatch[1]);
-    const mm = Number(shortDateMatch[2]);
-    if (mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) {
-      // Handle Dec->Jan year boundary (if currently Nov/Dec and target is Jan, assume next year)
-      const effectiveYear = today.month >= 11 && mm <= 2 ? today.year + 1 : today.year;
-      const serial = effectiveYear * 10000 + mm * 100 + dd;
-      if (serial < todaySerial) return true;
-    }
-  }
-
-  // Check "ate dia dd de <mes>"
-  const monthNames: Record<string, number> = {
-    janeiro: 1,
-    fevereiro: 2,
-    marco: 3,
-    abril: 4,
-    maio: 5,
-    junho: 6,
-    julho: 7,
-    agosto: 8,
-    setembro: 9,
-    outubro: 10,
-    novembro: 11,
-    dezembro: 12,
-  };
-  const namedDateMatch = norm.match(
-    /\b(?:valido|ate(?:\s+o)?\s+dia|ate)\s+(\d{1,2})\s+de\s+(janeiro|fevereiro|marco|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro)\b/,
-  );
-  if (namedDateMatch) {
-    const dd = Number(namedDateMatch[1]);
-    const mm = monthNames[namedDateMatch[2]] || 0;
-    if (mm >= 1 && dd >= 1 && dd <= 31) {
-      const effectiveYear = today.month >= 11 && mm <= 2 ? today.year + 1 : today.year;
-      const serial = effectiveYear * 10000 + mm * 100 + dd;
-      if (serial < todaySerial) return true;
-    }
-  }
-
-  return false;
-}
-
-function parseMinPurchaseValue(text: string): number {
-  const m = text.match(
-    /(?:acima\s+de|compra\s+m[ií]nima(?:\s+de)?|m[ií]nim[oa](?:\s+de)?)\s*R\$\s*([0-9.]+(?:,[0-9]{2})?)/i,
-  );
-  if (!m) return 0;
-  return Number(m[1].replace(/\./g, '').replace(',', '.')) || 0;
-}
-
-function parseMaxPurchaseValue(text: string): number {
-  const m = text.match(
-    /(?:compras?|pedidos?|v[aá]lid[oa]\s+para\s+compras?)\s+(?:de\s+)?at[eé]\s*R\$\s*([0-9.]+(?:,[0-9]{2})?)/i,
-  );
-  if (!m) return 0;
-  return Number(m[1].replace(/\./g, '').replace(',', '.')) || 0;
-}
-
-const COUPON_CATEGORY_CHECKS: Array<{cpnPattern: RegExp; prodPattern: RegExp}> = [
-  {
-    cpnPattern: /\b(tv|tvs|televisor|televisores|smart\s*tv|telona\d*|diatv\d*)\b/,
-    prodPattern: /\b(tv|smart\s*tv|oled|qled|televisor)\b/,
-  },
-  {
-    cpnPattern: /\b(smartphone|smartphones|celular|celulares)\b/,
-    prodPattern: /\b(smartphone|celular|galaxy|iphone|moto|redmi|xiaomi|poco|realme)\b/,
-  },
-  {
-    cpnPattern: /\b(notebook|notebooks|laptop|laptops)\b/,
-    prodPattern: /\b(notebook|laptop|macbook|ideapad|vivobook|thinkpad|inspiron|nitro)\b/,
-  },
-  {
-    cpnPattern: /\b(gamer|periferico|perifericos|headset|teclado|mouse|streamgg\d*)\b/,
-    prodPattern: /\b(gamer|periferico|headset|teclado|mouse|monitor|cadeira|microfone|webcam|capture)\b/,
-  },
-  {
-    cpnPattern: /\b(ps5|playstation|xbox|nintendo|switch|console|games?)\b/,
-    prodPattern: /\b(ps5|playstation|xbox|nintendo|switch|console|dualsense|joystick)\b/,
-  },
-  {
-    cpnPattern: /\b(hardware|placa|processador|ssd|memoria|gpu|cpu)\b/,
-    prodPattern: /\b(hardware|placa|rtx|rx|processador|ryzen|intel|ssd|nvme|memoria|ram|gabinete|fonte)\b/,
-  },
-  {
-    cpnPattern: /\b(audio|fone|fones|caixa\s+de\s+som|soundbar)\b/,
-    prodPattern: /\b(audio|fone|bluetooth|headset|caixa\s+de\s+som|earbuds|buds|headphone|soundbar|jbl|edifier)\b/,
-  },
-  {
-    cpnPattern: /\b(eletro|eletroportateis|eletrodomesticos|cozinha|fryer|cafeteira)\b/,
-    prodPattern: /\b(eletro|fryer|fritadeira|cafeteira|geladeira|refrigerador|lavadora|microondas|micro-ondas|aspirador|liquidificador|panela|batedeira|air\s*fryer)\b/,
-  },
-  {
-    cpnPattern: /\b(moveis|movel|moveisblack)\b/,
-    prodPattern: /\b(movel|moveis|sofa|guarda-roupa|guarda\s+roupa|mesa|cadeira|estante|armario|rack|escrivaninha|poltrona|comoda)\b/,
-  },
-  {
-    cpnPattern: /\b(colchao|colchoes)\b/,
-    prodPattern: /\b(colchao|colchoes|cama\s+box|ortobom|emma)\b/,
-  },
-  {
-    cpnPattern: /\b(cama|mesa\s+e\s+banho|banho|enxoval)\b/,
-    prodPattern: /\b(cama|lencol|edredom|travesseiro|toalha|banho|cobertor|fronha)\b/,
-  },
-  {
-    cpnPattern: /\b(bebe|bebes|infantil|brinquedo|brinquedos|mundoinfantil)\b/,
-    prodPattern: /\b(bebe|infantil|brinquedo|fralda|carrinho\s+de\s+bebe|berco|lego|boneca)\b/,
-  },
-  {
-    cpnPattern: /\b(limpeza|lavanderia)\b/,
-    prodPattern: /\b(limpeza|sabao|detergente|amaciante|desinfetante|agua\s+sanitaria|lava\s+roupas)\b/,
-  },
-  {
-    cpnPattern: /\b(beleza|perfume|perfumaria|maquiagem|skincare|glowup)\b/,
-    prodPattern: /\b(beleza|perfume|parfum|colonia|deo|hidratante|shampoo|condicionador|maquiagem|protetor\s+solar|creme|skincare|natura|boticario)\b/,
-  },
-  {
-    cpnPattern: /\b(moda|vestuario|calcado|calcados|tenis|roupa|roupas)\b/,
-    prodPattern: /\b(moda|tenis|camiseta|camisa|calca|legging|jaqueta|vestido|calcado|sapato|sandalia|bermuda|cueca)\b/,
-  },
-  {
-    cpnPattern: /\b(ferramenta|ferramentas|construcao|obrapro)\b/,
-    prodPattern: /\b(ferramenta|furadeira|parafusadeira|serra|lixadeira|esmerilhadeira|makita|bosch|dewalt|wap|lavadora\s+de\s+alta)\b/,
-  },
-  {
-    cpnPattern: /\b(esporte|suplemento|suplementos|whey|creatina)\b/,
-    prodPattern: /\b(esporte|suplemento|whey|creatina|bicicleta|esteira|halter|academia)\b/,
-  },
-  {
-    cpnPattern: /\b(livro|livros|papelaria|pet|mercado|automotivo|pneu)\b/,
-    prodPattern: /\b(livro|kindle|hq|manga|racao|pet|pneu|automotivo|cafe|azeite)\b/,
-  },
-];
-
-function evaluateCouponCompatibilityForProduct(
+const evaluateCouponCompatibilityForProduct = (
   cpn: StoreCoupon,
-  opts: {
-    productTitle: string;
-    brand?: string;
-    category?: string;
-    price: number | null;
-    nowMs?: number;
-  },
-): {eligible: boolean; score: number; isSpecific: boolean} {
-  const nowMs = opts.nowMs ?? Date.now();
-  if (!cpn.active) return {eligible: false, score: 0, isSpecific: false};
-  // Never attach static unverified fallback placeholder coupons to real products
-  if (cpn.verificationSource !== 'google_search') {
-    return {eligible: false, score: 0, isSpecific: false};
-  }
-  if (deadCouponKeys.has(`${cpn.storeId}:${cpn.code.trim().toUpperCase()}`)) {
-    return {eligible: false, score: 0, isSpecific: false};
-  }
+  opts: {productTitle: string; brand?: string; category?: string; price: number | null; nowMs?: number},
+) => evaluateCouponCompatibilityForProductBase(cpn, {...opts, deadCouponKeys});
 
-  const rawText = `${cpn.title} ${cpn.description} ${cpn.minPurchaseLabel}`;
-  if (isCouponTextExpired(rawText, nowMs)) {
-    return {eligible: false, score: 0, isSpecific: false};
-  }
-
-  const cpnText = `${cpn.code} ${cpn.title} ${cpn.description} ${cpn.minPurchaseLabel} ${cpn.category}`
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
-
-  const codeNorm = cpn.code
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
-
-  // Reject restricted campaigns that do NOT work on normal web checkout or only apply to a small curated list
-  if (
-    codeNorm.includes('prime') ||
-    /\b(1[ªa]\s*compra|primeira\s+compra|novos?\s+usu[aá]rios?|novos?\s+clientes?|somente\s+no\s+app|apenas\s+no\s+app|exclusiv[oa]\s+no\s+app|assinantes?|meli\+|amazon\s*prime|banqi|cart[aã]o\s+(?:da\s+loja|magazine|luiza|casas\s+bahia|mercado\s+pago)|clube|compre\s+e\s+retire|retire\s+na\s+loja|retirada\s+em\s+loja)\b/.test(
-      cpnText,
-    )
-  ) {
-    return {eligible: false, score: 0, isSpecific: false};
-  }
-
-  // Reject "produtos selecionados / ofertas selecionadas" coupons unless explicitly sitewide without selection limits
-  if (
-    /\b(produtos?\s+selecionad[oa]s?|ofertas?\s+selecionad[oa]s?|itens?\s+selecionad[oa]s?|selecionad[oa]s|lista\s+selecionada|p[aá]gina\s+da\s+campanha)\b/.test(
-      cpnText,
-    )
-  ) {
-    return {eligible: false, score: 0, isSpecific: false};
-  }
-
-  // Strictly enforce both minimum and maximum purchase caps
-  const minVal = parseMinPurchaseValue(cpnText);
-  if (minVal > 0 && (opts.price === null || opts.price < minVal)) {
-    return {eligible: false, score: 0, isSpecific: false};
-  }
-  const maxVal = parseMaxPurchaseValue(cpnText);
-  if (maxVal > 0 && (opts.price === null || opts.price > maxVal)) {
-    return {eligible: false, score: 0, isSpecific: false};
-  }
-
-  const prodHay = `${opts.productTitle} ${opts.brand || ''} ${opts.category || ''}`
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
-
-  // Check brand locks in BOTH coupon text and coupon code (e.g., EDIFIER5, JBL25, 150NOPS5)
-  const couponBrands = KNOWN_BRAND_TOKENS.filter((b) => {
-    if (new RegExp(`\\b${b}\\b`, 'i').test(cpnText)) return true;
-    if (b.length >= 4 && codeNorm.includes(b)) return true;
-    if ((b === 'jbl' || b === 'ps5') && codeNorm.includes(b)) return true;
-    return false;
-  });
-  if (couponBrands.length > 0) {
-    const matchesBrand = couponBrands.some((b) => new RegExp(`\\b${b}\\b`, 'i').test(prodHay));
-    if (!matchesBrand) return {eligible: false, score: 0, isSpecific: false};
-    return {eligible: true, score: 100, isSpecific: true};
-  }
-
-  // Check category restrictions in BOTH coupon text and coupon code (e.g., MOVEISBLACK, DIATV10, TELONA200)
-  let hasCategoryRestriction = false;
-  let matchesCategory = false;
-  for (const rule of COUPON_CATEGORY_CHECKS) {
-    if (rule.cpnPattern.test(cpnText)) {
-      hasCategoryRestriction = true;
-      if (rule.prodPattern.test(prodHay)) {
-        matchesCategory = true;
-      }
-    }
-  }
-  if (hasCategoryRestriction) {
-    if (!matchesCategory) return {eligible: false, score: 0, isSpecific: false};
-    return {eligible: true, score: 80, isSpecific: true};
-  }
-
-  // Only allow general store coupons when explicitly verified for the ENTIRE site without selection limits
-  const isExplicitSitewide =
-    /\b(todo\s+o\s+site|em\s+todo\s+o\s+site|site\s+inteiro|sem\s+restri[cç][oõ]es|qualquer\s+produto)\b/.test(
-      cpnText,
-    );
-  if (!isExplicitSitewide) {
-    return {eligible: false, score: 0, isSpecific: false};
-  }
-
-  return {eligible: true, score: 60, isSpecific: false};
-}
-
-function attachEligibleLiveCouponToDeal(
-  deal: AnnouncedDeal,
-  liveCoupons: StoreCoupon[],
-): AnnouncedDeal {
-  if (deal.couponCode) return deal;
-
-  const storeCoupons = liveCoupons.filter((c) => c.active && c.storeId === deal.storeId);
-  if (storeCoupons.length === 0) return deal;
-
-  const nowMs = Date.now();
-  let bestMatch: {coupon: StoreCoupon; score: number; isSpecific: boolean} | null = null;
-
-  for (const cpn of storeCoupons) {
-    const compat = evaluateCouponCompatibilityForProduct(cpn, {
-      productTitle: deal.productName,
-      brand: deal.brand,
-      category: deal.category,
-      price: deal.announcedPrice,
-      nowMs,
-    });
-    if (!compat.eligible) continue;
-    if (!bestMatch || compat.score > bestMatch.score) {
-      bestMatch = {coupon: cpn, score: compat.score, isSpecific: compat.isSpecific};
-    }
-  }
-
-  if (!bestMatch) return deal;
-  const cpn = bestMatch.coupon;
-  return {
-    ...deal,
-    couponCode: cpn.code,
-    couponLabel: bestMatch.isSpecific
-      ? `Cupom ${cpn.discountLabel} compatível com este produto`
-      : `Cupom ${cpn.discountLabel} válido nesta loja`,
-    couponRule: `${cpn.title}${cpn.minPurchaseLabel && cpn.minPurchaseLabel !== 'Ver regras na loja' ? ` · ${cpn.minPurchaseLabel}` : ''}`.slice(
-      0,
-      140,
-    ),
-    couponIsPageActivation: false,
-  };
-}
+const attachEligibleLiveCouponToDeal = (deal: AnnouncedDeal, liveCoupons: StoreCoupon[]) =>
+  attachEligibleLiveCouponToDealBase(deal, liveCoupons, deadCouponKeys);
 
 async function manualSearchAndAnnounceDeals(opts?: {
   query?: string;
@@ -7328,10 +4992,23 @@ async function manualSearchAndAnnounceDeals(opts?: {
 }
 
 let isPublishingScheduledDeals = false;
+let isPublishingScheduledDealsStartedAtMs = 0;
 
 async function publishScheduledDealBatch(): Promise<void> {
-  if (isPublishingScheduledDeals) return;
+  if (isPublishingScheduledDeals) {
+    if (
+      isPublishingScheduledDealsStartedAtMs > 0 &&
+      Date.now() - isPublishingScheduledDealsStartedAtMs > 180_000
+    ) {
+      console.warn('[Deal Publisher] Lock antigo detectado (>3min); liberando novo ciclo.');
+      isPublishingScheduledDeals = false;
+      isPublishingScheduledDealsStartedAtMs = 0;
+    } else {
+      return;
+    }
+  }
   isPublishingScheduledDeals = true;
+  isPublishingScheduledDealsStartedAtMs = Date.now();
 
   const startMs = Date.now();
   state.dealFeedMeta = {
@@ -7513,6 +5190,7 @@ async function publishScheduledDealBatch(): Promise<void> {
     broadcast('dealFeedMeta:synced', state.dealFeedMeta);
   } finally {
     isPublishingScheduledDeals = false;
+    isPublishingScheduledDealsStartedAtMs = 0;
   }
 }
 
@@ -9402,57 +7080,46 @@ async function searchProductAcrossConfiguredStores(
   );
 
   // 2. For any remaining active configured stores without a live price,
-  // use Gemini Google Search grounding if GEMINI_API_KEY is available to look up real current prices & direct URLs!
+  // use token-optimized Gemini Search grounding (ThinkingLevel.LOW + compact JSON keys + 10-min TTL + in-flight dedupe).
   const missingStores = activeStores.filter((s) => !candidatesByStore.has(s.id));
-  const ai = getGeminiClient();
-  if (ai && missingStores.length > 0) {
+  if (getGeminiClient() && missingStores.length > 0 && query.trim().length >= 3) {
     try {
-      const storeList = missingStores.map((s) => `${s.name} (${s.domain})`).join(', ');
-      const prompt = [
-        `Pesquise o preço atual REAL em BRL (Reais) e a URL DIRETA DA PÁGINA DO PRODUTO para "${query}" somente nestas lojas brasileiras: ${storeList}.`,
-        `Se houver algum cupom ativo específico para esse produto ou loja hoje, informe também o código exato.`,
-        `Não invente preços nem URLs; inclua apenas lojas onde você encontrou anúncio/preço real do produto exato.`,
-        `Responda SOMENTE com JSON válido no formato:`,
-        `{"offers":[{"storeDomain":"mercadolivre.com.br","productTitle":"Nome exato encontrado","price":1299.90,"couponCode":"CUPOM10","couponDiscount":"10% OFF","productUrl":"https://..."}]}`,
-      ].join('\n');
+      const storeDomains = missingStores.map((s) => s.domain.replace(/^www\./, '')).join(',');
+      const prompt =
+        `Preços reais BRL para "${query.slice(0, 90)}" em: ${storeDomains}. Max 1 oferta/domínio, só dados reais.\n` +
+        `JSON:{"offers":[{"d":"dominio","t":"titulo","p":1299.9,"c":"CUPOM","cd":"10% OFF","u":"https://..."}]}`;
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          tools: [{googleSearch: {}}],
-        },
+      const geminiRes = await runGroundedJsonSearch<{
+        offers?: Array<{d?: string; t?: string; p?: number; c?: string; cd?: string; u?: string}>;
+      }>({
+        cacheKey: buildNormalizedCacheKey(
+          'prod',
+          query,
+          missingStores.map((s) => s.id).sort().join(','),
+        ),
+        prompt,
+        ttlMs: 10 * 60_000,
+        maxOutputTokens: 1200,
       });
-
-      const rawText = response.text || '';
-      const parsed = parseFirstBalancedJsonObject<{
-        offers?: Array<{
-          storeDomain?: string;
-          productTitle?: string;
-          price?: number;
-          couponCode?: string;
-          couponDiscount?: string;
-          productUrl?: string;
-        }>;
-      }>(rawText);
+      const parsed = geminiRes?.parsed || null;
       if (parsed) {
         for (const item of parsed.offers || []) {
-          const price = Number(item.price || 0);
+          const price = Number(item.p || 0);
           if (!Number.isFinite(price) || price <= 5) continue;
-          const store = matchConfiguredStore(missingStores, item.storeDomain, item.storeDomain);
+          const store = matchConfiguredStore(missingStores, item.d, item.d);
           if (!store || candidatesByStore.has(store.id)) continue;
 
-          const cleanTitle = stripHtmlTags(String(item.productTitle || query)).slice(0, 120);
+          const cleanTitle = stripHtmlTags(String(item.t || query)).slice(0, 120);
           if (isUnwantedAccessoryTitle(query, cleanTitle)) continue;
           if (!isExactProductSpecMatch(query, cleanTitle)) continue;
 
-          const cleanCode = String(item.couponCode || '')
+          const cleanCode = String(item.c || '')
             .trim()
             .toUpperCase()
             .replace(/[^A-Z0-9_-]/g, '');
           const canonicalGeminiUrl =
-            typeof item.productUrl === 'string'
-              ? canonicalizeDirectStoreProductUrl(item.productUrl, store, cleanTitle || query)
+            typeof item.u === 'string'
+              ? canonicalizeDirectStoreProductUrl(item.u, store, cleanTitle || query)
               : null;
           const cleanUrl =
             canonicalGeminiUrl ||
@@ -9472,7 +7139,7 @@ async function searchProductAcrossConfiguredStores(
                 ? {
                     code: cleanCode,
                     title: `Cupom ativo na ${store.name}`,
-                    discountLabel: String(item.couponDiscount || 'Cupom ativo').slice(0, 24),
+                    discountLabel: String(item.cd || 'Cupom ativo').slice(0, 24),
                     isProductSpecific: true,
                     verifiedAt: nowIso,
                   }
@@ -9482,15 +7149,7 @@ async function searchProductAcrossConfiguredStores(
       }
 
       // Also inspect real Google Search grounding chunks for direct product URLs on missing or search-page stores
-      const groundingChunks = (
-        response as {
-          candidates?: Array<{
-            groundingMetadata?: {
-              groundingChunks?: Array<{web?: {uri?: string; title?: string}}>;
-            };
-          }>;
-        }
-      ).candidates?.[0]?.groundingMetadata?.groundingChunks;
+      const groundingChunks = geminiRes?.groundingChunks;
 
       if (Array.isArray(groundingChunks)) {
         for (const chunk of groundingChunks) {
@@ -9748,99 +7407,7 @@ async function searchProductAcrossConfiguredStores(
   };
 }
 
-let lastRejectedGeminiKey: string | null = null;
-
-function resolveCleanGeminiApiKey(): string | null {
-  const candidates = [
-    process.env.GEMINI_API_KEY,
-    process.env.GOOGLE_API_KEY,
-    process.env.API_KEY,
-  ];
-
-  for (const raw of candidates) {
-    if (typeof raw !== 'string') continue;
-    const cleaned = raw
-      .replace(/[\r\n\u200B-\u200D\uFEFF]/g, '')
-      .trim()
-      // Remove prefixo acidental caso tenham colado "GEMINI_API_KEY=AIza..." no campo de valor do Render
-      .replace(/^(?:GEMINI_API_KEY|GOOGLE_API_KEY|API_KEY)\s*=\s*/i, '')
-      .trim()
-      // Remove aspas simples, duplas ou crases acidentais ao redor do valor
-      .replace(/^["'`]+|["'`]+$/g, '')
-      .trim();
-
-    if (!cleaned) continue;
-
-    // Ignora valores de placeholder comuns ou strings inválidas
-    if (
-      cleaned.length < 20 ||
-      /^(undefined|null|false|none|your[_-]?api[_-]?key.*|sua[_-]?chave.*|placeholder.*|changeme|todo|<.*>)$/i.test(
-        cleaned,
-      )
-    ) {
-      continue;
-    }
-
-    return cleaned;
-  }
-
-  return null;
-}
-
-function getGeminiClient(): GoogleGenAI | null {
-  const key = resolveCleanGeminiApiKey();
-  if (!key || key === lastRejectedGeminiKey) return null;
-  return new GoogleGenAI({
-    apiKey: key,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-}
-
-function resolvePromobitStoreSlug(store: StoreConfig): string {
-  const cleanDomain = store.domain.toLowerCase().replace(/^www\./, '');
-  if (cleanDomain.includes('amazon.')) return 'amazon';
-  if (cleanDomain.includes('mercadolivre.') || cleanDomain.includes('mercadolibre.')) {
-    return 'mercado-livre';
-  }
-  if (cleanDomain.includes('kabum.')) return 'kabum';
-  if (cleanDomain.includes('magazineluiza.') || cleanDomain.includes('magalu.')) {
-    return 'magazine-luiza';
-  }
-  if (cleanDomain.includes('shopee.')) return 'shopee';
-  if (cleanDomain.includes('casasbahia.')) return 'casas-bahia';
-  if (cleanDomain.includes('aliexpress.')) return 'aliexpress';
-  if (cleanDomain.includes('americanas.')) return 'americanas';
-  if (cleanDomain.includes('carrefour.')) return 'carrefour';
-  if (cleanDomain.includes('netshoes.')) return 'netshoes';
-  if (cleanDomain.includes('centauro.')) return 'centauro';
-  if (cleanDomain.includes('nike.')) return 'nike';
-  if (cleanDomain.includes('adidas.')) return 'adidas';
-  if (cleanDomain.includes('pichau.')) return 'pichau';
-  if (cleanDomain.includes('terabyte')) return 'terabyteshop';
-
-  return store.name
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '');
-}
-
-function getStoreCouponLandingUrl(store: StoreConfig): string {
-  const cleanDomain = store.domain.toLowerCase().replace(/^www\./, '');
-  if (cleanDomain.includes('amazon.')) return 'https://www.amazon.com.br/gp/goldbox';
-  if (cleanDomain.includes('mercadolivre.')) return 'https://www.mercadolivre.com.br/ofertas';
-  if (cleanDomain.includes('kabum.')) return 'https://www.kabum.com.br/promocao/CUPONS';
-  if (cleanDomain.includes('magazineluiza.')) return 'https://www.magazineluiza.com.br/selecao/ofertasdodia/';
-  if (cleanDomain.includes('shopee.')) return 'https://shopee.com.br/m/cupons-diarios';
-  if (cleanDomain.includes('casasbahia.')) return 'https://www.casasbahia.com.br/';
-  if (cleanDomain.includes('aliexpress.')) return 'https://pt.aliexpress.com/';
-  return `https://www.${cleanDomain}/`;
-}
+// Gemini client, resolvePromobitStoreSlug, and getStoreCouponLandingUrl are imported from server-utils/geminiClient.ts & storeCatalogData.ts.
 
 interface PromobitCouponEntry {
   couponCode?: string;
@@ -10150,49 +7717,36 @@ async function refreshStoreCoupons(): Promise<{
       finalCoupons.push(...storeCoupons);
     }
 
-    // 2. Optional Gemini Search enrichment for any active store not yet covered
+    // 2. Optional Gemini Search enrichment (ThinkingLevel.LOW + minimal keys + deterministic copy + 20-min TTL)
     const coveredAfterLive = new Set(finalCoupons.map((c) => c.storeId));
     const missingStores = activeStores.filter((s) => !coveredAfterLive.has(s.id));
-    const ai = getGeminiClient();
-    if (ai && missingStores.length > 0) {
+    if (getGeminiClient() && missingStores.length > 0) {
       try {
-        const storeList = missingStores.map((s) => `${s.name} (${s.domain})`).join(', ');
-        const prompt = [
-          `Pesquise cupons de desconto públicos ATIVOS hoje no Brasil para as seguintes lojas configuradas: ${storeList}.`,
-          `Retorne apenas cupons reais encontrados nas páginas oficiais das lojas ou campanhas ativas atuais.`,
-          `Responda SOMENTE com um JSON válido no formato:`,
-          `{"coupons":[{"storeDomain":"amazon.com.br","code":"EXEMPLO10","title":"10% OFF em eletrônicos","description":"Válido para itens selecionados","discountLabel":"10% OFF","minPurchaseLabel":"Acima de R$ 150","category":"Eletrônicos","sourceUrl":"https://www.amazon.com.br"}]}`,
-        ].join('\n');
+        const storeDomains = missingStores.map((s) => s.domain.replace(/^www\./, '')).join(',');
+        const prompt =
+          `Cupons públicos ATIVOS hoje BR em: ${storeDomains}. Max 2/domínio, só reais.\n` +
+          `JSON:{"coupons":[{"d":"dominio","c":"CODIGO","dl":"10% OFF","m":"Acima R$150","cat":"Categoria","u":"https://..."}]}`;
 
-        const response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: prompt,
-          config: {
-            tools: [{googleSearch: {}}],
-          },
+        const geminiRes = await runGroundedJsonSearch<{
+          coupons?: Array<{d?: string; c?: string; dl?: string; m?: string; cat?: string; u?: string}>;
+        }>({
+          cacheKey: buildNormalizedCacheKey(
+            'coupons',
+            missingStores.map((s) => s.id).sort().join(','),
+          ),
+          prompt,
+          ttlMs: 20 * 60_000,
+          maxOutputTokens: 1200,
         });
-
-        const rawText = response.text || '';
-        const parsed = parseFirstBalancedJsonObject<{
-          coupons?: Array<{
-            storeDomain?: string;
-            code?: string;
-            title?: string;
-            description?: string;
-            discountLabel?: string;
-            minPurchaseLabel?: string;
-            category?: string;
-            sourceUrl?: string;
-          }>;
-        }>(rawText);
+        const parsed = geminiRes?.parsed || null;
         if (parsed) {
           const seenKeys = new Set<string>(finalCoupons.map((c) => `${c.storeId}:${c.code}`));
           for (const item of parsed.coupons || []) {
-            const code = String(item.code || '')
+            const code = String(item.c || '')
               .trim()
               .toUpperCase()
               .replace(/[^A-Z0-9_-]/g, '');
-            const dom = String(item.storeDomain || '')
+            const dom = String(item.d || '')
               .trim()
               .toLowerCase()
               .replace(/^www\./, '');
@@ -10205,15 +7759,20 @@ async function refreshStoreCoupons(): Promise<{
             if (!matchedStore) continue;
 
             const dedupKey = `${matchedStore.id}:${code}`;
-            if (seenKeys.has(dedupKey)) continue;
+            if (seenKeys.has(dedupKey) || deadCouponKeys.has(dedupKey)) continue;
             seenKeys.add(dedupKey);
+
+            const discountLabel = String(item.dl || 'Desconto').slice(0, 24);
+            const minPurchaseLabel = String(item.m || 'Consulte regras').slice(0, 40);
+            if (isCouponTextExpired(`${code} ${discountLabel} ${minPurchaseLabel}`, nowMs)) continue;
 
             const cleanDomain = matchedStore.domain.toLowerCase().replace(/^www\./, '');
             const targetUrl =
-              typeof item.sourceUrl === 'string' && item.sourceUrl.startsWith('https://')
-                ? item.sourceUrl
+              typeof item.u === 'string' && item.u.startsWith('https://')
+                ? item.u
                 : getStoreCouponLandingUrl(matchedStore);
 
+            // Synthesize title & description deterministically to avoid LLM output token bloat
             finalCoupons.push({
               id: `cpn-live-${matchedStore.id}-${code.toLowerCase()}`,
               storeId: matchedStore.id,
@@ -10221,13 +7780,15 @@ async function refreshStoreCoupons(): Promise<{
               storeDomain: cleanDomain,
               storeAccentHex: matchedStore.accentHex || '#EAB308',
               code,
-              title: String(item.title || `Cupom verificado ${matchedStore.name}`).slice(0, 100),
-              description: String(
-                item.description || `Cupom validado para compras em ${cleanDomain}.`,
-              ).slice(0, 180),
-              discountLabel: String(item.discountLabel || 'Desconto').slice(0, 24),
-              minPurchaseLabel: String(item.minPurchaseLabel || 'Consulte regras').slice(0, 40),
-              category: String(item.category || 'Ofertas').slice(0, 32),
+              title: `Cupom ${discountLabel} ${matchedStore.name}`.slice(0, 100),
+              description: `Cupom verificado para ${cleanDomain}${
+                minPurchaseLabel && minPurchaseLabel !== 'Consulte regras'
+                  ? ` · ${minPurchaseLabel}`
+                  : ''
+              }.`.slice(0, 180),
+              discountLabel,
+              minPurchaseLabel,
+              category: String(item.cat || 'Ofertas').slice(0, 32),
               affiliateUrl: buildAffiliateUrl(targetUrl, matchedStore),
               verifiedAt,
               nextRefreshAt,
@@ -10239,8 +7800,8 @@ async function refreshStoreCoupons(): Promise<{
         }
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
-        if (errMsg.includes('API_KEY_INVALID') || errMsg.includes('API key not valid')) {
-          lastRejectedGeminiKey = resolveCleanGeminiApiKey();
+        if (isGeminiAuthKeyError(err)) {
+          markGeminiKeyRejected();
           console.warn(
             '[Gemini] Chave GEMINI_API_KEY inválida (API_KEY_INVALID). Usando apenas cupons verificados diretamente nas lojas até que uma chave válida seja configurada.',
           );
@@ -11107,130 +8668,7 @@ async function runPriceScan(forceDropForProductId?: string): Promise<{
   return {updatedProducts, newAlerts};
 }
 
-function parseTelegramMigrationPayload(rawInput: string): ParsedTelegramRule[] {
-  const trimmed = rawInput.trim();
-  if (!trimmed) return [];
-
-  const availableIds = state.stores.map((s) => s.id);
-  const resolveStoreIds = (input?: string[] | string): string[] => {
-    if (!input) return availableIds.slice(0, 4);
-    const list = Array.isArray(input) ? input : String(input).split(/[,;|/\s]+/);
-    const matched = list
-      .map((item) => item.toLowerCase().trim())
-      .map((item) => {
-        if (item.includes('amaz')) return 'amazon';
-        if (item.includes('ml') || item.includes('mercado')) return 'mercadolivre';
-        if (item.includes('kabum')) return 'kabum';
-        if (item.includes('magalu') || item.includes('magazine')) return 'magalu';
-        if (item.includes('shopee')) return 'shopee';
-        if (item.includes('bahia')) return 'casasbahia';
-        const custom = state.stores.find((s) => s.id === item || s.name.toLowerCase().includes(item));
-        return custom ? custom.id : '';
-      })
-      .filter(Boolean);
-    return matched.length > 0 ? Array.from(new Set(matched)) : availableIds.slice(0, 4);
-  };
-
-  // 1. Try JSON array or object { products / rules / alerts }
-  try {
-    const parsed = JSON.parse(trimmed) as unknown;
-    const arr = Array.isArray(parsed)
-      ? parsed
-      : typeof parsed === 'object' && parsed !== null
-        ? ((parsed as Record<string, unknown>).rules ||
-            (parsed as Record<string, unknown>).products ||
-            (parsed as Record<string, unknown>).alerts ||
-            (parsed as Record<string, unknown>).monitors ||
-            [parsed])
-        : [];
-
-    if (Array.isArray(arr) && arr.length > 0) {
-      const results: ParsedTelegramRule[] = [];
-      for (const item of arr) {
-        if (typeof item !== 'object' || item === null) continue;
-        const rec = item as Record<string, unknown>;
-        const name = String(rec.name || rec.product || rec.produto || rec.keyword || rec.title || '').trim();
-        if (!name) continue;
-        const maxPrice = Number(rec.max_price || rec.targetMaxPrice || rec.preco_max || rec.max || rec.price || 2000);
-        const minPrice = Number(rec.min_price || rec.targetMinPrice || rec.preco_min || rec.min || Math.round(maxPrice * 0.72));
-        const minDiscount = Number(rec.min_discount || rec.desconto || rec.minDiscountPercent || 10);
-        const category = String(rec.category || rec.categoria || 'Importado Telegram');
-        const storeIds = resolveStoreIds((rec.stores || rec.lojas || rec.retailers) as string[] | string | undefined);
-        results.push({
-          name,
-          category,
-          targetMinPrice: Number.isFinite(minPrice) && minPrice > 0 ? Math.round(minPrice) : 500,
-          targetMaxPrice: Number.isFinite(maxPrice) && maxPrice > 0 ? Math.round(maxPrice) : 2000,
-          minDiscountPercent: Number.isFinite(minDiscount) ? minDiscount : 10,
-          storeIds,
-          sourceFormat: 'JSON Telegram Bot',
-        });
-      }
-      if (results.length > 0) return results;
-    }
-  } catch {
-    // Fall through to command / Python script parser
-  }
-
-  // 2. Parse Telegram bot commands or Python dict/list lines
-  // Examples:
-  // /monitorar PlayStation 5 Slim | 2800-3400 | amazon,kabum,magalu
-  // /add AirPods Pro 2 1200-1650 amazon,mercadolivre
-  const lines = trimmed
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l && !l.startsWith('#') && !l.startsWith('//'));
-
-  const rules: ParsedTelegramRule[] = [];
-  for (const line of lines) {
-    // Match pipe-delimited or command-based rule
-    const cleaned = line.replace(/^\/(monitorar|add|watch|alert|promo|track)\s+/i, '').trim();
-    const rangeMatch = cleaned.match(/(\d{2,6}(?:[.,]\d{1,2})?)\s*[-a–]\s*(\d{2,6}(?:[.,]\d{1,2})?)/);
-    const singlePriceMatch = cleaned.match(/(?:R\$\s*|<=?\s*|ate\s+|até\s+)(\d{2,6})/i);
-
-    if (rangeMatch || singlePriceMatch || line.includes('|')) {
-      const parts = cleaned.split('|').map((p) => p.trim());
-      let name = parts[0] || cleaned;
-      let minP = 0;
-      let maxP = 0;
-      let storePart = parts[2] || '';
-
-      if (rangeMatch) {
-        minP = Math.round(Number(rangeMatch[1].replace(',', '.')));
-        maxP = Math.round(Number(rangeMatch[2].replace(',', '.')));
-        if (parts.length === 1) {
-          name = cleaned.slice(0, rangeMatch.index).trim();
-          storePart = cleaned.slice((rangeMatch.index || 0) + rangeMatch[0].length).trim();
-        }
-      } else if (singlePriceMatch) {
-        maxP = Math.round(Number(singlePriceMatch[1]));
-        minP = Math.round(maxP * 0.72);
-        if (parts.length === 1) {
-          name = cleaned.slice(0, singlePriceMatch.index).trim();
-          storePart = cleaned.slice((singlePriceMatch.index || 0) + singlePriceMatch[0].length).trim();
-        }
-      } else {
-        maxP = 1800;
-        minP = 1250;
-      }
-
-      name = name.replace(/["'{}[\]]/g, '').trim();
-      if (name.length >= 2) {
-        rules.push({
-          name,
-          category: 'Migrado do Telegram',
-          targetMinPrice: Math.min(minP, maxP),
-          targetMaxPrice: Math.max(minP, maxP),
-          minDiscountPercent: 10,
-          storeIds: resolveStoreIds(storePart),
-          sourceFormat: line.startsWith('/') ? 'Comando Telegram' : 'Script / Lista',
-        });
-      }
-    }
-  }
-
-  return rules;
-}
+// parseTelegramMigrationPayload is imported from server-utils/telegramParser.ts.
 
 // Re-sync all alert and announced deal affiliate URLs whenever a store's affiliate configuration changes
 function refreshAffiliateLinksForStore(store: StoreConfig) {
@@ -12311,6 +9749,7 @@ async function startServer() {
       affiliateTemplate: String(body.affiliateTemplate || '{raw_url}?ref={id}').trim(),
       defaultShipping: String(body.defaultShipping || 'Frete padrão R$ 19,90').trim(),
       installmentsInfo: String(body.installmentsInfo || '10x sem juros').trim(),
+      isFavorite: Boolean(body.isFavorite),
       isCustom: true,
     };
 
@@ -12406,6 +9845,8 @@ async function startServer() {
         typeof body.defaultShipping === 'string' ? body.defaultShipping.trim() : current.defaultShipping,
       installmentsInfo:
         typeof body.installmentsInfo === 'string' ? body.installmentsInfo.trim() : current.installmentsInfo,
+      isFavorite:
+        typeof body.isFavorite === 'boolean' ? body.isFavorite : Boolean(current.isFavorite),
     };
 
     state.stores[idx] = updated;
@@ -14008,11 +11449,13 @@ async function startServer() {
     }
     if (
       state.botConfig.enabled &&
-      isWithinBotSchedule(state.botConfig) &&
-      whatsappGroupQueue.length > 0 &&
-      !isWhatsappQueueWorkerRunning
+      isWithinBotSchedule(state.botConfig)
     ) {
-      void runWhatsappGroupQueueWorker();
+      if (whatsappGroupQueue.length > 0 && !isWhatsappQueueWorkerRunning) {
+        void runWhatsappGroupQueueWorker();
+      } else {
+        requeuePendingGroupDealsOnReady({forceResetRetries: true});
+      }
     }
     res.json(state.botConfig);
   });
@@ -14126,17 +11569,82 @@ async function startServer() {
     });
   });
 
+  app.get('/api/health', async (req, res) => {
+    const forceProbe = String(req.query?.probe || '') === '1';
+    const strictMode = String(req.query?.strict || '') === '1';
+    let waHealth = getWhatsappConnectionHealth();
+    const lastCheckAgeMs = waHealth.lastHealthCheckAt
+      ? Date.now() - new Date(waHealth.lastHealthCheckAt).getTime()
+      : Infinity;
+
+    if (forceProbe) {
+      waHealth = await runWhatsappDirectHealthCheck({autoHeal: true, source: 'periodic'});
+    } else if (lastCheckAgeMs > 30_000) {
+      void runWhatsappDirectHealthCheck({autoHeal: true, source: 'periodic'});
+    }
+
+    const whatsappConnected = isWhatsappDirectConnected();
+    const hasConfiguredGroup = Boolean(String(state.botConfig.whatsappGroupJid || '').trim());
+    const overallHealthy = !hasConfiguredGroup || (whatsappConnected && waHealth.healthy);
+
+    const payload = {
+      ok: true,
+      healthy: overallHealthy,
+      brasiliaTime: formatBrasiliaTimestamp(),
+      serverTimeIso: new Date().toISOString(),
+      uptimeSec: Math.round(process.uptime()),
+      botEnabled: Boolean(state.botConfig.enabled),
+      whatsapp: {
+        connected: whatsappConnected,
+        healthy: waHealth.healthy,
+        status: waHealth.status,
+        wsReadyState: waHealth.wsReadyState,
+        isZombieSuspected: Boolean(waHealth.isZombieSuspected),
+        consecutiveSendFailures: waHealth.consecutiveSendFailures ?? 0,
+        consecutiveRecoveryFailures: waHealth.consecutiveRecoveryFailures ?? 0,
+        autoHealCount: waHealth.autoHealCount,
+        lastInboundFrameAt: waHealth.lastInboundFrameAt ?? null,
+        lastActivePingOkAt: waHealth.lastActivePingOkAt ?? null,
+        lastSuccessfulSendAt: waHealth.lastSuccessfulSendAt ?? null,
+        lastHealthCheckAt: waHealth.lastHealthCheckAt,
+      },
+      queue: {
+        pendingCount: whatsappGroupQueue.length,
+        isProcessing: isWhatsappQueueWorkerRunning,
+        lastSentAt: whatsappQueueStatus.lastSentAt || null,
+      },
+    };
+
+    if (strictMode && !overallHealthy) {
+      res.status(503).json(payload);
+      return;
+    }
+    res.json(payload);
+  });
+
   app.get('/api/bot/ping', (_req, res) => {
     const startHr = process.hrtime.bigint();
     const whatsappConnected = isWhatsappDirectConnected();
+    const waHealth = getWhatsappConnectionHealth();
+    const lastCheckAgeMs = waHealth.lastHealthCheckAt
+      ? Date.now() - new Date(waHealth.lastHealthCheckAt).getTime()
+      : Infinity;
+    if (lastCheckAgeMs > 45_000) {
+      void runWhatsappDirectHealthCheck({autoHeal: true, source: 'periodic'});
+    }
     const internalExecMs = Number(process.hrtime.bigint() - startHr) / 1_000_000;
     res.json({
       ok: true,
+      brasiliaTime: formatBrasiliaTimestamp(),
       serverTimeIso: new Date().toISOString(),
       botEnabled: Boolean(state.botConfig.enabled),
       lastScanAt: state.botConfig.lastScanAt || null,
       scanIntervalSec: state.botConfig.scanIntervalSec || 20,
       whatsappConnected,
+      whatsappHealthy: waHealth.healthy,
+      whatsappStatus: waHealth.status,
+      isZombieSuspected: Boolean(waHealth.isZombieSuspected),
+      consecutiveSendFailures: waHealth.consecutiveSendFailures ?? 0,
       queueSize: whatsappGroupQueue.length,
       wsClients: clients.size,
       serverInternalMs: Number(internalExecMs.toFixed(3)),
@@ -15182,6 +12690,8 @@ async function startServer() {
     }
     res.json({
       ...getWhatsappDirectStatus(),
+      groupJid: String(state.botConfig.whatsappGroupJid || '').trim(),
+      groupName: String(state.botConfig.whatsappGroupName || '').trim(),
       serverBootId: SERVER_BOOT_ID,
     });
   });
@@ -15197,6 +12707,8 @@ async function startServer() {
       await runWhatsappDirectHealthCheck({autoHeal, source});
       res.json({
         ...getWhatsappDirectStatus(),
+        groupJid: String(state.botConfig.whatsappGroupJid || '').trim(),
+        groupName: String(state.botConfig.whatsappGroupName || '').trim(),
         serverBootId: SERVER_BOOT_ID,
       });
     } catch (err) {
@@ -15410,10 +12922,19 @@ async function startServer() {
         broadcast('botConfig:synced', state.botConfig);
       }
 
+      if (imported.ok) {
+        requeuePendingGroupDealsOnReady({forceResetRetries: true});
+      }
+
       res.json({
         ok: true,
         alreadyActive: Boolean(imported.alreadyActive),
-        status: {...imported.status, serverBootId: SERVER_BOOT_ID},
+        status: {
+          ...imported.status,
+          groupJid: String(state.botConfig.whatsappGroupJid || '').trim(),
+          groupName: String(state.botConfig.whatsappGroupName || '').trim(),
+          serverBootId: SERVER_BOOT_ID,
+        },
       });
     } catch (err) {
       res.status(500).json({
@@ -15800,6 +13321,10 @@ async function startServer() {
       );
     }
 
+    if (resolvedTargetJid) {
+      requeuePendingGroupDealsOnReady({forceResetRetries: true});
+    }
+
     res.json({ok: true, ...buildMirrorCloudSnapshot()});
   });
 
@@ -15831,13 +13356,13 @@ async function startServer() {
 
   app.post('/api/telegram/preview', (req, res) => {
     const raw = String(req.body?.payload || '');
-    const parsed = parseTelegramMigrationPayload(raw);
+    const parsed = parseTelegramMigrationPayload(raw, state.stores);
     res.json({rules: parsed});
   });
 
   app.post('/api/telegram/import', (req, res) => {
     const raw = String(req.body?.payload || '');
-    const parsed = parseTelegramMigrationPayload(raw);
+    const parsed = parseTelegramMigrationPayload(raw, state.stores);
     if (parsed.length === 0) {
       res.status(400).json({error: 'Nenhuma regra válida encontrada no texto enviado.'});
       return;
@@ -15905,1493 +13430,13 @@ async function startServer() {
     });
   });
 
-  // --- Travel / Flight Fare Comparison & Alerts ---
-
-  interface AirlineMeta {
-    code: string;
-    name: string;
-    accent: string;
-    domain: string;
-    officialUrl: string;
-    multiplier: number;
-    baggage: string;
-    hub?: string;
-    regions?: string[];
-  }
-
-  const NATIONAL_AIRLINES: AirlineMeta[] = [
-    {
-      code: 'LA',
-      name: 'LATAM Airlines Brasil',
-      accent: '#E11D48',
-      domain: 'latamairlines.com',
-      officialUrl: 'https://www.latamairlines.com/br/pt',
-      multiplier: 1.0,
-      baggage: '10kg mão + item pessoal',
-    },
-    {
-      code: 'G3',
-      name: 'GOL Linhas Aéreas',
-      accent: '#EA580C',
-      domain: 'voegol.com.br',
-      officialUrl: 'https://www.voegol.com.br/br/voos',
-      multiplier: 0.96,
-      baggage: '10kg mão + item pessoal',
-    },
-    {
-      code: 'AD',
-      name: 'Azul Linhas Aéreas',
-      accent: '#2563EB',
-      domain: 'voeazul.com.br',
-      officialUrl: 'https://www.voeazul.com.br/br/pt/home',
-      multiplier: 1.04,
-      baggage: '10kg mão + item pessoal',
-    },
-    {
-      code: '2Z',
-      name: 'Voepass Regional',
-      accent: '#CA8A04',
-      domain: 'voepass.com.br',
-      officialUrl: 'https://www.voepass.com.br',
-      multiplier: 0.91,
-      baggage: '10kg mão',
-    },
-  ];
-
-  const INTERNATIONAL_AIRLINES: AirlineMeta[] = [
-    {code: 'LA', name: 'LATAM Airlines', accent: '#E11D48', domain: 'latamairlines.com', officialUrl: 'https://www.latamairlines.com/br/pt', multiplier: 1.0, baggage: '10kg mão + 23kg despachada', hub: 'GRU', regions: ['América do Sul', 'América do Norte', 'Caribe & América Central', 'Europa', 'África']},
-    {code: 'AD', name: 'Azul Internacional', accent: '#2563EB', domain: 'voeazul.com.br', officialUrl: 'https://www.voeazul.com.br/br/pt/home', multiplier: 1.02, baggage: '10kg mão + 23kg despachada', hub: 'VCP', regions: ['América do Sul', 'América do Norte', 'Europa']},
-    {code: 'G3', name: 'GOL Linhas Aéreas', accent: '#EA580C', domain: 'voegol.com.br', officialUrl: 'https://www.voegol.com.br/br/voos', multiplier: 0.92, baggage: '10kg mão', hub: 'GRU', regions: ['América do Sul', 'América do Norte', 'Caribe & América Central']},
-    {code: 'CM', name: 'Copa Airlines', accent: '#1D4ED8', domain: 'copaair.com', officialUrl: 'https://www.copaair.com/pt-br', multiplier: 0.95, baggage: '10kg mão + 23kg despachada', hub: 'PTY', regions: ['América do Sul', 'América do Norte', 'Caribe & América Central']},
-    {code: 'AA', name: 'American Airlines', accent: '#0284C7', domain: 'aa.com', officialUrl: 'https://www.aa.com.br/homePage.do?locale=pt_BR', multiplier: 1.08, baggage: '10kg mão + 23kg despachada', hub: 'MIA', regions: ['América do Norte', 'Caribe & América Central']},
-    {code: 'UA', name: 'United Airlines', accent: '#2563EB', domain: 'united.com', officialUrl: 'https://www.united.com/pt/br/', multiplier: 1.11, baggage: '10kg mão + 23kg despachada', hub: 'IAH', regions: ['América do Norte', 'Oriente Médio & Ásia']},
-    {code: 'DL', name: 'Delta Air Lines', accent: '#DC2626', domain: 'delta.com', officialUrl: 'https://pt.delta.com/br/pt', multiplier: 1.09, baggage: '10kg mão + 23kg despachada', hub: 'ATL', regions: ['América do Norte', 'Caribe & América Central']},
-    {code: 'AC', name: 'Air Canada', accent: '#DC2626', domain: 'aircanada.com', officialUrl: 'https://www.aircanada.com/br/pt/aco/home.html', multiplier: 1.06, baggage: '10kg mão + 23kg despachada', hub: 'YYZ', regions: ['América do Norte', 'Oriente Médio & Ásia']},
-    {code: 'AM', name: 'Aeroméxico', accent: '#1E40AF', domain: 'aeromexico.com', officialUrl: 'https://www.aeromexico.com/pt-br', multiplier: 0.99, baggage: '10kg mão + 23kg despachada', hub: 'MEX', regions: ['América do Norte', 'Caribe & América Central']},
-    {code: 'AR', name: 'Aerolíneas Argentinas', accent: '#0EA5E9', domain: 'aerolineas.com.ar', officialUrl: 'https://www.aerolineas.com.ar/pt-br', multiplier: 0.94, baggage: '10kg mão + 15kg despachada', hub: 'AEP', regions: ['América do Sul']},
-    {code: 'H2', name: 'Sky Airline', accent: '#7C3AED', domain: 'skyairline.com', officialUrl: 'https://www.skyairline.com/brasil', multiplier: 0.84, baggage: 'Item pessoal + 10kg', hub: 'SCL', regions: ['América do Sul']},
-    {code: 'JA', name: 'JetSMART', accent: '#BE123C', domain: 'jetsmart.com', officialUrl: 'https://jetsmart.com/br/pt/', multiplier: 0.81, baggage: 'Item pessoal', hub: 'SCL', regions: ['América do Sul']},
-    {code: 'AV', name: 'Avianca', accent: '#DC2626', domain: 'avianca.com', officialUrl: 'https://www.avianca.com/br/pt/', multiplier: 0.93, baggage: '10kg mão', hub: 'BOG', regions: ['América do Sul', 'América do Norte', 'Caribe & América Central', 'Europa']},
-    {code: 'TP', name: 'TAP Air Portugal', accent: '#16A34A', domain: 'flytap.com', officialUrl: 'https://www.flytap.com/pt-br/', multiplier: 1.01, baggage: '10kg mão + 23kg despachada', hub: 'LIS', regions: ['Europa', 'África']},
-    {code: 'IB', name: 'Iberia', accent: '#DC2626', domain: 'iberia.com', officialUrl: 'https://www.iberia.com/br/', multiplier: 1.04, baggage: '10kg mão + 23kg despachada', hub: 'MAD', regions: ['Europa']},
-    {code: 'UX', name: 'Air Europa', accent: '#0284C7', domain: 'aireuropa.com', officialUrl: 'https://www.aireuropa.com/br/pt/home', multiplier: 0.94, baggage: '10kg mão + 23kg despachada', hub: 'MAD', regions: ['Europa']},
-    {code: 'AF', name: 'Air France', accent: '#1D4ED8', domain: 'airfrance.com.br', officialUrl: 'https://www.airfrance.com.br/', multiplier: 1.12, baggage: '10kg mão + 23kg despachada', hub: 'CDG', regions: ['Europa', 'Oriente Médio & Ásia', 'África']},
-    {code: 'KL', name: 'KLM Royal Dutch', accent: '#0284C7', domain: 'klm.com.br', officialUrl: 'https://www.klm.com.br/', multiplier: 1.10, baggage: '10kg mão + 23kg despachada', hub: 'AMS', regions: ['Europa', 'Oriente Médio & Ásia']},
-    {code: 'BA', name: 'British Airways', accent: '#1E3A8A', domain: 'britishairways.com', officialUrl: 'https://www.britishairways.com/travel/home/public/pt_br/', multiplier: 1.15, baggage: '10kg mão + 23kg despachada', hub: 'LHR', regions: ['Europa', 'Oriente Médio & Ásia']},
-    {code: 'LH', name: 'Lufthansa', accent: '#CA8A04', domain: 'lufthansa.com', officialUrl: 'https://www.lufthansa.com/br/pt/homepage', multiplier: 1.14, baggage: '10kg mão + 23kg despachada', hub: 'FRA', regions: ['Europa', 'Oriente Médio & Ásia']},
-    {code: 'LX', name: 'SWISS International', accent: '#DC2626', domain: 'swiss.com', officialUrl: 'https://www.swiss.com/br/pt/homepage', multiplier: 1.16, baggage: '10kg mão + 23kg despachada', hub: 'ZRH', regions: ['Europa']},
-    {code: 'AZ', name: 'ITA Airways', accent: '#0369A1', domain: 'ita-airways.com', officialUrl: 'https://www.ita-airways.com/pt_br', multiplier: 1.03, baggage: '10kg mão + 23kg despachada', hub: 'FCO', regions: ['Europa']},
-    {code: 'TK', name: 'Turkish Airlines', accent: '#DC2626', domain: 'turkishairlines.com', officialUrl: 'https://www.turkishairlines.com/pt-br/', multiplier: 1.07, baggage: '10kg mão + 2x23kg despachadas', hub: 'IST', regions: ['Europa', 'Oriente Médio & Ásia', 'África']},
-    {code: 'EK', name: 'Emirates', accent: '#B91C1C', domain: 'emirates.com', officialUrl: 'https://www.emirates.com/br/portuguese/', multiplier: 1.24, baggage: '7kg mão + 2x23kg despachadas', hub: 'DXB', regions: ['Oriente Médio & Ásia', 'África']},
-    {code: 'QR', name: 'Qatar Airways', accent: '#7F1D1D', domain: 'qatarairways.com', officialUrl: 'https://www.qatarairways.com/pt-br/homepage.html', multiplier: 1.21, baggage: '7kg mão + 2x23kg despachadas', hub: 'DOH', regions: ['Oriente Médio & Ásia', 'África']},
-    {code: 'ET', name: 'Ethiopian Airlines', accent: '#15803D', domain: 'ethiopianairlines.com', officialUrl: 'https://www.ethiopianairlines.com/br', multiplier: 0.96, baggage: '7kg mão + 2x23kg despachadas', hub: 'ADD', regions: ['África', 'Oriente Médio & Ásia']},
-  ];
-
-  const ALL_OFFICIAL_AIRLINE_DOMAINS = Array.from(
-    new Set([...NATIONAL_AIRLINES, ...INTERNATIONAL_AIRLINES].map((a) => a.domain)),
-  );
-
-  const THIRD_PARTY_OTA_DOMAINS = [
-    'decolar.com',
-    'kayak.com',
-    'skyscanner.com',
-    'maxmilhas.com',
-    '123milhas.com',
-    'expedia.',
-    'booking.com',
-    'kiwi.com',
-    'edreams.',
-    'viajanet.',
-    'submarinoviagens',
-    'hurb.',
-    'almundo.',
-    'trip.com',
-    'gotogate',
-    'mytrip',
-    'momondo',
-    'mundi.com',
-    'voopter',
-    'melhoresdestinos',
-  ];
-
-  function isThirdPartyOtaUrl(url: string): boolean {
-    const lower = url.toLowerCase();
-    return THIRD_PARTY_OTA_DOMAINS.some((ota) => lower.includes(ota));
-  }
-
-  function isOfficialAirlineUrl(url: string): boolean {
-    const lower = url.toLowerCase();
-    return ALL_OFFICIAL_AIRLINE_DOMAINS.some((dom) => lower.includes(dom));
-  }
-
-  function calcHaversineKm(a: Airport, b: Airport): number {
-    const toRad = (deg: number) => (deg * Math.PI) / 180;
-    const R = 6371;
-    const dLat = toRad(b.lat - a.lat);
-    const dLon = toRad(b.lon - a.lon);
-    const lat1 = toRad(a.lat);
-    const lat2 = toRad(b.lat);
-    const h =
-      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-      Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
-    return Math.max(120, Math.round(2 * R * Math.asin(Math.sqrt(h))));
-  }
-
-  function hashSeed(str: string): number {
-    let h = 2166136261;
-    for (let i = 0; i < str.length; i++) {
-      h ^= str.charCodeAt(i);
-      h = Math.imul(h, 16777619);
-    }
-    return Math.abs(h);
-  }
-
-  interface ParsedLiveFlight {
-    carrierCode: string;
-    airlineNames: string[];
-    isMultiAirline: boolean;
-    flightNumber: string;
-    aircraft?: string;
-    departureTime: string;
-    arrivalTime: string;
-    durationMinutes: number;
-    stops: number;
-    stopAirports: string[];
-    priceBrl: number;
-  }
-
-  interface LiveFlightsCachePayload {
-    flights: ParsedLiveFlight[];
-    historyPoints: Array<{timestampMs: number; priceBrl: number}>;
-    typicalPriceLow?: number;
-    typicalPriceHigh?: number;
-    fetchedAt: string;
-  }
-
-  const flightLiveCache = new Map<string, {expiresAt: number; data: LiveFlightsCachePayload}>();
-  const FLIGHT_CACHE_TTL_MS = 3 * 60 * 1000;
-
-  const encodeVarint = (val: number): number[] => {
-    const bytes: number[] = [];
-    let v = val >>> 0;
-    while (v > 0x7f) {
-      bytes.push((v & 0x7f) | 0x80);
-      v >>>= 7;
-    }
-    bytes.push(v);
-    return bytes;
-  };
-  const pbVarint = (fieldNum: number, val: number): number[] => [
-    ...encodeVarint((fieldNum << 3) | 0),
-    ...encodeVarint(val),
-  ];
-  const pbBytes = (fieldNum: number, buf: number[]): number[] => [
-    ...encodeVarint((fieldNum << 3) | 2),
-    ...encodeVarint(buf.length),
-    ...buf,
-  ];
-  const pbString = (fieldNum: number, str: string): number[] =>
-    pbBytes(fieldNum, Array.from(Buffer.from(str, 'utf8')));
-
-  function buildGoogleFlightsTfsUrl(opts: {
-    originIata: string;
-    destIata: string;
-    departureDate: string;
-    returnDate?: string;
-    tripType: 'roundtrip' | 'oneway';
-    passengers: number;
-    cabinClass: FlightComparisonResult['cabinClass'];
-    airlineCode?: string;
-  }): string {
-    const isRT = opts.tripType === 'roundtrip' && Boolean(opts.returnDate);
-    const seatCode =
-      opts.cabinClass === 'Executiva' ? 3 : opts.cabinClass === 'Econômica Premium' ? 2 : 1;
-    // Skip carrier filter for multi-airline itineraries or 2Z (Voepass codeshares)
-    const carrierFilter =
-      opts.airlineCode && opts.airlineCode !== '2Z' && opts.airlineCode !== 'MULTI'
-        ? opts.airlineCode
-        : undefined;
-
-    const encodeAirport = (iata: string): number[] => [
-      ...pbVarint(1, 1),
-      ...pbString(2, iata),
-    ];
-    const encodeLeg = (dateStr: string, fromIata: string, toIata: string): number[] => [
-      ...pbString(2, dateStr),
-      ...(carrierFilter ? pbString(6, carrierFilter) : []),
-      ...pbBytes(13, encodeAirport(fromIata)),
-      ...pbBytes(14, encodeAirport(toIata)),
-    ];
-
-    const paxBytes: number[] = [];
-    for (let i = 0; i < opts.passengers; i++) {
-      paxBytes.push(...pbVarint(8, 1));
-    }
-
-    const payload: number[] = [
-      ...pbVarint(1, 28),
-      ...pbVarint(2, 2),
-      ...pbBytes(3, encodeLeg(opts.departureDate, opts.originIata, opts.destIata)),
-      ...(isRT && opts.returnDate
-        ? pbBytes(3, encodeLeg(opts.returnDate, opts.destIata, opts.originIata))
-        : []),
-      ...paxBytes,
-      ...pbVarint(9, seatCode),
-      ...pbVarint(19, isRT ? 1 : 2),
-    ];
-
-    const tfs = Buffer.from(payload)
-      .toString('base64')
-      .replace(/\+/g, '-')
-      .replace(/\//g, '_')
-      .replace(/=+$/, '');
-
-    return `https://www.google.com/travel/flights/search?tfs=${tfs}&hl=pt-BR&curr=BRL&gl=BR`;
-  }
-
-  function formatGoogleHm(tuple: unknown): string {
-    if (!Array.isArray(tuple)) return '--:--';
-    const h = typeof tuple[0] === 'number' ? tuple[0] : 0;
-    const m = typeof tuple[1] === 'number' ? tuple[1] : 0;
-    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
-  }
-
-  function computeDayOffsetSuffix(depDateTuple: unknown, arrDateTuple: unknown): string {
-    if (
-      !Array.isArray(depDateTuple) ||
-      !Array.isArray(arrDateTuple) ||
-      depDateTuple.length < 3 ||
-      arrDateTuple.length < 3
-    ) {
-      return '';
-    }
-    const depUtc = Date.UTC(Number(depDateTuple[0]), Number(depDateTuple[1]) - 1, Number(depDateTuple[2]));
-    const arrUtc = Date.UTC(Number(arrDateTuple[0]), Number(arrDateTuple[1]) - 1, Number(arrDateTuple[2]));
-    const diff = Math.round((arrUtc - depUtc) / 86400000);
-    return diff > 0 ? ` (+${diff})` : '';
-  }
-
-  async function fetchLiveGoogleFlights(opts: {
-    originIata: string;
-    destIata: string;
-    departureDate: string;
-    returnDate?: string;
-    tripType: 'roundtrip' | 'oneway';
-    passengers: number;
-    cabinClass: FlightComparisonResult['cabinClass'];
-    forceRefresh?: boolean;
-  }): Promise<LiveFlightsCachePayload> {
-    const cacheKey = `${opts.originIata}|${opts.destIata}|${opts.departureDate}|${opts.returnDate || ''}|${opts.tripType}|${opts.passengers}|${opts.cabinClass}`;
-    const cached = flightLiveCache.get(cacheKey);
-    if (!opts.forceRefresh && cached && cached.expiresAt > Date.now()) {
-      return cached.data;
-    }
-
-    const searchUrl = buildGoogleFlightsTfsUrl({
-      originIata: opts.originIata,
-      destIata: opts.destIata,
-      departureDate: opts.departureDate,
-      returnDate: opts.returnDate,
-      tripType: opts.tripType,
-      passengers: opts.passengers,
-      cabinClass: opts.cabinClass,
-    });
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 14000);
-
-    try {
-      const resp = await fetch(searchUrl, {
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          Cookie: 'CONSENT=PENDING+987; SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiAo_CmBg',
-        },
-        signal: controller.signal,
-      });
-
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status} ao consultar tarifas em tempo real`);
-      }
-
-      const html = await resp.text();
-      const extractGoogleFlightsPayload = (sourceHtml: string): unknown[] | null => {
-        const candidates: Array<{key: string; data: unknown[]}> = [];
-        const cbRegex = /AF_initDataCallback\(\{key:\s*'([^']+)'/g;
-        let m: RegExpExecArray | null;
-        while ((m = cbRegex.exec(sourceHtml)) !== null) {
-          const key = m[1];
-          const searchWindowEnd = Math.min(sourceHtml.length, m.index + 400);
-          const dataIdx = sourceHtml.indexOf('data:', m.index);
-          if (dataIdx === -1 || dataIdx > searchWindowEnd) continue;
-
-          // Locate the start of the JSON array after "data:" (or "data:function(){return ")
-          let arrStart = dataIdx + 5;
-          while (arrStart < sourceHtml.length && /\s/.test(sourceHtml[arrStart])) arrStart++;
-          if (sourceHtml.startsWith('function', arrStart)) {
-            const retIdx = sourceHtml.indexOf('return', arrStart);
-            if (retIdx === -1 || retIdx > arrStart + 80) continue;
-            arrStart = retIdx + 6;
-            while (arrStart < sourceHtml.length && /\s/.test(sourceHtml[arrStart])) arrStart++;
-          }
-          if (sourceHtml[arrStart] !== '[') continue;
-
-          const jsonSlice = extractBalancedJson(sourceHtml, arrStart, '[');
-          if (!jsonSlice) continue;
-
-          try {
-            const parsedArr = JSON.parse(jsonSlice) as unknown[];
-            if (Array.isArray(parsedArr)) {
-              candidates.push({key, data: parsedArr});
-            }
-          } catch {
-            // Skip malformed callback block safely
-          }
-        }
-
-        const hasFlightOffers = (arr: unknown[]): boolean => {
-          const b = Array.isArray((arr[2] as unknown[])?.[0]) ? ((arr[2] as unknown[])[0] as unknown[]) : [];
-          const o = Array.isArray((arr[3] as unknown[])?.[0]) ? ((arr[3] as unknown[])[0] as unknown[]) : [];
-          return b.length > 0 || o.length > 0;
-        };
-
-        const ds1WithOffers = candidates.find((c) => c.key === 'ds:1' && hasFlightOffers(c.data));
-        if (ds1WithOffers) return ds1WithOffers.data;
-
-        const anyWithOffers = candidates.find((c) => hasFlightOffers(c.data));
-        if (anyWithOffers) return anyWithOffers.data;
-
-        const ds1Fallback = candidates.find((c) => c.key === 'ds:1');
-        return ds1Fallback ? ds1Fallback.data : null;
-      };
-
-      const data = extractGoogleFlightsPayload(html);
-      if (!data) {
-        throw new Error('Não foi possível extrair os dados de tarifas ao vivo para esta consulta.');
-      }
-
-      const bestArr = Array.isArray((data[2] as unknown[])?.[0]) ? ((data[2] as unknown[])[0] as unknown[]) : [];
-      const otherArr = Array.isArray((data[3] as unknown[])?.[0]) ? ((data[3] as unknown[])[0] as unknown[]) : [];
-      const rawItems = [...bestArr, ...otherArr];
-
-      const flights: ParsedLiveFlight[] = [];
-      const seenKeys = new Set<string>();
-
-      for (const rawItem of rawItems) {
-        if (!Array.isArray(rawItem) || !Array.isArray(rawItem[0])) continue;
-        const info = rawItem[0] as unknown[];
-        const priceInfo = Array.isArray(rawItem[1]) ? (rawItem[1] as unknown[]) : [];
-        const priceTuple = Array.isArray(priceInfo[0]) ? (priceInfo[0] as unknown[]) : [];
-        const priceBrl = typeof priceTuple[1] === 'number' ? Math.round(priceTuple[1]) : 0;
-        if (priceBrl <= 0) continue;
-
-        const segments = Array.isArray(info[2]) ? (info[2] as unknown[][]) : [];
-        const rawCarrierCode = typeof info[0] === 'string' ? info[0] : '';
-        const airlineNames = Array.isArray(info[1])
-          ? (info[1] as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
-          : [];
-
-        const firstSegCarrier =
-          segments[0] && Array.isArray(segments[0][22]) && typeof segments[0][22][0] === 'string'
-            ? String(segments[0][22][0]).toUpperCase()
-            : '';
-
-        const isMultiAirline =
-          rawCarrierCode.toLowerCase() === 'multi' ||
-          airlineNames.length > 1 ||
-          !rawCarrierCode;
-
-        const carrierCode = isMultiAirline
-          ? firstSegCarrier || 'MULTI'
-          : rawCarrierCode.toUpperCase();
-
-        const flightNumbers = segments
-          .map((seg) => {
-            const carrierMeta = Array.isArray(seg[22]) ? seg[22] : [];
-            const c = typeof carrierMeta[0] === 'string' ? carrierMeta[0].toUpperCase() : '';
-            const n = typeof carrierMeta[1] === 'string' || typeof carrierMeta[1] === 'number' ? String(carrierMeta[1]) : '';
-            return c && n ? `${c} ${n}` : '';
-          })
-          .filter(Boolean);
-
-        const flightNumber = flightNumbers.length > 0 ? flightNumbers.join(' + ') : `${carrierCode} —`;
-        const aircraft =
-          segments[0] && typeof segments[0][17] === 'string' && segments[0][17].trim()
-            ? segments[0][17].trim()
-            : undefined;
-
-        const departureTime = formatGoogleHm(info[5]);
-        const arrivalTime = `${formatGoogleHm(info[8])}${computeDayOffsetSuffix(info[4], info[7])}`;
-        const durationMinutes =
-          typeof info[9] === 'number' && info[9] > 0 ? Math.round(info[9]) : 0;
-        const stops = Math.max(0, segments.length - 1);
-        const stopAirports = segments
-          .slice(0, -1)
-          .map((seg) => (typeof seg[6] === 'string' ? seg[6].toUpperCase() : ''))
-          .filter(Boolean);
-
-        const dedupeKey = `${carrierCode}|${flightNumber}|${departureTime}|${arrivalTime}|${priceBrl}`;
-        if (seenKeys.has(dedupeKey)) continue;
-        seenKeys.add(dedupeKey);
-
-        flights.push({
-          carrierCode,
-          airlineNames: airlineNames.length > 0 ? airlineNames : [carrierCode],
-          isMultiAirline,
-          flightNumber,
-          aircraft,
-          departureTime,
-          arrivalTime,
-          durationMinutes,
-          stops,
-          stopAirports,
-          priceBrl,
-        });
-      }
-
-      // Extract real historical price trend & typical price band from data[5]
-      const insights = Array.isArray(data[5]) ? (data[5] as unknown[]) : [];
-      const typicalPriceLow =
-        Array.isArray(insights[4]) && typeof (insights[4] as unknown[])[1] === 'number'
-          ? Math.round(Number((insights[4] as unknown[])[1]))
-          : undefined;
-      const typicalPriceHigh =
-        Array.isArray(insights[5]) && typeof (insights[5] as unknown[])[1] === 'number'
-          ? Math.round(Number((insights[5] as unknown[])[1]))
-          : undefined;
-
-      const historyRaw =
-        Array.isArray(insights[10]) && Array.isArray((insights[10] as unknown[])[0])
-          ? ((insights[10] as unknown[])[0] as unknown[])
-          : [];
-      const historyPoints: Array<{timestampMs: number; priceBrl: number}> = [];
-      for (const pt of historyRaw) {
-        if (Array.isArray(pt) && typeof pt[0] === 'number' && typeof pt[1] === 'number' && pt[1] > 0) {
-          historyPoints.push({timestampMs: pt[0], priceBrl: Math.round(pt[1])});
-        }
-      }
-
-      const payload: LiveFlightsCachePayload = {
-        flights,
-        historyPoints,
-        typicalPriceLow,
-        typicalPriceHigh,
-        fetchedAt: new Date().toISOString(),
-      };
-
-      const nowTs = Date.now();
-      for (const [k, entry] of flightLiveCache.entries()) {
-        if (entry.expiresAt <= nowTs) {
-          flightLiveCache.delete(k);
-        }
-      }
-      while (flightLiveCache.size >= 200) {
-        const oldestKey = flightLiveCache.keys().next().value;
-        if (oldestKey === undefined) break;
-        flightLiveCache.delete(oldestKey);
-      }
-      flightLiveCache.set(cacheKey, {
-        expiresAt: nowTs + FLIGHT_CACHE_TTL_MS,
-        data: payload,
-      });
-
-      return payload;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  const AIRLINE_BY_CODE = new Map<string, AirlineMeta>();
-  for (const al of [...INTERNATIONAL_AIRLINES, ...NATIONAL_AIRLINES]) {
-    AIRLINE_BY_CODE.set(al.code.toUpperCase(), al);
-  }
-
-  const suggestBestInternationalHub = (domestic: Airport, foreign: Airport): Airport => {
-    const findHub = (code: string) =>
-      BRAZILIAN_INTERNATIONAL_AIRPORTS.find((a) => a.iata === code) ||
-      BRAZILIAN_INTERNATIONAL_AIRPORTS[0];
-
-    if (domestic.hasInternationalFlights) {
-      return domestic;
-    }
-
-    const pickNearest = (codes: string[]): Airport => {
-      const candidates = codes
-        .map((c) => BRAZILIAN_INTERNATIONAL_AIRPORTS.find((a) => a.iata === c))
-        .filter((a): a is Airport => Boolean(a));
-      if (candidates.length === 0) return findHub('GRU');
-      return candidates.sort(
-        (a, b) => calcHaversineKm(domestic, a) - calcHaversineKm(domestic, b),
-      )[0];
-    };
-
-    if (domestic.region === 'Nordeste') {
-      if (['LIS', 'OPO', 'MAD', 'BCN', 'CDG', 'ORY'].includes(foreign.iata)) {
-        return pickNearest(['REC', 'FOR', 'SSA']);
-      }
-      if (['MIA', 'MCO', 'FLL', 'PTY'].includes(foreign.iata)) {
-        return pickNearest(['FOR', 'REC', 'BSB', 'GRU']);
-      }
-      return findHub('GRU');
-    }
-
-    if (domestic.region === 'Sul') {
-      if (foreign.region === 'América do Sul') {
-        return pickNearest(['POA', 'CWB', 'FLN', 'GRU']);
-      }
-      return findHub('GRU');
-    }
-
-    if (domestic.region === 'Centro-Oeste') {
-      if (['MIA', 'MCO', 'FLL', 'PTY', 'CUN', 'LIS', 'EZE', 'AEP', 'SCL', 'LIM', 'BOG'].includes(foreign.iata)) {
-        return findHub('BSB');
-      }
-      return findHub('GRU');
-    }
-
-    if (domestic.region === 'Norte') {
-      if (['MIA', 'FLL', 'PTY', 'LIS'].includes(foreign.iata)) {
-        return pickNearest(['MAO', 'BEL', 'BSB']);
-      }
-      return findHub('GRU');
-    }
-
-    // Sudeste (ES, MG, RJ, SP) & intercontinental default: Guarulhos (GRU) connects to all international destinations
-    return findHub('GRU');
-  };
-
-  app.post('/api/flights/compare', async (req, res) => {
-    const body = req.body || {};
-    const scope: TravelScope = body.scope === 'international' ? 'international' : 'national';
-    const originCode = String(body.originIata || (scope === 'national' ? 'VIX' : 'GRU')).toUpperCase();
-    const destCode = String(body.destinationIata || (scope === 'national' ? 'GRU' : 'LIS')).toUpperCase();
-    const rawHubInput = String(body.connectionHubIata || 'auto').trim().toUpperCase();
-    const rawDepartureDate = String(
-      body.departureDate || new Date(Date.now() + 21 * 86400000).toISOString().slice(0, 10),
-    );
-    const returnDate = body.returnDate ? String(body.returnDate) : undefined;
-    const tripType: 'roundtrip' | 'oneway' | 'returnonly' =
-      body.tripType === 'returnonly'
-        ? 'returnonly'
-        : body.tripType === 'oneway'
-          ? 'oneway'
-          : 'roundtrip';
-    const googleTripType: 'roundtrip' | 'oneway' =
-      tripType === 'roundtrip' ? 'roundtrip' : 'oneway';
-    const departureDate =
-      tripType === 'returnonly' && returnDate ? returnDate : rawDepartureDate;
-    const effectiveReturnDate = googleTripType === 'roundtrip' ? returnDate : undefined;
-    const passengers = Math.max(1, Math.min(9, Number(body.passengers) || 1));
-    const avoidThirdParty = body.avoidThirdParty !== false;
-    const forceRefresh = body.forceRefresh === true;
-    const cabinClass: FlightComparisonResult['cabinClass'] =
-      body.cabinClass === 'Executiva' || body.cabinClass === 'Econômica Premium'
-        ? body.cabinClass
-        : 'Econômica';
-
-    let origin: Airport | undefined;
-    let destination: Airport | undefined;
-
-    if (scope === 'international') {
-      const brOrigin = BRAZILIAN_AIRPORTS.find((a) => a.iata === originCode);
-      const intlDest = INTERNATIONAL_DESTINATIONS.find((a) => a.iata === destCode);
-      const intlOrigin = INTERNATIONAL_DESTINATIONS.find((a) => a.iata === originCode);
-      const brDest = BRAZILIAN_AIRPORTS.find((a) => a.iata === destCode);
-
-      if (brOrigin && intlDest) {
-        origin = brOrigin;
-        destination = intlDest;
-      } else if (intlOrigin && brDest) {
-        origin = intlOrigin;
-        destination = brDest;
-      }
-    } else {
-      origin = BRAZILIAN_AIRPORTS.find((a) => a.iata === originCode);
-      destination = BRAZILIAN_AIRPORTS.find((a) => a.iata === destCode);
-    }
-
-    if (!origin || !destination) {
-      res.status(400).json({
-        error:
-          scope === 'international'
-            ? 'Para voos internacionais, selecione uma rota entre qualquer aeroporto brasileiro e um destino internacional válido.'
-            : 'Selecione aeroportos brasileiros válidos de origem e destino.',
-      });
-      return;
-    }
-
-    if (origin.iata === destination.iata) {
-      res.status(400).json({error: 'O aeroporto de origem e destino não podem ser iguais.'});
-      return;
-    }
-
-    if (tripType === 'roundtrip' && effectiveReturnDate && effectiveReturnDate < departureDate) {
-      res.status(400).json({error: 'A data de volta deve ser igual ou posterior à data de ida.'});
-      return;
-    }
-
-    const brazilianEndpoint =
-      scope === 'international' ? (origin.isBrazilian ? origin : destination) : undefined;
-    const foreignEndpoint =
-      scope === 'international' ? (origin.isBrazilian ? destination : origin) : undefined;
-
-    const explicitHubCandidate =
-      scope === 'international' && rawHubInput && rawHubInput !== 'AUTO'
-        ? BRAZILIAN_INTERNATIONAL_AIRPORTS.find((a) => a.iata === rawHubInput)
-        : undefined;
-    const requestedHub =
-      explicitHubCandidate && brazilianEndpoint && explicitHubCandidate.iata !== brazilianEndpoint.iata
-        ? explicitHubCandidate
-        : undefined;
-
-    const needsConnectionHub =
-      scope === 'international' &&
-      Boolean(brazilianEndpoint && foreignEndpoint) &&
-      (!brazilianEndpoint!.hasInternationalFlights || Boolean(requestedHub));
-
-    let selectedHub: Airport | undefined = needsConnectionHub
-      ? requestedHub || suggestBestInternationalHub(brazilianEndpoint!, foreignEndpoint!)
-      : undefined;
-
-    const distanceKm = selectedHub
-      ? calcHaversineKm(origin, selectedHub) + calcHaversineKm(selectedHub, destination)
-      : calcHaversineKm(origin, destination);
-
-    const googleFlightsAllUrl = buildGoogleFlightsTfsUrl({
-      originIata: origin.iata,
-      destIata: destination.iata,
-      departureDate,
-      returnDate: effectiveReturnDate,
-      tripType: googleTripType,
-      passengers,
-      cabinClass,
-    });
-
-    const travelStore = !avoidThirdParty
-      ? state.stores.find(
-          (s) =>
-            s.active &&
-            (s.domain.includes('decolar') ||
-              s.domain.includes('skyscanner') ||
-              s.domain.includes('kayak') ||
-              s.domain.includes('maxmilhas') ||
-              s.domain.includes('booking')),
-        )
-      : undefined;
-
-    const buildFlightItineraryUrls = (
-      legOriginIata: string,
-      legDestIata: string,
-      carrierCode: string,
-      isMultiAirline: boolean,
-      knownOfficialUrl: string,
-      stopsCount: number,
-    ) => {
-      const isRT = googleTripType === 'roundtrip' && Boolean(effectiveReturnDate);
-      const [depY, depM, depD] = departureDate.split('-');
-      const [retY, retM, retD] = effectiveReturnDate ? effectiveReturnDate.split('-') : ['', '', ''];
-      const depDDMMYYYY = `${depD}-${depM}-${depY}`;
-      const retDDMMYYYY = effectiveReturnDate ? `${retD}-${retM}-${retY}` : '';
-      const depMMDDYYYY = `${depM}/${depD}/${depY}`;
-      const retMMDDYYYY = effectiveReturnDate ? `${retM}/${retD}/${retY}` : '';
-      const depDotDate = `${depD}.${depM}.${depY}`;
-      const retDotDate = effectiveReturnDate ? `${retD}.${retM}.${retY}` : '';
-      const depYYMMDD = departureDate.replace(/-/g, '').slice(2);
-      const retYYMMDD = effectiveReturnDate ? effectiveReturnDate.replace(/-/g, '').slice(2) : '';
-
-      const cabinLatam =
-        cabinClass === 'Executiva'
-          ? 'PremiumBusiness'
-          : cabinClass === 'Econômica Premium'
-            ? 'PremiumEconomy'
-            : 'Economy';
-      const cabinTap = cabinClass === 'Executiva' ? 'C' : 'Y';
-      const cabinKayakPrefix =
-        cabinClass === 'Executiva'
-          ? 'business/'
-          : cabinClass === 'Econômica Premium'
-            ? 'premium/'
-            : '';
-      const cabinSkyscanner =
-        cabinClass === 'Executiva'
-          ? 'business'
-          : cabinClass === 'Econômica Premium'
-            ? 'premiumeconomy'
-            : 'economy';
-      const cabinBooking =
-        cabinClass === 'Executiva'
-          ? 'BUSINESS'
-          : cabinClass === 'Econômica Premium'
-            ? 'PREMIUM_ECONOMY'
-            : 'ECONOMY';
-      const cabinMaxMilhas = cabinClass === 'Executiva' ? 'EX' : 'EC';
-
-      const rawUrl = buildGoogleFlightsTfsUrl({
-        originIata: legOriginIata,
-        destIata: legDestIata,
-        departureDate,
-        returnDate: effectiveReturnDate,
-        tripType: googleTripType,
-        passengers,
-        cabinClass,
-        airlineCode: isMultiAirline ? undefined : carrierCode,
-      });
-
-      let officialUrl = knownOfficialUrl || rawUrl;
-      let hasDirectAirlineDeepLink = false;
-
-      if (!isMultiAirline) {
-        if (carrierCode === 'LA') {
-          officialUrl = `https://www.latamairlines.com/br/pt/oferta-voos?origin=${legOriginIata}&outbound=${departureDate}T00%3A00%3A00.000Z&destination=${legDestIata}${
-            isRT && effectiveReturnDate ? `&inbound=${effectiveReturnDate}T00%3A00%3A00.000Z` : ''
-          }&adt=${passengers}&chd=0&inf=0&trip=${isRT ? 'RT' : 'OW'}&cabin=${cabinLatam}&redemption=false&sort=RECOMMENDED`;
-          hasDirectAirlineDeepLink = true;
-        } else if (carrierCode === 'G3') {
-          officialUrl = `https://b2c.voegol.com.br/compra/busca-parceiros?pv=br&tipo=${
-            isRT ? 'DF' : 'SO'
-          }&de=${legOriginIata}&para=${legDestIata}&ida=${depDDMMYYYY}${
-            isRT && retDDMMYYYY ? `&volta=${retDDMMYYYY}` : ''
-          }&ADT=${passengers}&CHD=0&INF=0`;
-          hasDirectAirlineDeepLink = true;
-        } else if (carrierCode === 'AD') {
-          officialUrl = `https://www.voeazul.com.br/br/pt/home/selecao-voo?c[0].ds=${legOriginIata}&c[0].as=${legDestIata}&c[0].std=${encodeURIComponent(depMMDDYYYY)}${
-            isRT && retMMDDYYYY
-              ? `&c[1].ds=${legDestIata}&c[1].as=${legOriginIata}&c[1].std=${encodeURIComponent(retMMDDYYYY)}`
-              : ''
-          }&p[0].t=ADT&p[0].c=${passengers}&p[0].cp=false&f.dl=3&f.dr=3&cc=BRL`;
-          hasDirectAirlineDeepLink = true;
-        } else if (carrierCode === 'TP') {
-          officialUrl = `https://booking.flytap.com/booking/flights/deeplink?market=BR&language=pt&origin=${legOriginIata}&destination=${legDestIata}&depDate=${depDotDate}${
-            isRT && retDotDate ? `&retDate=${retDotDate}` : ''
-          }&adt=${passengers}&chd=0&inf=0&cabinClass=${cabinTap}`;
-          hasDirectAirlineDeepLink = true;
-        } else if (carrierCode === 'H2') {
-          officialUrl = `https://www.skyairline.com/brasil/flujo-de-compra/busqueda-de-vuelos?origin=${legOriginIata}&destination=${legDestIata}&departureDate=${departureDate}${
-            isRT && effectiveReturnDate ? `&returnDate=${effectiveReturnDate}` : ''
-          }&adults=${passengers}`;
-          hasDirectAirlineDeepLink = true;
-        }
-      }
-
-      if (avoidThirdParty || !travelStore) {
-        return {
-          rawUrl,
-          officialUrl,
-          hasDirectAirlineDeepLink,
-          partnerSearchUrl: hasDirectAirlineDeepLink ? officialUrl : rawUrl,
-          sourceLabel: hasDirectAirlineDeepLink
-            ? 'Tarifa Real Ao Vivo · Seleção Direta na Cia'
-            : 'Tarifa Real Ao Vivo · Reserva Direta Google Voos',
-        };
-      }
-
-      const dom = travelStore.domain.toLowerCase();
-      let partnerBaseUrl = `https://www.kayak.com.br/flights/${legOriginIata}-${legDestIata}/${departureDate}${
-        isRT && effectiveReturnDate ? `/${effectiveReturnDate}` : ''
-      }/${cabinKayakPrefix}${passengers}adults?sort=bestflight_a${
-        !isMultiAirline ? `&fs=airlines=${carrierCode}${stopsCount === 0 ? ';stops=0' : ''}` : ''
-      }`;
-      if (dom.includes('decolar')) {
-        partnerBaseUrl = `https://www.decolar.com/shop/flights/results/${
-          isRT ? 'roundtrip' : 'oneway'
-        }/${legOriginIata}/${legDestIata}/${departureDate}${
-          isRT && effectiveReturnDate ? `/${effectiveReturnDate}` : ''
-        }/${passengers}/0/0`;
-      } else if (dom.includes('skyscanner')) {
-        partnerBaseUrl = `https://www.skyscanner.com.br/transporte/passagens-aereas/${legOriginIata.toLowerCase()}/${legDestIata.toLowerCase()}/${depYYMMDD}/${
-          isRT && retYYMMDD ? `${retYYMMDD}/` : ''
-        }?adultsv2=${passengers}&cabinclass=${cabinSkyscanner}&rtn=${isRT ? '1' : '0'}${
-          stopsCount === 0 ? '&preferdirects=true' : ''
-        }`;
-      } else if (dom.includes('booking')) {
-        partnerBaseUrl = `https://flights.booking.com/flights/${legOriginIata}.AIRPORT-${legDestIata}.AIRPORT/?type=${
-          isRT ? 'ROUNDTRIP' : 'ONEWAY'
-        }&adults=${passengers}&cabinClass=${cabinBooking}&depart=${departureDate}${
-          isRT && effectiveReturnDate ? `&return=${effectiveReturnDate}` : ''
-        }`;
-      } else if (dom.includes('maxmilhas')) {
-        partnerBaseUrl = `https://www.maxmilhas.com.br/busca-passagens-aereas/${
-          isRT ? 'RT' : 'OW'
-        }/${legOriginIata}/${legDestIata}/${departureDate}${
-          isRT && effectiveReturnDate ? `/${effectiveReturnDate}` : ''
-        }/${passengers}/0/0/${cabinMaxMilhas}`;
-      }
-
-      return {
-        rawUrl,
-        officialUrl,
-        hasDirectAirlineDeepLink,
-        partnerSearchUrl: buildAffiliateUrl(partnerBaseUrl, travelStore),
-        sourceLabel: `Tarifa Real Ao Vivo · ${travelStore.name}`,
-      };
-    };
-
-    const fallbackColors = ['#2563EB', '#E11D48', '#EA580C', '#0284C7', '#16A34A', '#7C3AED', '#CA8A04'];
-
-    const mapSingleTicketOffer = (
-      lf: LiveFlightsCachePayload['flights'][number],
-      idx: number,
-      hubTag?: Airport,
-    ): FlightFareOffer => {
-      const meta =
-        (scope === 'national'
-          ? NATIONAL_AIRLINES.find((a) => a.code === lf.carrierCode)
-          : INTERNATIONAL_AIRLINES.find((a) => a.code === lf.carrierCode)) ||
-        AIRLINE_BY_CODE.get(lf.carrierCode);
-
-      const airlineName = lf.isMultiAirline
-        ? lf.airlineNames.join(' + ')
-        : meta?.name || lf.airlineNames[0] || lf.carrierCode;
-      const airlineAccent =
-        meta?.accent || fallbackColors[hashSeed(lf.carrierCode) % fallbackColors.length];
-
-      const stopLabel =
-        lf.stops === 0
-          ? 'Voo direto'
-          : lf.stops === 1
-            ? `1 parada${lf.stopAirports[0] ? ` (${lf.stopAirports[0]})` : ''}`
-            : `${lf.stops} paradas${lf.stopAirports.length > 0 ? ` (${lf.stopAirports.join(' / ')})` : ''}`;
-
-      const {rawUrl, officialUrl, hasDirectAirlineDeepLink, partnerSearchUrl, sourceLabel} =
-        buildFlightItineraryUrls(
-          origin!.iata,
-          destination!.iata,
-          lf.carrierCode,
-          lf.isMultiAirline,
-          meta?.officialUrl || '',
-          lf.stops,
-        );
-
-      const roundTripTotal = lf.priceBrl;
-      const matchedHubCode =
-        hubTag?.iata ||
-        lf.stopAirports.find((code) =>
-          BRAZILIAN_INTERNATIONAL_AIRPORTS.some((h) => h.iata === code.toUpperCase()),
-        );
-      const matchedHubObj = matchedHubCode
-        ? BRAZILIAN_INTERNATIONAL_AIRPORTS.find((h) => h.iata === matchedHubCode.toUpperCase())
-        : undefined;
-
-      return {
-        id: `live-${lf.carrierCode}-${origin!.iata}-${destination!.iata}-${idx}`,
-        airlineCode: lf.isMultiAirline ? 'MULTI' : lf.carrierCode,
-        airlineName,
-        airlineAccent,
-        flightNumber: lf.flightNumber,
-        aircraft: lf.aircraft,
-        isMultiAirline: lf.isMultiAirline,
-        departureTime: lf.departureTime,
-        arrivalTime: lf.arrivalTime,
-        durationMinutes: lf.durationMinutes || Math.round((distanceKm / 780) * 60) + 35,
-        stops: lf.stops,
-        stopLabel,
-        cabinClass,
-        baggageIncluded:
-          meta?.baggage || (scope === 'national' ? '10kg mão + item pessoal' : 'Consulte franquia na tarifa'),
-        priceCash: roundTripTotal,
-        taxIncluded: 0,
-        roundTripTotal,
-        milesEstimate: Math.round(roundTripTotal * (scope === 'national' ? 19 : 24)),
-        rawUrl,
-        officialUrl,
-        hasDirectAirlineDeepLink,
-        affiliatePartnerUrl: partnerSearchUrl,
-        sourceLabel: matchedHubObj
-          ? `Bilhete Único · Conexão em ${matchedHubObj.iata}`
-          : sourceLabel,
-        isLiveVerified: true,
-        connectionHubIata: matchedHubObj?.iata,
-        connectionHubCity: matchedHubObj?.city,
-        isSplitConnection: false,
-      };
-    };
-
-    const buildLegDetail = (
-      lf: LiveFlightsCachePayload['flights'][number],
-      legOrigin: Airport,
-      legDest: Airport,
-      isNationalLeg: boolean,
-    ): FlightLegDetail => {
-      const meta =
-        (isNationalLeg
-          ? NATIONAL_AIRLINES.find((a) => a.code === lf.carrierCode)
-          : INTERNATIONAL_AIRLINES.find((a) => a.code === lf.carrierCode)) ||
-        AIRLINE_BY_CODE.get(lf.carrierCode);
-      const airlineName = lf.isMultiAirline
-        ? lf.airlineNames.join(' + ')
-        : meta?.name || lf.airlineNames[0] || lf.carrierCode;
-      const airlineAccent =
-        meta?.accent || fallbackColors[hashSeed(lf.carrierCode) % fallbackColors.length];
-      const stopLabel =
-        lf.stops === 0
-          ? 'Voo direto'
-          : lf.stops === 1
-            ? `1 parada${lf.stopAirports[0] ? ` (${lf.stopAirports[0]})` : ''}`
-            : `${lf.stops} paradas${lf.stopAirports.length > 0 ? ` (${lf.stopAirports.join(' / ')})` : ''}`;
-
-      const urls = buildFlightItineraryUrls(
-        legOrigin.iata,
-        legDest.iata,
-        lf.carrierCode,
-        lf.isMultiAirline,
-        meta?.officialUrl || '',
-        lf.stops,
-      );
-
-      return {
-        originIata: legOrigin.iata,
-        originCity: legOrigin.city,
-        destinationIata: legDest.iata,
-        destinationCity: legDest.city,
-        airlineCode: lf.isMultiAirline ? 'MULTI' : lf.carrierCode,
-        airlineName,
-        airlineAccent,
-        flightNumber: lf.flightNumber,
-        departureTime: lf.departureTime,
-        arrivalTime: lf.arrivalTime,
-        durationMinutes:
-          lf.durationMinutes || Math.round((calcHaversineKm(legOrigin, legDest) / 780) * 60) + 35,
-        stops: lf.stops,
-        stopLabel,
-        priceBrl: lf.priceBrl,
-        rawUrl: urls.rawUrl,
-        officialUrl: urls.officialUrl,
-        hasDirectAirlineDeepLink: urls.hasDirectAirlineDeepLink,
-        affiliatePartnerUrl: urls.partnerSearchUrl,
-      };
-    };
-
-    let primaryLiveData: LiveFlightsCachePayload | null = null;
-    let leg1Data: LiveFlightsCachePayload | null = null;
-    let leg2Data: LiveFlightsCachePayload | null = null;
-
-    if (needsConnectionHub && selectedHub) {
-      const [directSettled, leg1Settled, leg2Settled] = await Promise.allSettled([
-        fetchLiveGoogleFlights({
-          originIata: origin.iata,
-          destIata: destination.iata,
-          departureDate,
-          returnDate: effectiveReturnDate,
-          tripType: googleTripType,
-          passengers,
-          cabinClass,
-          forceRefresh,
-        }),
-        fetchLiveGoogleFlights({
-          originIata: origin.iata,
-          destIata: selectedHub.iata,
-          departureDate,
-          returnDate: effectiveReturnDate,
-          tripType: googleTripType,
-          passengers,
-          cabinClass,
-          forceRefresh,
-        }),
-        fetchLiveGoogleFlights({
-          originIata: selectedHub.iata,
-          destIata: destination.iata,
-          departureDate,
-          returnDate: effectiveReturnDate,
-          tripType: googleTripType,
-          passengers,
-          cabinClass,
-          forceRefresh,
-        }),
-      ]);
-
-      primaryLiveData = directSettled.status === 'fulfilled' ? directSettled.value : null;
-      leg1Data = leg1Settled.status === 'fulfilled' ? leg1Settled.value : null;
-      leg2Data = leg2Settled.status === 'fulfilled' ? leg2Settled.value : null;
-
-      // In auto hub mode, if the suggested regional hub had no flights on either leg, fallback to GRU
-      if (
-        !requestedHub &&
-        selectedHub.iata !== 'GRU' &&
-        (!leg1Data?.flights.length || !leg2Data?.flights.length)
-      ) {
-        const gruHub = BRAZILIAN_INTERNATIONAL_AIRPORTS.find((a) => a.iata === 'GRU');
-        if (gruHub && gruHub.iata !== origin.iata && gruHub.iata !== destination.iata) {
-          const [gruLeg1, gruLeg2] = await Promise.allSettled([
-            fetchLiveGoogleFlights({
-              originIata: origin.iata,
-              destIata: gruHub.iata,
-              departureDate,
-              returnDate: effectiveReturnDate,
-              tripType: googleTripType,
-              passengers,
-              cabinClass,
-              forceRefresh,
-            }),
-            fetchLiveGoogleFlights({
-              originIata: gruHub.iata,
-              destIata: destination.iata,
-              departureDate,
-              returnDate: effectiveReturnDate,
-              tripType: googleTripType,
-              passengers,
-              cabinClass,
-              forceRefresh,
-            }),
-          ]);
-          const g1 = gruLeg1.status === 'fulfilled' ? gruLeg1.value : null;
-          const g2 = gruLeg2.status === 'fulfilled' ? gruLeg2.value : null;
-          if (g1?.flights.length && g2?.flights.length) {
-            selectedHub = gruHub;
-            leg1Data = g1;
-            leg2Data = g2;
-          }
-        }
-      }
-
-      if (!primaryLiveData && (!leg1Data || !leg2Data)) {
-        const firstErr =
-          directSettled.status === 'rejected'
-            ? directSettled.reason
-            : leg1Settled.status === 'rejected'
-              ? leg1Settled.reason
-              : leg2Settled.status === 'rejected'
-                ? leg2Settled.reason
-                : new Error('Falha ao consultar tarifas ao vivo.');
-        const msg = firstErr instanceof Error ? firstErr.message : 'Falha ao consultar tarifas ao vivo.';
-        res.status(502).json({
-          error: `Não foi possível carregar as tarifas reais agora (${msg}). Tente novamente em alguns segundos.`,
-        });
-        return;
-      }
-    } else {
-      try {
-        primaryLiveData = await fetchLiveGoogleFlights({
-          originIata: origin.iata,
-          destIata: destination.iata,
-          departureDate,
-          returnDate: effectiveReturnDate,
-          tripType: googleTripType,
-          passengers,
-          cabinClass,
-          forceRefresh,
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Falha ao consultar tarifas ao vivo.';
-        res.status(502).json({
-          error: `Não foi possível carregar as tarifas reais agora (${msg}). Tente novamente em alguns segundos.`,
-        });
-        return;
-      }
-    }
-
-    let offers: FlightFareOffer[] = [];
-
-    if (primaryLiveData?.flights.length) {
-      const mappedDirect = primaryLiveData.flights.map((lf, idx) =>
-        mapSingleTicketOffer(lf, idx, requestedHub),
-      );
-      if (requestedHub) {
-        // Prioritize single-ticket itineraries that actually connect through the user's chosen Brazilian hub
-        const matchingHub = mappedDirect.filter((_, i) =>
-          primaryLiveData!.flights[i].stopAirports.some(
-            (code) => code.toUpperCase() === requestedHub.iata,
-          ),
-        );
-        offers.push(...matchingHub);
-      } else {
-        offers.push(...mappedDirect);
-      }
-    }
-
-    // Build combined 2-leg offers: Non-international BR -> International Hub BR -> Foreign Destination (or reverse)
-    if (needsConnectionHub && selectedHub && leg1Data?.flights.length && leg2Data?.flights.length) {
-      const pickTopDiverse = (
-        flights: LiveFlightsCachePayload['flights'],
-        limit: number,
-      ): LiveFlightsCachePayload['flights'] => {
-        const sorted = [...flights].sort((a, b) => a.priceBrl - b.priceBrl);
-        const picked: LiveFlightsCachePayload['flights'] = [];
-        const seenCarrier = new Set<string>();
-        for (const f of sorted) {
-          if (!seenCarrier.has(f.carrierCode)) {
-            picked.push(f);
-            seenCarrier.add(f.carrierCode);
-            if (picked.length >= limit) break;
-          }
-        }
-        if (picked.length < limit) {
-          for (const f of sorted) {
-            if (!picked.includes(f)) {
-              picked.push(f);
-              if (picked.length >= limit) break;
-            }
-          }
-        }
-        return picked;
-      };
-
-      const topLeg1 = pickTopDiverse(leg1Data.flights, 3);
-      const topLeg2 = pickTopDiverse(leg2Data.flights, 4);
-      const leg1IsNational = origin.isBrazilian && selectedHub.isBrazilian;
-      const leg2IsNational = selectedHub.isBrazilian && destination.isBrazilian;
-
-      const splitCandidates: FlightFareOffer[] = [];
-      let splitIdx = 0;
-
-      for (const f1 of topLeg1) {
-        for (const f2 of topLeg2) {
-          const d1 = buildLegDetail(f1, origin, selectedHub, leg1IsNational);
-          const d2 = buildLegDetail(f2, selectedHub, destination, leg2IsNational);
-          const combinedPrice = d1.priceBrl + d2.priceBrl;
-          const sameCarrier = d1.airlineCode === d2.airlineCode && d1.airlineCode !== 'MULTI';
-          const combinedAirlineName = sameCarrier
-            ? d1.airlineName
-            : `${d1.airlineName} + ${d2.airlineName}`;
-          const totalStops = d1.stops + d2.stops + 1;
-          const totalDuration = d1.durationMinutes + d2.durationMinutes + 150;
-
-          splitCandidates.push({
-            id: `split-${origin.iata}-${selectedHub.iata}-${destination.iata}-${splitIdx++}`,
-            airlineCode: sameCarrier ? d1.airlineCode : 'CONEX',
-            airlineName: combinedAirlineName,
-            airlineAccent: sameCarrier ? d1.airlineAccent : '#D97706',
-            flightNumber: `${d1.flightNumber} + ${d2.flightNumber}`,
-            isMultiAirline: !sameCarrier,
-            departureTime: d1.departureTime,
-            arrivalTime: d2.arrivalTime,
-            durationMinutes: totalDuration,
-            stops: totalStops,
-            stopLabel: `Conexão em ${selectedHub.iata} (${origin.iata} → ${selectedHub.iata} → ${destination.iata})`,
-            cabinClass,
-            baggageIncluded: '2 bilhetes separados · confira franquia por trecho',
-            priceCash: combinedPrice,
-            taxIncluded: 0,
-            roundTripTotal: combinedPrice,
-            milesEstimate: Math.round(combinedPrice * 22),
-            rawUrl: d2.rawUrl,
-            officialUrl: d2.officialUrl,
-            hasDirectAirlineDeepLink: d2.hasDirectAirlineDeepLink,
-            affiliatePartnerUrl: d2.affiliatePartnerUrl,
-            sourceLabel: `2 Trechos Reais · Conexão em ${selectedHub.iata}`,
-            isLiveVerified: true,
-            connectionHubIata: selectedHub.iata,
-            connectionHubCity: selectedHub.city,
-            isSplitConnection: true,
-            legs: [d1, d2],
-          });
-        }
-      }
-
-      splitCandidates.sort((a, b) => a.roundTripTotal - b.roundTripTotal);
-      const maxSplitOffers = requestedHub ? 8 : 5;
-      offers.push(...splitCandidates.slice(0, maxSplitOffers));
-    }
-
-    offers.sort((a, b) => a.roundTripTotal - b.roundTripTotal);
-
-    const totals = offers.map((o) => o.roundTripTotal);
-    const lowestPrice = totals[0] || 0;
-    const highestPrice = totals[totals.length - 1] || 0;
-    const avgPrice =
-      totals.length > 0 ? Math.round(totals.reduce((s, v) => s + v, 0) / totals.length) : 0;
-
-    // Use real historical daily price points from Google Flights (prefer single-ticket history, fallback to intl leg)
-    const historySource =
-      primaryLiveData && primaryLiveData.historyPoints.length > 0
-        ? primaryLiveData
-        : leg2Data && !destination.isBrazilian && leg2Data.historyPoints.length > 0
-          ? leg2Data
-          : leg1Data && !origin.isBrazilian && leg1Data.historyPoints.length > 0
-            ? leg1Data
-            : primaryLiveData || leg2Data || leg1Data;
-
-    const priceHistory: FlightPriceHistoryPoint[] = [];
-    if (historySource && historySource.historyPoints.length > 0) {
-      const recent = historySource.historyPoints.slice(-30);
-      const step = recent.length > 15 ? 2 : 1;
-      for (let i = 0; i < recent.length; i += step) {
-        const pt = recent[i];
-        const d = new Date(pt.timestampMs);
-        priceHistory.push({
-          date: d.toLocaleDateString('pt-BR', {day: '2-digit', month: 'short'}),
-          minPrice: pt.priceBrl,
-          avgPrice: historySource.typicalPriceHigh
-            ? Math.round((pt.priceBrl + historySource.typicalPriceHigh) / 2)
-            : pt.priceBrl,
-        });
-      }
-      if (lowestPrice > 0) {
-        const lastPt = recent[recent.length - 1];
-        const lastLabel = new Date(lastPt.timestampMs).toLocaleDateString('pt-BR', {
-          day: '2-digit',
-          month: 'short',
-        });
-        if (priceHistory[priceHistory.length - 1]?.date !== lastLabel) {
-          priceHistory.push({
-            date: lastLabel,
-            minPrice: lowestPrice,
-            avgPrice: avgPrice || lowestPrice,
-          });
-        } else if (priceHistory.length > 0) {
-          priceHistory[priceHistory.length - 1].minPrice = lowestPrice;
-        }
-      }
-    } else if (lowestPrice > 0) {
-      priceHistory.push({
-        date: new Date().toLocaleDateString('pt-BR', {day: '2-digit', month: 'short'}),
-        minPrice: lowestPrice,
-        avgPrice: avgPrice || lowestPrice,
-      });
-    }
-
-    const result: FlightComparisonResult = {
-      scope,
-      origin,
-      destination,
-      connectionHub: selectedHub,
-      connectionMode: !needsConnectionHub
-        ? 'direct_international'
-        : requestedHub
-          ? 'custom_hub'
-          : 'auto_hub',
-      recommendedHubIata: selectedHub?.iata,
-      departureDate,
-      returnDate:
-        tripType === 'returnonly'
-          ? departureDate
-          : tripType === 'roundtrip'
-            ? effectiveReturnDate
-            : undefined,
-      tripType,
-      passengers,
-      cabinClass,
-      distanceKm,
-      lowestPrice,
-      avgPrice,
-      highestPrice,
-      typicalPriceLow: primaryLiveData?.typicalPriceLow,
-      typicalPriceHigh: primaryLiveData?.typicalPriceHigh,
-      bestAirlineName: offers[0]?.airlineName || '',
-      offers,
-      priceHistory,
-      isLiveData: true,
-      fetchedAt: (primaryLiveData || leg1Data || leg2Data)?.fetchedAt || new Date().toISOString(),
-      googleFlightsAllUrl,
-    };
-
-    res.json(result);
-  });
-
-  app.post('/api/flights/live-search', async (req, res) => {
-    const ai = getGeminiClient();
-    if (!ai) {
-      res.status(503).json({
-        error:
-          'A pesquisa ao vivo nos sites oficiais das companhias aéreas requer GEMINI_API_KEY configurada no painel Settings > Secrets.',
-      });
-      return;
-    }
-
-    const body = req.body || {};
-    const scope: TravelScope = body.scope === 'international' ? 'international' : 'national';
-    const originCode = String(body.originIata || (scope === 'national' ? 'VIX' : 'GRU')).toUpperCase();
-    const destCode = String(body.destinationIata || (scope === 'national' ? 'GRU' : 'LIS')).toUpperCase();
-    const rawDepartureDate = String(
-      body.departureDate || new Date(Date.now() + 21 * 86400000).toISOString().slice(0, 10),
-    );
-    const returnDate = body.returnDate ? String(body.returnDate) : undefined;
-    const tripType: 'roundtrip' | 'oneway' | 'returnonly' =
-      body.tripType === 'returnonly'
-        ? 'returnonly'
-        : body.tripType === 'oneway'
-          ? 'oneway'
-          : 'roundtrip';
-    const departureDate =
-      tripType === 'returnonly' && returnDate ? returnDate : rawDepartureDate;
-    const passengers = Math.max(1, Math.min(9, Number(body.passengers) || 1));
-    const cabinClass = String(body.cabinClass || 'Econômica');
-
-    let origin: Airport | undefined;
-    let destination: Airport | undefined;
-    if (scope === 'international') {
-      const brOrigin = BRAZILIAN_AIRPORTS.find((a) => a.iata === originCode);
-      const intlDest = INTERNATIONAL_DESTINATIONS.find((a) => a.iata === destCode);
-      const intlOrigin = INTERNATIONAL_DESTINATIONS.find((a) => a.iata === originCode);
-      const brDest = BRAZILIAN_AIRPORTS.find((a) => a.iata === destCode);
-      if (brOrigin && intlDest) {
-        origin = brOrigin;
-        destination = intlDest;
-      } else if (intlOrigin && brDest) {
-        origin = intlOrigin;
-        destination = brDest;
-      }
-    } else {
-      origin = BRAZILIAN_AIRPORTS.find((a) => a.iata === originCode);
-      destination = BRAZILIAN_AIRPORTS.find((a) => a.iata === destCode);
-    }
-
-    if (!origin || !destination) {
-      res.status(400).json({error: 'Aeroportos inválidos para pesquisa ao vivo.'});
-      return;
-    }
-
-    const intlAirport = !destination.isBrazilian ? destination : origin;
-    const relevantAirlines =
-      scope === 'national'
-        ? NATIONAL_AIRLINES
-        : INTERNATIONAL_AIRLINES.filter((al) => !al.regions || al.regions.includes(intlAirport.region));
-
-    const officialSiteList = relevantAirlines.map((a) => `${a.name} (${a.domain})`).join(', ');
-
-    try {
-      const prompt = [
-        `Pesquise preços reais atuais de passagens aéreas em BRL (Reais) para a rota:`,
-        `Origem: ${origin.city} (${origin.iata}) -> Destino: ${destination.city} (${destination.iata})`,
-        `Tipo: ${
-          tripType === 'roundtrip'
-            ? `Ida e volta (${departureDate} a ${returnDate || departureDate})`
-            : tripType === 'returnonly'
-              ? `Só volta (${departureDate})`
-              : `Só ida (${departureDate})`
-        }`,
-        `Passageiros: ${passengers} adulto(s), Cabine: ${cabinClass}.`,
-        `Priorize exclusivamente os SITES OFICIAIS das companhias aéreas (${officialSiteList}) e Google Flights.`,
-        `EVITE ao máximo sites de terceiros / agências OTA (não use preços ou links de Decolar, Kayak, Skyscanner, MaxMilhas, 123Milhas, Expedia, ViajaNet, Kiwi, eDreams ou Submarino).`,
-        `Responda APENAS um JSON válido neste formato:`,
-        `{"summary":"resumo curto em pt-BR dos sites oficiais pesquisados","fares":[{"airlineCode":"LA","airlineName":"LATAM Airlines Brasil","totalBrl":950,"stops":0,"stopLabel":"Voo direto","flightNumber":"LA 3210","officialUrl":"https://www.latamairlines.com/br/pt","sourceName":"Site Oficial LATAM"}]}`,
-      ].join('\n');
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          tools: [{googleSearch: {}}],
-        },
-      });
-
-      const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-      const seenUrls = new Set<string>();
-      const groundingSources: FlightGroundingSource[] = [];
-
-      for (const ch of chunks) {
-        const uri = ch.web?.uri;
-        const title = ch.web?.title || '';
-        if (!uri || seenUrls.has(uri)) continue;
-        // Filter out third-party OTAs
-        if (isThirdPartyOtaUrl(uri)) continue;
-        seenUrls.add(uri);
-
-        let domain = '';
-        try {
-          domain = new URL(uri).hostname.replace(/^www\./, '');
-        } catch {
-          domain = uri;
-        }
-        groundingSources.push({
-          title: title || domain,
-          url: uri,
-          domain,
-          isOfficialAirline: isOfficialAirlineUrl(uri),
-        });
-      }
-
-      const rawText = (response.text || '').trim();
-      const parsed =
-        parseFirstBalancedJsonObject<{
-          summary?: string;
-          fares?: Array<{
-            airlineCode?: string;
-            airlineName?: string;
-            totalBrl?: number;
-            stops?: number;
-            stopLabel?: string;
-            flightNumber?: string;
-            officialUrl?: string;
-            sourceName?: string;
-          }>;
-        }>(rawText) || {};
-
-      res.json({
-        summary:
-          parsed.summary ||
-          `Pesquisa ao vivo concluída em ${groundingSources.length} fontes oficiais (terceiros filtrados).`,
-        fares: Array.isArray(parsed.fares)
-          ? parsed.fares.filter((f) => Number(f.totalBrl) > 0 && (!f.officialUrl || !isThirdPartyOtaUrl(f.officialUrl)))
-          : [],
-        groundingSources,
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Erro ao consultar fontes oficiais de passagens.';
-      if (msg.includes('403') || msg.includes('PERMISSION_DENIED') || msg.includes('API_KEY_INVALID')) {
-        res.status(403).json({
-          error: 'Chave GEMINI_API_KEY inválida ou sem permissão. Verifique em Settings > Secrets.',
-        });
-        return;
-      }
-      if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
-        res.status(429).json({
-          error: 'Limite de consultas ao vivo atingido temporariamente. Tente novamente em instantes.',
-        });
-        return;
-      }
-      res.status(502).json({error: `Falha na pesquisa ao vivo nos sites das companhias: ${msg}`});
-    }
-  });
-
-  app.post('/api/flights/alert', async (req, res) => {
-    const body = req.body || {};
-    const originIata = String(body.originIata || 'GRU').toUpperCase();
-    const destinationIata = String(body.destinationIata || 'LIS').toUpperCase();
-    const airlineName = String(body.airlineName || 'Melhor Companhia');
-    const newPrice = Math.max(100, Number(body.price) || 1200);
-    const oldPrice = Math.max(newPrice + 50, Number(body.avgPrice) || Math.round(newPrice * 1.18));
-    const targetMaxPrice = Math.max(100, Number(body.targetMaxPrice) || newPrice);
-    const bookingUrl = String(body.bookingUrl || `https://www.google.com/travel/flights?q=${originIata}%20to%20${destinationIata}`);
-    const scopeLabel = body.scope === 'international' ? 'Voo Internacional' : 'Voo Nacional';
-
-    const originObj = ALL_AIRPORTS.find((a) => a.iata === originIata);
-    const destObj = ALL_AIRPORTS.find((a) => a.iata === destinationIata);
-    const routeTitle = `${scopeLabel}: ${originObj?.city || originIata} (${originIata}) → ${destObj?.city || destinationIata} (${destinationIata})`;
-    const discountPercent = Number((((oldPrice - newPrice) / oldPrice) * 100).toFixed(1));
-
-    const whatsappMessage = formatWhatsAppPromoMessage({
-      template: state.botConfig.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE,
-      productName: routeTitle,
-      storeName: airlineName,
-      oldPrice,
-      newPrice,
-      discountPercent,
-      affiliateUrl: bookingUrl,
-      groupName: state.botConfig.whatsappGroupName,
-    });
-
-    const alert: AlertNotification = {
-      id: `alert-flt-${Date.now()}`,
-      productId: `route-${originIata}-${destinationIata}`,
-      productName: routeTitle,
-      storeId: 'travel',
-      storeName: airlineName,
-      oldPrice,
-      newPrice,
-      discountPercent,
-      targetMaxPrice,
-      rawUrl: bookingUrl,
-      affiliateUrl: bookingUrl,
-      channels: ['whatsapp', 'push', 'dashboard'],
-      whatsappStatus: state.botConfig.autoDispatchWhatsApp ? 'dispatched' : 'manual_ready',
-      whatsappMessage,
-      createdAt: new Date().toISOString(),
-      read: false,
-      purchased: false,
-      savedAmount: 0,
-    };
-
-    if (state.botConfig.whatsappWebhookUrl.trim()) {
-      const sent = await dispatchOptionalWebhook(state.botConfig.whatsappWebhookUrl, alert);
-      if (sent) alert.whatsappStatus = 'webhook_sent';
-    }
-
-    state.alerts = [alert, ...state.alerts].slice(0, 60);
-    saveState(state);
-    broadcast('alert:triggered', alert);
-    res.status(201).json(alert);
+  // --- Travel / Flight Fare Comparison & Alerts (modularized in server-utils/flightsRouter.ts) ---
+  registerFlightsRoutes(app, {
+    getState: () => state,
+    saveState,
+    broadcast,
+    buildAffiliateUrl,
+    dispatchOptionalWebhook,
   });
 
   // --- CSV Export for Monthly Savings ---
@@ -17543,6 +13588,7 @@ async function startServer() {
       if (recentUnforwarded.length > 0) {
         void forwardDealsToWhatsappGroup(recentUnforwarded);
       }
+      requeuePendingGroupDealsOnReady({forceResetRetries: true});
     }
     if (justConnected) {
       const chCfg = state.botConfig.whatsappChannelMirror || DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG;
@@ -17562,6 +13608,19 @@ async function startServer() {
     return handleIncomingChannelMessageForMirror(incomingChannelMsg);
   });
 
+  // Last-resort resilience handler: flush all persisted state cleanly and exit(1) so Render restarts the container automatically
+  setWhatsappFatalExitHandler((reason) => {
+    console.error(
+      `[${formatBrasiliaTimestamp()}] [Server:Watchdog] Encerrando processo com exit(1) para reinício automático no Render. Motivo: ${reason}`,
+    );
+    gracefulShutdownWhatsappDirect();
+    flushStateSync();
+    flushCustomerWatchesSync();
+    setTimeout(() => {
+      process.exit(1);
+    }, 250);
+  });
+
   // Restore saved direct WhatsApp QR session on startup if previously linked by admin
   void autoRestoreWhatsappDirectSession()
     .then(({restoredMeta}) => {
@@ -17574,12 +13633,14 @@ async function startServer() {
         saveState(state);
         broadcast('botConfig:synced', state.botConfig);
       }
+      requeuePendingGroupDealsOnReady({forceResetRetries: true});
     })
     .catch(() => {});
 
   let lastChannelSubscribeMs = 0;
   let lastChannelPollMs = 0;
   let isPollingChannels = false;
+  let channelPollStartedAtMs = 0;
   let lastDiagnosticLogCleanupMs = Date.now();
   let lastDealExistenceAndImageVerifyMs = Date.now();
 
@@ -17604,9 +13665,23 @@ async function startServer() {
 
     const botActiveNow = state.botConfig.enabled && isWithinBotSchedule(state.botConfig);
 
-    // 1b. Resume any queued WhatsApp dispatches as soon as we enter the active schedule window
-    if (botActiveNow && whatsappGroupQueue.length > 0 && !isWhatsappQueueWorkerRunning) {
+    // 1b. Resume any queued or stalled WhatsApp dispatches whenever connection & schedule are active
+    if (
+      botActiveNow &&
+      (whatsappGroupQueue.length > 0 ||
+        (isWhatsappQueueWorkerRunning &&
+          whatsappQueueWorkerStartedAtMs > 0 &&
+          Date.now() - whatsappQueueWorkerStartedAtMs > 240_000))
+    ) {
       void runWhatsappGroupQueueWorker();
+    } else if (
+      botActiveNow &&
+      !isWhatsappQueueWorkerRunning &&
+      whatsappGroupQueue.length === 0 &&
+      Date.now() - lastPendingGroupRequeueMs >= 60_000
+    ) {
+      lastPendingGroupRequeueMs = Date.now();
+      requeuePendingGroupDealsOnReady();
     }
 
     // 1c. Keep WhatsApp Channel (@newsletter) live subscriptions renewed & run periodic fallback poll
@@ -17624,12 +13699,28 @@ async function startServer() {
         lastChannelSubscribeMs = nowMs;
         void subscribeWhatsappDirectChannels(channelJids);
       }
+      if (
+        isPollingChannels &&
+        channelPollStartedAtMs > 0 &&
+        nowMs - channelPollStartedAtMs > 120_000
+      ) {
+        console.warn(
+          `[${formatBrasiliaTimestamp()}] [WhatsApp Channels] Lock de polling preso (>2min); liberando flag.`,
+        );
+        isPollingChannels = false;
+        channelPollStartedAtMs = 0;
+      }
       if (!isPollingChannels && nowMs - lastChannelPollMs >= 45 * 1000) {
         isPollingChannels = true;
+        channelPollStartedAtMs = nowMs;
         const sinceSec = Math.floor((nowMs - 5 * 60 * 1000) / 1000);
         lastChannelPollMs = nowMs;
-        void pollWhatsappDirectChannels(channelJids, sinceSec).finally(() => {
+        void Promise.race([
+          pollWhatsappDirectChannels(channelJids, sinceSec),
+          new Promise<void>((resolve) => setTimeout(resolve, 60_000)),
+        ]).finally(() => {
           isPollingChannels = false;
+          channelPollStartedAtMs = 0;
         });
       }
     }
@@ -17638,7 +13729,13 @@ async function startServer() {
     const nextDealPublishMs = state.dealFeedMeta?.nextPublishAt
       ? new Date(state.dealFeedMeta.nextPublishAt).getTime()
       : 0;
-    if (botActiveNow && !isPublishingScheduledDeals && Date.now() >= nextDealPublishMs) {
+    if (
+      botActiveNow &&
+      (!isPublishingScheduledDeals ||
+        (isPublishingScheduledDealsStartedAtMs > 0 &&
+          Date.now() - isPublishingScheduledDealsStartedAtMs > 180_000)) &&
+      Date.now() >= nextDealPublishMs
+    ) {
       void publishScheduledDealBatch();
     }
 
@@ -17738,21 +13835,24 @@ function isRecoverableSocketOrBaileysError(err: unknown): boolean {
 process.on('uncaughtException', (err) => {
   const code = (err as NodeJS.ErrnoException)?.code || '';
   if (code === 'EADDRINUSE' || code === 'EACCES') {
-    console.error('[Server] Erro fatal ao iniciar porta HTTP:', err);
+    console.error(`[${formatBrasiliaTimestamp()}] [Server] Erro fatal ao iniciar porta HTTP:`, err);
     flushStateSync();
     process.exit(1);
   }
-  console.error('[Server] Exceção capturada sem derrubar o processo:', err?.message || err);
+  console.error(
+    `[${formatBrasiliaTimestamp()}] [Server] Exceção capturada sem derrubar o processo:`,
+    err?.message || err,
+  );
   if (isRecoverableSocketOrBaileysError(err)) {
-    recoverWhatsappDirectAfterSocketError(err?.message || 'uncaughtException');
+    recoverWhatsappDirectAfterSocketError(err?.message || 'uncaughtException', {force: true});
   }
 });
 
 process.on('unhandledRejection', (reason) => {
   const msg = reason instanceof Error ? reason.message : String(reason || '');
-  console.error('[Server] Promise rejeitada capturada:', msg);
+  console.error(`[${formatBrasiliaTimestamp()}] [Server] Promise rejeitada capturada:`, msg);
   if (isRecoverableSocketOrBaileysError(reason)) {
-    recoverWhatsappDirectAfterSocketError(msg || 'unhandledRejection');
+    recoverWhatsappDirectAfterSocketError(msg || 'unhandledRejection', {force: true});
   }
 });
 
@@ -17766,6 +13866,9 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
     if (isShuttingDown) return;
     isShuttingDown = true;
+    console.log(
+      `[${formatBrasiliaTimestamp()}] [Server] Sinal ${signal} recebido — encerrando socket WhatsApp e salvando estado.`,
+    );
     // Close WhatsApp WebSocket cleanly (NO logout, NO cred wipe) so the new Render container takes over seamlessly
     gracefulShutdownWhatsappDirect();
     flushStateSync();

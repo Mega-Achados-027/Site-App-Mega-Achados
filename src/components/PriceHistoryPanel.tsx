@@ -24,7 +24,7 @@ import {
 import type {MonitoredProduct, StoreConfig} from '../types.ts';
 import {buildAffiliateUrl} from '../utils/affiliate.ts';
 import {formatBRL, formatDateTime, formatPercent, formatShortDate} from '../utils/format.ts';
-import {ProductImage} from './ProductImage.tsx';
+import {ProductImage, isValidImageUrl} from './ProductImage.tsx';
 
 interface PriceHistoryPanelProps {
   product: MonitoredProduct;
@@ -180,8 +180,9 @@ export const PriceHistoryPanel: React.FC<PriceHistoryPanelProps> = ({
         <div className="flex flex-col sm:flex-row gap-4 sm:items-start justify-between">
           <div className="flex items-start gap-4 min-w-0">
             <ProductImage
-              src={product.imageUrl}
+              src={isValidImageUrl(product.imageUrl) ? product.imageUrl : null}
               alt={product.name}
+              verifyAccessibility
               className="w-20 h-20 rounded-xl shrink-0 border border-zinc-200 dark:border-zinc-800"
             />
             <div className="min-w-0">
