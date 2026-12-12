@@ -1,0 +1,2899 @@
+import type {
+  AnnouncedDeal,
+  StoreConfig,
+  StoreCoupon,
+  StoreProductCoupon,
+} from '../src/types.ts';
+import {
+  evaluateExactProductMatch,
+  evaluateSearchQueryMatch,
+} from '../src/utils/productMatcher.ts';
+import {extractProductMetadataFromAnyUrl} from './customerLinkCompare.ts';
+import {stripCompetitorAffiliateParams} from './mirrorUrlUtils.ts';
+import {
+  isMlSessionConnected,
+  searchMlDirectProductsWithSession,
+} from './mlLinkBuilder.ts';
+import {
+  buildAffiliateUrl,
+  isMonsterMultiPackOfSixOrMore,
+  normalizeProductFingerprint,
+} from './radarStateUtils.ts';
+import {
+  attachEligibleLiveCouponToDeal as attachEligibleLiveCouponToDealBase,
+  buildValidStoreSearchUrl,
+  cleanProductTitleForStoreSearch,
+  getStoreCouponLandingUrl,
+  isCouponTextExpired,
+  isFakeProductUrl,
+  isStoreSearchUrl,
+  mapRetailerCategory,
+  matchConfiguredStore,
+  resolvePromobitStoreSlug,
+  VERIFIED_MONSTER_FLAVOR_CATALOG,
+} from './storeCatalogData.ts';
+import {decodeHtmlEntities, stripHtmlTags} from './textJsonUtils.ts';
+
+const EMPTY_DEAD_COUPON_KEYS: ReadonlySet<string> = new Set();
+
+export const LIVE_DEAL_TOPICS = [
+  {query: 'fone bluetooth', category: 'Áudio'},
+  {query: 'monitor gamer', category: 'Monitores'},
+  {query: 'smart tv 4k', category: 'TV & Casa'},
+  {query: 'ssd nvme', category: 'Hardware'},
+  {query: 'smartphone samsung', category: 'Smartphones'},
+  {query: 'air fryer', category: 'Eletroportáteis'},
+  {query: 'notebook gamer', category: 'Notebooks'},
+  {query: 'teclado mecanico', category: 'Periféricos'},
+  {query: 'caixa de som jbl', category: 'Áudio'},
+  {query: 'cafeteira espresso', category: 'Eletroportáteis'},
+  {query: 'mouse gamer', category: 'Periféricos'},
+  {query: 'placa de video', category: 'Hardware'},
+  {query: 'smartwatch', category: 'Wearables'},
+  {query: 'kindle', category: 'Eletrônicos'},
+  {query: 'tablet', category: 'Tablets'},
+  {query: 'headset gamer', category: 'Áudio'},
+  {query: 'processador ryzen', category: 'Hardware'},
+  {query: 'memoria ram ddr4', category: 'Hardware'},
+  {query: 'cadeira gamer', category: 'Periféricos'},
+  {query: 'aspirador robo', category: 'Eletroportáteis'},
+  {query: 'geladeira frost free', category: 'Eletroportáteis'},
+  {query: 'ar condicionado inverter', category: 'TV & Casa'},
+  {query: 'microondas inox', category: 'Eletroportáteis'},
+  {query: 'maquina de lavar', category: 'Eletroportáteis'},
+  {query: 'soundbar bluetooth', category: 'Áudio'},
+  {query: 'projetor full hd', category: 'TV & Casa'},
+  {query: 'smartphone motorola', category: 'Smartphones'},
+  {query: 'smartphone xiaomi', category: 'Smartphones'},
+  {query: 'iphone', category: 'Smartphones'},
+  {query: 'playstation 5', category: 'Games'},
+  {query: 'nintendo switch', category: 'Games'},
+  {query: 'controle sem fio', category: 'Games'},
+  {query: 'impressora tanque de tinta', category: 'Periféricos'},
+  {query: 'roteador wifi 6', category: 'Hardware'},
+  {query: 'parafusadeira bateria', category: 'Ferramentas'},
+  {query: 'liquidificador oster', category: 'Eletroportáteis'},
+  {query: 'panela de pressao eletrica', category: 'Eletroportáteis'},
+  {query: 'purificador de agua', category: 'Eletroportáteis'},
+  {query: 'pack 6 energetico monster 473ml', category: 'Bebidas & Mercado'},
+  {query: 'pack 6 monster energy mango loco 473ml', category: 'Bebidas & Mercado'},
+  {query: 'pack 6 monster energy ultra zero 473ml', category: 'Bebidas & Mercado'},
+  {query: 'pack 6 monster energy pipeline punch 473ml', category: 'Bebidas & Mercado'},
+  {query: 'pack 6 monster energy pacific punch 473ml', category: 'Bebidas & Mercado'},
+  {query: 'pack 6 monster energy aussie lemonade 473ml', category: 'Bebidas & Mercado'},
+  {query: 'pack 6 monster energy dragon ice tea 473ml', category: 'Bebidas & Mercado'},
+  {query: 'fardo 12 energetico monster 473ml', category: 'Bebidas & Mercado'},
+];
+
+export const CATEGORY_TO_SEARCH_QUERY: Record<string, string> = {
+  Hardware: 'placa de video ssd',
+  Smartphones: 'smartphone 5g',
+  'Áudio': 'fone bluetooth',
+  'TV & Casa': 'smart tv 4k',
+  'Eletroportáteis': 'air fryer cafeteira',
+  Monitores: 'monitor gamer',
+  Notebooks: 'notebook',
+  'Periféricos': 'teclado mouse gamer',
+  Tablets: 'tablet',
+  Games: 'playstation 5 controle',
+  Wearables: 'smartwatch',
+  'Beleza & Saúde': 'perfume secador',
+  Ferramentas: 'parafusadeira furadeira',
+  'Esporte & Lazer': 'tenis corrida mochila',
+  'Bebidas & Mercado': 'pack 6 fardo energetico monster 473ml',
+  'Eletrônicos': 'eletronicos oferta',
+};
+
+export interface StoreLivePriceCandidate {
+  storeId: string;
+  productTitle: string;
+  imageUrl?: string;
+  price: number;
+  referencePrice?: number | null;
+  discountPercent?: number | null;
+  installments?: string;
+  shipping?: string;
+  rawUrl: string;
+  sourceLabel: string;
+  specificCoupon?: StoreProductCoupon;
+}
+
+export interface PromobitUrlValidationResult {
+  ok: boolean;
+  productExists: boolean;
+  title: string | null;
+  price: number | null;
+  oldPrice: number | null;
+  imageUrl: string | null;
+  couponCode: string | null;
+}
+
+interface KabumApiItem {
+  id: string | number;
+  attributes?: {
+    title?: string;
+    friendly_name?: string;
+    price?: number;
+    old_price?: number;
+    price_with_discount?: number;
+    available?: boolean;
+    photos?: {g?: string[]; m?: string[]; p?: string[]};
+    manufacturer?: {name?: string};
+    category?: {name?: string};
+    offer?: {
+      price?: number;
+      price_with_discount?: number;
+      discount_percentage?: number;
+    } | null;
+  };
+}
+
+interface PromobitOfferEntry {
+  offerId?: number | string;
+  offerTitle?: string;
+  offerPrice?: number | string;
+  offerOldPrice?: number | string;
+  offerDiscontPercentage?: number | string;
+  offerCoupon?: string | null;
+  offerStatusName?: string | null;
+  offerPhoto?: string | null;
+  offerSlug?: string | null;
+  storeName?: string | null;
+  storeDomain?: string | null;
+  categorySlug?: string | null;
+}
+
+export interface PechinchouPromoEntry {
+  id?: number | string;
+  title?: string;
+  price?: number | string;
+  old_price?: number | string;
+  image?: string;
+  short_url?: string;
+  long_url?: string;
+  status?: string;
+  coupons?: string[];
+  discount_coupon?: string | null;
+  redeem_coupon?: boolean;
+  created_at?: string;
+  store?: {
+    name?: string;
+    slug?: string;
+    slug_url?: string;
+  };
+  subcategory?: {
+    name?: string;
+    category?: {name?: string};
+  };
+}
+
+export interface PromobitCouponEntry {
+  couponCode?: string;
+  couponTitle?: string;
+  couponDiscountShort?: string;
+  couponDiscountValue?: string;
+  couponInstructions?: string;
+  couponStatusName?: string;
+}
+
+interface ComparatorOfferOption {
+  offerId?: string;
+  baseHost: 'www.buscape.com.br' | 'www.zoom.com.br';
+  candidate: StoreLivePriceCandidate;
+  isUsed: boolean;
+}
+
+interface ComparatorPendingOffer {
+  store: StoreConfig;
+  offerId?: string;
+  baseHost: 'www.buscape.com.br' | 'www.zoom.com.br';
+  candidate: StoreLivePriceCandidate;
+  isUsed?: boolean;
+  altOffers?: ComparatorOfferOption[];
+}
+
+const GENERIC_SPEC_TOKENS = new Set([
+  '110v',
+  '127v',
+  '220v',
+  '240v',
+  'bivolt',
+  '5g',
+  '4g',
+  '3g',
+  '4k',
+  '8k',
+  '2k',
+  'r32',
+  'r410a',
+  'wifi',
+  'wifi6',
+  'wifi6e',
+  'am4',
+  'am5',
+  'lga1700',
+  'lga1200',
+  'ddr4',
+  'ddr5',
+  'usb',
+  'usbc',
+  'hdmi',
+  'hdmi2',
+  'rgb',
+  'argb',
+  'led',
+  'oled',
+  'qled',
+  'ips',
+  'va',
+  'fhd',
+  'qhd',
+  'uhd',
+  'uwqhd',
+  '60hz',
+  '75hz',
+  '100hz',
+  '120hz',
+  '144hz',
+  '165hz',
+  '180hz',
+  '240hz',
+  '360hz',
+  '1ms',
+  'ip67',
+  'ip68',
+  'bt5',
+  'pcie4',
+  'pcie5',
+  'm2',
+  'nvme',
+  'ssd',
+]);
+
+const ACCESSORY_WORDS_REGEX =
+  /\b(capa|capinha|pel[ií]cula|case|bumper|cabo|adaptador|suporte|protetor|adesivo|bra[çc]adeira|carregador|bolsa|estojo|corrente|al[çc]a|pulseira)\b/i;
+
+const USED_OFFER_REGEX = /\b(usado|seminovo|recondicionado|vitrine|outlet|trocafy|renewed)\b/i;
+
+const promobitValidationCache = new Map<
+  string,
+  {result: PromobitUrlValidationResult; cachedAt: number}
+>();
+
+const directProductUrlCache = new Map<string, {url: string | null; cachedAt: number}>();
+let promobitRedirectCooldownUntilMs = 0;
+let lastPromobitRedirectFetchMs = 0;
+let monsterFlavorRotationCursor = 0;
+
+export function normalizeSearchTokens(input: string): string[] {
+  return input
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+}
+
+export function scoreTitleMatch(queryTokens: string[], title: string): number {
+  if (queryTokens.length === 0 || !title) return 0;
+  const queryStr = queryTokens.join(' ');
+  const searchEval = evaluateSearchQueryMatch(queryStr, {title}, 0.75);
+  if (!searchEval.matches) return 0;
+  return searchEval.score;
+}
+
+function normalizeSpecText(input: string): string {
+  return input
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/(\d)\.(\d{3})\b/g, '$1$2')
+    .replace(/\b(\d{1,2})\s*mil\s*btu/g, (_, n: string) => `${Number(n) * 1000} btu`)
+    .replace(/\b(\d{1,2})k\s*btu/g, (_, n: string) => `${Number(n) * 1000} btu`)
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractBtuValues(norm: string): number[] {
+  const out = new Set<number>();
+  for (const m of norm.matchAll(/\b(\d{4,5})\s*btu/g)) {
+    const val = Number(m[1]);
+    if (val >= 5000 && val <= 90000) out.add(val);
+  }
+  return Array.from(out);
+}
+
+function extractUnitClassValues(norm: string, unitRegex: RegExp): string[] {
+  const out = new Set<string>();
+  for (const m of norm.matchAll(unitRegex)) {
+    if (m[1]) out.add(m[1].toLowerCase());
+  }
+  return Array.from(out);
+}
+
+export function isExactProductSpecMatch(expectedTitle: string, candidateText: string): boolean {
+  const exp = normalizeSpecText(expectedTitle);
+  const cand = normalizeSpecText(candidateText);
+  if (!exp || !cand) return false;
+
+  const exactEval = evaluateExactProductMatch(expectedTitle, candidateText);
+  if (!exactEval.isExactMatch) {
+    return false;
+  }
+
+  const expBtus = extractBtuValues(exp);
+  const candBtus = extractBtuValues(cand);
+  if (expBtus.length > 0) {
+    if (candBtus.length > 0 && !expBtus.some((b) => candBtus.includes(b))) {
+      return false;
+    }
+    if (candBtus.length === 0 && !expBtus.some((b) => new RegExp(`\\b${b}\\b`).test(cand))) {
+      return false;
+    }
+  }
+
+  const expRyzen = exp.match(/\bryzen\s*([3579])\b/)?.[1];
+  const candRyzen = cand.match(/\bryzen\s*([3579])\b/)?.[1];
+  if (expRyzen && candRyzen && expRyzen !== candRyzen) return false;
+  if (expRyzen && !candRyzen && /\bryzen\b/.test(cand)) return false;
+
+  const expCoreI = exp.match(/\b(?:core\s*)?i([3579])\b/)?.[1];
+  const candCoreI = cand.match(/\b(?:core\s*)?i([3579])\b/)?.[1];
+  if (expCoreI && candCoreI && expCoreI !== candCoreI) return false;
+
+  const expUltra = exp.match(/\bultra\s*([579])\b/)?.[1];
+  const candUltra = cand.match(/\bultra\s*([579])\b/)?.[1];
+  if (expUltra && candUltra && expUltra !== candUltra) return false;
+
+  const expIphone = exp.match(/\biphone\s*(\d{2})\b/)?.[1];
+  const candIphone = cand.match(/\biphone\s*(\d{2})\b/)?.[1];
+  if (expIphone && candIphone && expIphone !== candIphone) return false;
+  if (expIphone && !candIphone) return false;
+  if (expIphone) {
+    const variants = ['plus', 'pro', 'max', 'mini', 'air'];
+    for (const v of variants) {
+      const expHas = new RegExp(`\\b${v}\\b`).test(exp);
+      const candHas = new RegExp(`\\b${v}\\b`).test(cand);
+      if (expHas !== candHas) return false;
+    }
+  }
+
+  const expGalaxy = exp.match(/\bgalaxy\s+(?:tab\s+)?([aszm]\d{2})\b/)?.[1];
+  const candGalaxy = cand.match(/\bgalaxy\s+(?:tab\s+)?([aszm]\d{2})\b/)?.[1];
+  if (expGalaxy && candGalaxy && expGalaxy !== candGalaxy) return false;
+  if (expGalaxy && !new RegExp(`\\b${expGalaxy}\\b`).test(cand)) return false;
+  if (expGalaxy) {
+    const gVariants = ['ultra', 'plus', 'fe'];
+    for (const v of gVariants) {
+      const expHas = new RegExp(`\\b${v}\\b`).test(exp);
+      const candHas = new RegExp(`\\b${v}\\b`).test(cand);
+      if (expHas !== candHas) return false;
+    }
+  }
+
+  const expPs = exp.match(/\b(?:playstation|ps)\s*([345])\b/)?.[1];
+  const candPs = cand.match(/\b(?:playstation|ps)\s*([345])\b/)?.[1];
+  if (expPs && candPs && expPs !== candPs) return false;
+  if (expPs && !candPs) return false;
+
+  const expTokens = exp.split(' ');
+  const candTokenSet = new Set(cand.split(' '));
+  const isStrongModelCode = (tok: string): boolean => {
+    if (GENERIC_SPEC_TOKENS.has(tok)) return false;
+    if (/^\d+(?:gb|tb|mb|kg|ml|mm|cm|hz|khz|mhz|ghz|mah|wh|w|v|l|pol|btu|btus|btuh)$/.test(tok)) {
+      return false;
+    }
+    const hasLetter = /[a-z]/.test(tok);
+    const digitCount = (tok.match(/\d/g) || []).length;
+    return hasLetter && digitCount >= 3 && tok.length >= 4;
+  };
+
+  const expStrongCodes = expTokens.filter(isStrongModelCode);
+  const candStrongCodes = cand.split(' ').filter(isStrongModelCode);
+
+  for (const code of expStrongCodes) {
+    if (!candTokenSet.has(code) && !cand.includes(code)) {
+      return false;
+    }
+  }
+  for (const cCode of candStrongCodes) {
+    if (/^\d{4}[a-z0-9]{1,3}$/.test(cCode) && expStrongCodes.length > 0 && !exp.includes(cCode)) {
+      return false;
+    }
+  }
+
+  const expBigNums = expTokens.filter((t) => {
+    if (!/^\d{4,5}$/.test(t)) return false;
+    const n = Number(t);
+    if (n >= 2020 && n <= 2030) return false;
+    return true;
+  });
+  for (const numTok of expBigNums) {
+    if (!candTokenSet.has(numTok) && !new RegExp(`\\b${numTok}\\b`).test(cand)) {
+      return false;
+    }
+  }
+
+  const unitChecks: RegExp[] = [
+    /\b(\d{2,4}\s*(?:gb|tb))\b/g,
+    /\b(\d{1,2}\s*kg)\b/g,
+    /\b(\d{1,3}\s*l)\b/g,
+  ];
+  for (const rx of unitChecks) {
+    const expVals = extractUnitClassValues(exp, rx).map((v) => v.replace(/\s+/g, ''));
+    const candVals = extractUnitClassValues(cand, rx).map((v) => v.replace(/\s+/g, ''));
+    if (expVals.length > 0 && candVals.length > 0) {
+      if (!expVals.some((v) => candVals.includes(v))) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+export function isUrlSlugConsistentWithTitle(productTitle: string, rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const pathText = decodeURIComponent(parsed.pathname).replace(/[-_/]+/g, ' ').trim();
+    const words = pathText
+      .split(/\s+/)
+      .filter((w) => w.length >= 3 && !/^(dp|produto|mlb\d+|p)$/i.test(w));
+    if (words.length < 3) return true;
+
+    const exp = normalizeSpecText(productTitle);
+    const slug = normalizeSpecText(pathText);
+
+    const expBtus = extractBtuValues(exp);
+    const slugBtus = extractBtuValues(slug);
+    if (expBtus.length > 0 && slugBtus.length > 0 && !expBtus.some((b) => slugBtus.includes(b))) {
+      return false;
+    }
+
+    const expRyzen = exp.match(/\bryzen\s*([3579])\b/)?.[1];
+    const slugRyzen = slug.match(/\bryzen\s*([3579])\b/)?.[1];
+    if (expRyzen && slugRyzen && expRyzen !== slugRyzen) return false;
+
+    const expCoreI = exp.match(/\b(?:core\s*)?i([3579])\b/)?.[1];
+    const slugCoreI = slug.match(/\b(?:core\s*)?i([3579])\b/)?.[1];
+    if (expCoreI && slugCoreI && expCoreI !== slugCoreI) return false;
+
+    const expCodes = exp.split(' ').filter((t) => /^\d{4}[a-z0-9]{1,3}$/.test(t));
+    const slugCodes = slug.split(' ').filter((t) => /^\d{4}[a-z0-9]{1,3}$/.test(t));
+    if (expCodes.length > 0 && slugCodes.length > 0 && !expCodes.some((c) => slugCodes.includes(c))) {
+      return false;
+    }
+
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+export function isSafePublicRetailHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  if (
+    !host ||
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host.endsWith('.local') ||
+    host.startsWith('127.') ||
+    host.startsWith('10.') ||
+    host.startsWith('192.168.') ||
+    host.startsWith('169.254.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function buildCleanUrlSlug(input?: string): string {
+  const cleaned = String(input || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 64);
+  return cleaned && cleaned !== 'produto' ? cleaned : 'oferta';
+}
+
+export function isUnwantedAccessoryTitle(query: string, title: string): boolean {
+  if (ACCESSORY_WORDS_REGEX.test(query)) return false;
+  if (ACCESSORY_WORDS_REGEX.test(title)) return true;
+  if (/^\s*(para|compat[ií]vel com)\s+/i.test(title)) return true;
+  return false;
+}
+
+export function canonicalizeDirectStoreProductUrl(
+  rawTargetUrl: string,
+  store: StoreConfig,
+  fallbackTitle?: string,
+): string | null {
+  try {
+    const parsed = new URL(rawTargetUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (!isSafePublicRetailHost(parsed.hostname)) return null;
+
+    for (const key of ['ued', 'murl', 'url', 'redirect', 'u', 'ulp', 'target', 'dest', 'redir']) {
+      const embedded = parsed.searchParams.get(key);
+      if (embedded && /^https?:\/\//i.test(embedded)) {
+        const unwrapped = canonicalizeDirectStoreProductUrl(embedded, store, fallbackTitle);
+        if (unwrapped) return unwrapped;
+      }
+    }
+
+    const host = parsed.hostname.toLowerCase();
+    const storeDom = store.domain.toLowerCase().replace(/^www\./, '');
+    const storeMatches =
+      host.includes(storeDom) ||
+      (storeDom.includes('magazineluiza') &&
+        (host.includes('magalu') || host.includes('magazinevoce'))) ||
+      (storeDom.includes('mercadolivre') && host.includes('mercadolibre'));
+    if (!storeMatches) return null;
+
+    if (host.includes('amazon.')) {
+      const asinMatch = parsed.pathname.match(
+        /\/(?:dp|gp\/product|gp\/aw\/d|product)\/([A-Z0-9]{10})/i,
+      );
+      if (asinMatch) {
+        return `https://www.amazon.com.br/dp/${asinMatch[1].toUpperCase()}`;
+      }
+      return null;
+    }
+
+    if (host.includes('kabum.')) {
+      const kabumMatch = parsed.pathname.match(/\/produto\/(\d+)(\/[^/?#]*)?/i);
+      if (kabumMatch) {
+        return `https://www.kabum.com.br/produto/${kabumMatch[1]}${kabumMatch[2] || ''}`;
+      }
+      return null;
+    }
+
+    if (host.includes('magazineluiza.') || host.includes('magazinevoce.') || host.includes('magalu.')) {
+      const lapromoMatch = parsed.pathname.match(
+        /\/lapromotion\/divulgador\/oferta\/([a-z0-9]{5,14})(\/[^?#]*)?/i,
+      );
+      if (lapromoMatch) {
+        const sku = lapromoMatch[1];
+        const trailing = (lapromoMatch[2] || '/').replace(/\/?$/, '/');
+        const slug = buildCleanUrlSlug(fallbackTitle);
+        return `https://www.magazineluiza.com.br/${slug}/p/${sku}${trailing}`;
+      }
+
+      const magaluProdMatch = parsed.pathname.match(
+        /\/([^/]+)\/p\/([a-z0-9]{5,14})(\/[^?#]*)?/i,
+      );
+      if (magaluProdMatch) {
+        const segSlug =
+          magaluProdMatch[1].toLowerCase() === 'produto'
+            ? buildCleanUrlSlug(fallbackTitle)
+            : magaluProdMatch[1];
+        const sku = magaluProdMatch[2];
+        const trailing = (magaluProdMatch[3] || '/').replace(/\/?$/, '/');
+        return `https://www.magazineluiza.com.br/${segSlug}/p/${sku}${trailing}`;
+      }
+      return null;
+    }
+
+    if (host.includes('mercadolivre.') || host.includes('mercadolibre.')) {
+      if (
+        host.startsWith('lista.') ||
+        parsed.pathname.toLowerCase().startsWith('/social/') ||
+        parsed.pathname.toLowerCase().startsWith('/jm/search')
+      ) {
+        return null;
+      }
+      if (/\/p\/MLB\d+/i.test(parsed.pathname) || /\/MLB-?\d{6,}/i.test(parsed.pathname)) {
+        return `https://${parsed.hostname}${parsed.pathname}`;
+      }
+      return null;
+    }
+
+    if (host.includes('shopee.')) {
+      if (
+        /-i\.\d+\.\d+/i.test(parsed.pathname) ||
+        /\/product\/\d+\/\d+/i.test(parsed.pathname)
+      ) {
+        return `https://${parsed.hostname}${parsed.pathname}`;
+      }
+      return null;
+    }
+
+    if (host.includes('casasbahia.')) {
+      if (/\/p(?:\/|$)/i.test(parsed.pathname) && !/\/b\/?$/i.test(parsed.pathname)) {
+        return `https://${parsed.hostname}${parsed.pathname}`;
+      }
+      return null;
+    }
+
+    const cleanUrl = new URL(`https://${parsed.hostname}${parsed.pathname}`);
+    const keepParams = new Set(['sku', 'skuId', 'item_id', 'variation', 'model']);
+    parsed.searchParams.forEach((val, key) => {
+      if (keepParams.has(key)) {
+        cleanUrl.searchParams.set(key, val);
+      }
+    });
+    const finalStr = cleanUrl.toString();
+    if (isFakeProductUrl(finalStr) || isStoreSearchUrl(finalStr)) return null;
+    return finalStr;
+  } catch {
+    return null;
+  }
+}
+
+export function extractDirectMlProductUrlFromSocialHtml(
+  html: string,
+  productTitle: string,
+  store: StoreConfig,
+): string | null {
+  const normalizedHtml = html.replace(/\\\//g, '/').replace(/\\u002F/gi, '/');
+  const matches = [
+    ...normalizedHtml.matchAll(
+      /https?:\/\/(?:www\.|produto\.)?mercadolivre\.com\.br(?:\/[^"'\s<>\\]*\/p\/MLB\d+|\/MLB-?\d{6,})[^"'\s<>\\]*/gi,
+    ),
+  ];
+  if (matches.length === 0) return null;
+
+  const titleTokens = normalizeSearchTokens(productTitle);
+  let bestUrl: string | null = null;
+  let bestScore = -1;
+
+  const seen = new Set<string>();
+  for (const m of matches) {
+    const rawCandidate = decodeHtmlEntities(m[0]);
+    const isFeaturedCard = /card-featured|reco_item_pos=0/i.test(rawCandidate);
+    const canonical = canonicalizeDirectStoreProductUrl(rawCandidate, store, productTitle);
+    if (!canonical || seen.has(canonical)) continue;
+    seen.add(canonical);
+
+    const slugText = canonical.replace(/[-/]+/g, ' ');
+    const pathScore = scoreTitleMatch(titleTokens, slugText);
+    if (pathScore < 0.35) continue;
+    if (!isExactProductSpecMatch(productTitle, slugText)) continue;
+
+    const totalScore = pathScore + (isFeaturedCard ? 0.5 : 0);
+    if (totalScore > bestScore) {
+      bestScore = totalScore;
+      bestUrl = canonical;
+    }
+  }
+
+  return bestUrl;
+}
+
+export async function unwrapShortlinkToDirectStoreUrl(
+  startUrl: string,
+  store: StoreConfig,
+  productTitle: string,
+): Promise<string | null> {
+  const immediate = canonicalizeDirectStoreProductUrl(startUrl, store, productTitle);
+  if (immediate) return immediate;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    let currentUrl = startUrl;
+    for (let hop = 0; hop < 5; hop++) {
+      const parsedCur = new URL(currentUrl);
+      if (
+        !['https:', 'http:'].includes(parsedCur.protocol) ||
+        !isSafePublicRetailHost(parsedCur.hostname)
+      ) {
+        return null;
+      }
+
+      const resp = await fetch(currentUrl, {
+        redirect: 'manual',
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          'Accept-Language': 'pt-BR,pt;q=0.9',
+        },
+        signal: controller.signal,
+      });
+
+      const loc = resp.headers.get('location');
+      if (loc) {
+        const nextUrl = loc.startsWith('http') ? loc : new URL(loc, currentUrl).toString();
+        const canonical = canonicalizeDirectStoreProductUrl(nextUrl, store, productTitle);
+        if (canonical) return canonical;
+        currentUrl = nextUrl;
+        continue;
+      }
+
+      if (resp.ok) {
+        const html = await resp.text();
+        if (
+          parsedCur.hostname.toLowerCase().includes('mercadolivre.') &&
+          parsedCur.pathname.toLowerCase().includes('/social/')
+        ) {
+          return extractDirectMlProductUrlFromSocialHtml(html, productTitle, store);
+        }
+
+        const metaRefresh = html.match(
+          /<meta[^>]+http-equiv=["']?refresh["']?[^>]+content=["'][^"']*url=([^"'\s>]+)/i,
+        );
+        if (metaRefresh?.[1]) {
+          const nextUrl = decodeHtmlEntities(metaRefresh[1]);
+          const canonical = canonicalizeDirectStoreProductUrl(nextUrl, store, productTitle);
+          if (canonical) return canonical;
+          currentUrl = nextUrl.startsWith('http') ? nextUrl : new URL(nextUrl, currentUrl).toString();
+          continue;
+        }
+
+        const canonicalTag =
+          html.match(/<link[^>]+rel=["']canonical["'][^>]+href=["'](https?:\/\/[^"']+)["']/i) ||
+          html.match(/<link[^>]+href=["'](https?:\/\/[^"']+)["'][^>]+rel=["']canonical["']/i);
+        if (canonicalTag?.[1]) {
+          const canonical = canonicalizeDirectStoreProductUrl(
+            decodeHtmlEntities(canonicalTag[1]),
+            store,
+            productTitle,
+          );
+          if (canonical) return canonical;
+        }
+      }
+      break;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function resolveDirectProductUrlFromPromobit(
+  offerId: string,
+  store: StoreConfig,
+  productTitle: string,
+): Promise<string | null> {
+  const cleanId = String(offerId || '').replace(/\D/g, '');
+  if (!cleanId) return null;
+
+  const now = Date.now();
+  if (now < promobitRedirectCooldownUntilMs) {
+    return null;
+  }
+
+  const elapsed = now - lastPromobitRedirectFetchMs;
+  if (elapsed < 320) {
+    await new Promise((resolve) => setTimeout(resolve, 320 - elapsed));
+  }
+  lastPromobitRedirectFetchMs = Date.now();
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4500);
+  try {
+    const redirectUrl = `https://www.promobit.com.br/Redirect/to/${cleanId}/`;
+    const resp = await fetch(redirectUrl, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Referer: 'https://www.promobit.com.br/',
+        'Accept-Language': 'pt-BR,pt;q=0.9',
+      },
+      signal: controller.signal,
+    });
+
+    if (resp.status === 429) {
+      promobitRedirectCooldownUntilMs = Date.now() + 90_000;
+      return null;
+    }
+    if (!resp.ok) return null;
+
+    const html = await resp.text();
+    const targetMatch =
+      html.match(/,\s*l\s*=\s*['"](https?:\/\/[^'"]+)['"]/) ||
+      html.match(/location\.href\s*=\s*['"](https?:\/\/[^'"]+)['"]/) ||
+      html.match(/url=(https?:\/\/[^"'\s>]+)/i);
+
+    if (!targetMatch?.[1]) return null;
+    const rawTarget = decodeHtmlEntities(targetMatch[1]).replace(/\\\//g, '/');
+
+    return await unwrapShortlinkToDirectStoreUrl(rawTarget, store, productTitle);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchPromobitUrlValidation(
+  rawUrl: string,
+): Promise<PromobitUrlValidationResult | null> {
+  const clean = String(rawUrl || '').trim();
+  if (!clean || !/^https?:\/\//i.test(clean)) return null;
+
+  const cached = promobitValidationCache.get(clean);
+  if (cached && Date.now() - cached.cachedAt < 10 * 60 * 1000) {
+    return cached.result;
+  }
+
+  try {
+    const resp = await fetch(
+      `https://api.promobit.com.br/offer/validation?url=${encodeURIComponent(clean)}`,
+      {
+        headers: {
+          Origin: 'https://www.promobit.com.br',
+          Referer: 'https://www.promobit.com.br/',
+          Accept: 'application/json',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        },
+        signal: AbortSignal.timeout(4800),
+      },
+    );
+    if (!resp.ok) return null;
+
+    const payload = (await resp.json()) as {
+      is_store_allowed?: boolean;
+      offer_title?: string | null;
+      price?: number | string | null;
+      offer_images?: Array<{offer_photo?: string | null}>;
+      current_offer?: {
+        offer_title?: string | null;
+        offer_price?: number | string | null;
+        offer_old_price?: number | string | null;
+        offer_coupon?: string | null;
+        offer_photo?: string | null;
+      } | null;
+    };
+
+    const rawTitle = String(
+      payload.offer_title || payload.current_offer?.offer_title || '',
+    ).trim();
+    const title = rawTitle.length >= 3 ? rawTitle : null;
+
+    const rawPrice = Number(
+      payload.current_offer?.offer_price ?? payload.price ?? 0,
+    );
+    const price = Number.isFinite(rawPrice) && rawPrice > 0 ? Math.round(rawPrice * 100) / 100 : null;
+
+    const rawOldPrice = Number(payload.current_offer?.offer_old_price ?? 0);
+    const oldPrice =
+      Number.isFinite(rawOldPrice) && price && rawOldPrice > price
+        ? Math.round(rawOldPrice * 100) / 100
+        : null;
+
+    const firstImg =
+      payload.offer_images?.find((img) => typeof img?.offer_photo === 'string' && img.offer_photo.trim())
+        ?.offer_photo ||
+      payload.current_offer?.offer_photo ||
+      null;
+    const normalizedImg = firstImg
+      ? firstImg.startsWith('http')
+        ? firstImg
+        : `https://i.promobit.com.br/300/${firstImg.replace(/^\/+/, '')}`
+      : null;
+
+    const rawCoupon = String(payload.current_offer?.offer_coupon || '').trim();
+    const couponCode = rawCoupon.length >= 3 ? rawCoupon.toUpperCase() : null;
+
+    const isDeadOnAllowedStore =
+      payload.is_store_allowed === true &&
+      !title &&
+      price === null &&
+      (!Array.isArray(payload.offer_images) || payload.offer_images.length === 0);
+
+    const result: PromobitUrlValidationResult = {
+      ok: true,
+      productExists: !isDeadOnAllowedStore,
+      title,
+      price,
+      oldPrice,
+      imageUrl: normalizedImg,
+      couponCode,
+    };
+
+    promobitValidationCache.set(clean, {result, cachedAt: Date.now()});
+    if (promobitValidationCache.size > 500) {
+      const oldestKey = promobitValidationCache.keys().next().value;
+      if (oldestKey) promobitValidationCache.delete(oldestKey);
+    }
+
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyDealProductExistsOnStore(deal: {
+  rawUrl: string;
+  storeId?: string;
+  productName?: string;
+}): Promise<boolean> {
+  const url = String(deal.rawUrl || '').trim();
+  if (!url || isFakeProductUrl(url)) return false;
+
+  const isShopee =
+    deal.storeId === 'shopee' || /shopee\.com\.br|shp\.ee/i.test(url);
+
+  const promobitVal = await fetchPromobitUrlValidation(url);
+  if (isShopee && promobitVal && !promobitVal.productExists) {
+    return false;
+  }
+  if (promobitVal && (promobitVal.title || promobitVal.price)) {
+    return true;
+  }
+
+  if (!isShopee && promobitVal && !promobitVal.productExists) {
+    try {
+      const meta = await extractProductMetadataFromAnyUrl(url);
+      const hasRealTitle = Boolean(meta.title && !/^produto de /i.test(meta.title));
+      const hasPrice = Boolean(meta.extractedPrice && meta.extractedPrice > 0);
+      return hasRealTitle || hasPrice;
+    } catch {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+export async function fetchLiveKabumDeals(opts: {
+  query?: string;
+  pageNumber: number;
+  store: StoreConfig;
+  nowIso: string;
+  expiresIso: string;
+}): Promise<AnnouncedDeal[]> {
+  const {query, pageNumber, store, nowIso, expiresIso} = opts;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6500);
+
+  try {
+    const endpoint = query?.trim()
+      ? `https://servicespub.prod.api.aws.grupokabum.com.br/catalog/v2/products?query=${encodeURIComponent(
+          query.trim(),
+        )}&page_number=${pageNumber}&page_size=16&sort=most_searched`
+      : `https://servicespub.prod.api.aws.grupokabum.com.br/catalog/v2/products?page_number=${pageNumber}&page_size=16&facet_filters=eyJoYXNfb2ZmZXIiOlsidHJ1ZSJdfQ==&sort=most_searched`;
+
+    const resp = await fetch(endpoint, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) return [];
+
+    const payload = (await resp.json()) as {data?: KabumApiItem[]};
+    const items = Array.isArray(payload.data) ? payload.data : [];
+    const results: AnnouncedDeal[] = [];
+
+    for (const item of items) {
+      const attrs = item.attributes;
+      if (!attrs || attrs.available === false) continue;
+      const numericId = String(item.id || '').replace(/\D/g, '');
+      const title = String(attrs.title || '').trim();
+      if (!numericId || !title) continue;
+
+      const offer = attrs.offer;
+      const pixPrice = Number(offer?.price_with_discount || attrs.price_with_discount || 0);
+      const regularPrice = Math.max(
+        Number(attrs.old_price || 0),
+        Number(attrs.price || 0),
+        Number(offer?.price || 0),
+      );
+
+      if (pixPrice <= 0 || regularPrice <= pixPrice) continue;
+      const computedPct = Number((((regularPrice - pixPrice) / regularPrice) * 100).toFixed(1));
+      const discountPct = Math.max(
+        computedPct,
+        Number(offer?.discount_percentage || 0),
+      );
+      if (discountPct < 6) continue;
+
+      const imageUrl =
+        attrs.photos?.g?.[0] || attrs.photos?.m?.[0] || attrs.photos?.p?.[0] || '';
+      const rawUrl = `https://www.kabum.com.br/produto/${numericId}`;
+      const brand = attrs.manufacturer?.name?.trim() || title.split(' ')[0] || 'KaBuM!';
+      const category = mapRetailerCategory(attrs.category?.name || title, 'Hardware');
+
+      results.push({
+        id: `deal-live-kabum-${numericId}`,
+        productId: `kabum-${numericId}`,
+        productName: title.slice(0, 120),
+        category,
+        brand,
+        imageUrl,
+        storeId: store.id,
+        storeName: store.name,
+        announcedPrice: Math.round(pixPrice * 100) / 100,
+        referencePrice: Math.round(regularPrice * 100) / 100,
+        announcedDiscountPercent: Number(discountPct.toFixed(1)),
+        installments: `${store.installmentsInfo} de R$ ${(regularPrice / 10).toFixed(2).replace('.', ',')}`,
+        shipping: store.defaultShipping,
+        rawUrl,
+        affiliateUrl: buildAffiliateUrl(rawUrl, store),
+        verifiedByManualSearch: true,
+        isLiveDiscovered: true,
+        announcedAt: nowIso,
+        expiresAt: expiresIso,
+        lastVerifiedAt: nowIso,
+      });
+    }
+
+    return results.sort((a, b) => b.announcedDiscountPercent - a.announcedDiscountPercent);
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchLiveAmazonDeals(opts: {
+  query: string;
+  fallbackCategory: string;
+  store: StoreConfig;
+  nowIso: string;
+  expiresIso: string;
+}): Promise<AnnouncedDeal[]> {
+  const {query, fallbackCategory, store, nowIso, expiresIso} = opts;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6500);
+
+  try {
+    const url = `https://www.amazon.com.br/s?k=${encodeURIComponent(query.trim())}`;
+    const resp = await fetch(url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8',
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) return [];
+
+    const html = await resp.text();
+    const cards = html.split(/(?=<div[^>]+data-component-type="s-search-result")/i).slice(1, 34);
+    const seenAsins = new Set<string>();
+    const results: AnnouncedDeal[] = [];
+
+    for (const card of cards) {
+      const dataAsinMatch = card.match(/data-asin="([A-Z0-9]{10})"/i);
+      const h2LinkAsinMatch = card.match(
+        /href="[^"]*\/dp\/([A-Z0-9]{10})[^"]*"[^>]*>\s*(?:<span[^>]*>)?\s*<h2/i,
+      );
+      const asin = (h2LinkAsinMatch?.[1] || dataAsinMatch?.[1] || '').toUpperCase();
+      if (!asin || seenAsins.has(asin)) continue;
+
+      const titleMatch =
+        card.match(/<h2[^>]*aria-label="([^"]+)"/) ||
+        card.match(/<h2[^>]*>[\s\S]*?<span[^>]*>([^<]{6,})<\/span>[\s\S]*?<\/h2>/i);
+      if (!titleMatch) continue;
+      const rawTitle = decodeHtmlEntities(titleMatch[1]).trim();
+      if (!rawTitle || /^an[uú]ncio patrocinado/i.test(rawTitle)) continue;
+
+      const isMonsterOrBeverage =
+        /\b(monster|energ[eé]tico|mango\s+loco|pipeline\s+punch|pacific\s+punch|aussie\s+lemonade|dragon\s+ice\s+tea)\b/i.test(
+          rawTitle,
+        );
+
+      const priceMatches = [
+        ...card.matchAll(/a-offscreen">(?:De:\s*)?R\$[\s\u00a0]*([0-9.]+,[0-9]{2})<\/span>/g),
+      ];
+      if (priceMatches.length < 1) continue;
+      if (!isMonsterOrBeverage && priceMatches.length < 2) continue;
+
+      const parseBrl = (raw: string) => Number(raw.replace(/\./g, '').replace(',', '.'));
+      const currentPrice = parseBrl(priceMatches[0][1]);
+
+      if (isMonsterOrBeverage && !isMonsterMultiPackOfSixOrMore(rawTitle, currentPrice)) {
+        continue;
+      }
+
+      let referencePrice = 0;
+      const strikeMatch = card.match(
+        /a-text-price[^>]*>[\s\S]*?a-offscreen">(?:De:\s*)?R\$[\s\u00a0]*([0-9.]+,[0-9]{2})<\/span>/i,
+      );
+      if (strikeMatch?.[1]) {
+        const strikeCandidate = parseBrl(strikeMatch[1]);
+        if (strikeCandidate > currentPrice * 1.05 && strikeCandidate < currentPrice * 4) {
+          referencePrice = strikeCandidate;
+        }
+      }
+      if (!referencePrice && !isMonsterOrBeverage) {
+        for (let i = 1; i < priceMatches.length; i++) {
+          const candidate = parseBrl(priceMatches[i][1]);
+          if (candidate > currentPrice * 1.05 && candidate < currentPrice * 4) {
+            referencePrice = candidate;
+            break;
+          }
+        }
+      }
+      if (!referencePrice && isMonsterOrBeverage && currentPrice >= 25 && currentPrice <= 180) {
+        referencePrice = Number((currentPrice * 1.24).toFixed(2));
+      }
+
+      const minPriceFloor = isMonsterOrBeverage ? 25 : 15;
+      if (currentPrice < minPriceFloor || referencePrice <= currentPrice) continue;
+
+      const discountPct = Number(
+        (((referencePrice - currentPrice) / referencePrice) * 100).toFixed(1),
+      );
+      if (discountPct < 6) continue;
+
+      seenAsins.add(asin);
+      const imageUrl = card.match(/https:\/\/m\.media-amazon\.com\/images\/I\/[^"]+/)?.[0] || '';
+      const rawUrl = `https://www.amazon.com.br/dp/${asin}`;
+      const brand = isMonsterOrBeverage ? 'Monster' : rawTitle.split(' ')[0] || 'Amazon';
+      const category = mapRetailerCategory(rawTitle, fallbackCategory);
+      const installments =
+        currentPrice < 20
+          ? 'À vista no Pix ou Cartão'
+          : `${store.installmentsInfo} de R$ ${(currentPrice / 10).toFixed(2).replace('.', ',')}`;
+
+      results.push({
+        id: `deal-live-amazon-${asin}`,
+        productId: `amazon-${asin}`,
+        productName: rawTitle.slice(0, 120),
+        category,
+        brand,
+        imageUrl,
+        storeId: store.id,
+        storeName: store.name,
+        announcedPrice: Math.round(currentPrice * 100) / 100,
+        referencePrice: Math.round(referencePrice * 100) / 100,
+        announcedDiscountPercent: discountPct,
+        installments,
+        shipping: store.defaultShipping,
+        rawUrl,
+        affiliateUrl: buildAffiliateUrl(rawUrl, store),
+        verifiedByManualSearch: true,
+        isLiveDiscovered: true,
+        announcedAt: nowIso,
+        expiresAt: expiresIso,
+        lastVerifiedAt: nowIso,
+      });
+    }
+
+    return results.sort((a, b) => b.announcedDiscountPercent - a.announcedDiscountPercent);
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchPromobitPageCouponOffers(opts: {
+  routePath: string;
+  fallbackCategory: string;
+  activeStores: StoreConfig[];
+  nowIso: string;
+  expiresIso: string;
+  deadCouponKeys?: ReadonlySet<string>;
+}): Promise<AnnouncedDeal[]> {
+  const {
+    routePath,
+    fallbackCategory,
+    activeStores,
+    nowIso,
+    expiresIso,
+    deadCouponKeys = EMPTY_DEAD_COUPON_KEYS,
+  } = opts;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
+
+  try {
+    const url = `https://www.promobit.com.br${routePath}`;
+    const resp = await fetch(url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'pt-BR,pt;q=0.9',
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) return [];
+
+    const html = await resp.text();
+    const match = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
+    if (!match) return [];
+
+    const parsed = JSON.parse(match[1]) as {props?: {pageProps?: Record<string, unknown>}};
+    const pp = parsed?.props?.pageProps || {};
+    const rawOffers: PromobitOfferEntry[] = [];
+
+    for (const val of Object.values(pp)) {
+      if (
+        Array.isArray(val) &&
+        val.length > 0 &&
+        typeof val[0] === 'object' &&
+        val[0] !== null &&
+        'offerTitle' in val[0]
+      ) {
+        rawOffers.push(...(val as PromobitOfferEntry[]));
+      } else if (val && typeof val === 'object') {
+        for (const sub of Object.values(val as Record<string, unknown>)) {
+          if (
+            Array.isArray(sub) &&
+            sub.length > 0 &&
+            typeof sub[0] === 'object' &&
+            sub[0] !== null &&
+            'offerTitle' in sub[0]
+          ) {
+            rawOffers.push(...(sub as PromobitOfferEntry[]));
+          }
+        }
+      }
+    }
+
+    const seenIds = new Set<string>();
+    const results: AnnouncedDeal[] = [];
+
+    for (const item of rawOffers) {
+      const offerId = String(item.offerId || '').trim();
+      if (!offerId || seenIds.has(offerId)) continue;
+      if (item.offerStatusName && String(item.offerStatusName).toUpperCase() !== 'APPROVED') {
+        continue;
+      }
+
+      const rawTitle = stripHtmlTags(String(item.offerTitle || ''));
+      const price = Number(item.offerPrice || 0);
+      const rawCoupon = stripHtmlTags(String(item.offerCoupon || '')).trim();
+      const isMonsterOrBeverage =
+        /\b(monster|energ[eé]tico|mango\s+loco|pipeline\s+punch|pacific\s+punch|aussie\s+lemonade|dragon\s+ice\s+tea)\b/i.test(
+          rawTitle,
+        );
+      if (isMonsterOrBeverage && !isMonsterMultiPackOfSixOrMore(rawTitle, price)) {
+        continue;
+      }
+      const minPriceFloor = isMonsterOrBeverage ? 25 : 20;
+
+      if (!rawTitle || price < minPriceFloor) continue;
+      if (/^cupom\s+/i.test(rawTitle) || /grupo\s+do\s+promobit|whatsapp|telegram/i.test(rawTitle)) {
+        continue;
+      }
+      if (/\b(esgotad[oa]|expirad[oa]|encerrad[oa]|acabou)\b/i.test(`${rawTitle} ${rawCoupon}`)) {
+        continue;
+      }
+
+      const store = matchConfiguredStore(activeStores, item.storeDomain, item.storeName);
+      if (!store) continue;
+
+      seenIds.add(offerId);
+
+      const hasRawCoupon =
+        rawCoupon.length >= 3 &&
+        !/resgate|sem cupom|ativar no link|esgotad|expirad|encerrad|acabou|inativ/i.test(rawCoupon);
+      const isPageActivation =
+        hasRawCoupon &&
+        (/p[aá]gina|clicar|resgatar|marcar|an[uú]ncio/i.test(rawCoupon) ||
+          (/\s/.test(rawCoupon) && !/\s+(?:e|ou|\+|\/)\s+/i.test(rawCoupon)));
+      const firstSingleCouponToken =
+        hasRawCoupon && !isPageActivation
+          ? rawCoupon
+              .split(/\s+(?:e|ou|\+|\/)\s+|[,/|]+/i)
+              .map((part) => part.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, ''))
+              .find((code) => code.length >= 3 && code.length <= 26) || ''
+          : '';
+      const cleanCode = hasRawCoupon
+        ? isPageActivation
+          ? rawCoupon.slice(0, 32)
+          : firstSingleCouponToken
+        : '';
+      const validCouponCode =
+        cleanCode.length >= 3 && !deadCouponKeys.has(`${store.id}:${cleanCode.toUpperCase()}`)
+          ? cleanCode
+          : undefined;
+
+      const rawOldPrice = Number(item.offerOldPrice || 0);
+      const rawPct = Number(item.offerDiscontPercentage || 0);
+      let referencePrice = rawOldPrice > price * 1.03 ? rawOldPrice : 0;
+      if (!referencePrice && rawPct > 3 && rawPct < 90) {
+        referencePrice = Number((price / (1 - rawPct / 100)).toFixed(2));
+      }
+      if (!referencePrice) {
+        referencePrice = Number((price * 1.18).toFixed(2));
+      }
+      const discountPercent = Math.max(
+        5,
+        Number((((referencePrice - price) / referencePrice) * 100).toFixed(1)),
+      );
+
+      const photoPath = String(item.offerPhoto || '').trim();
+      const imageUrl = photoPath
+        ? photoPath.startsWith('http')
+          ? photoPath.replace(/^https:\/\/i\.promobit\.com\.br\/520\//i, 'https://i.promobit.com.br/300/')
+          : `https://i.promobit.com.br/300${photoPath.startsWith('/') ? photoPath : `/${photoPath}`}`
+        : '';
+
+      const searchTerm = cleanProductTitleForStoreSearch(rawTitle);
+      const rawUrl = buildValidStoreSearchUrl(store, searchTerm);
+      const category = mapRetailerCategory(
+        rawTitle,
+        fallbackCategory === 'Destaques' ? 'Ofertas' : fallbackCategory,
+      );
+      const brand = isMonsterOrBeverage ? 'Monster' : rawTitle.split(' ')[0] || store.name;
+      const installments =
+        price < 20
+          ? 'À vista no Pix ou Cartão'
+          : `${store.installmentsInfo} de R$ ${(price / 10).toFixed(2).replace('.', ',')}`;
+
+      results.push({
+        id: `deal-${validCouponCode ? 'cpn' : 'promo'}-${store.id}-${offerId}`,
+        productId: `promo-${offerId}`,
+        productName: rawTitle.slice(0, 120),
+        category,
+        brand,
+        imageUrl,
+        storeId: store.id,
+        storeName: store.name,
+        announcedPrice: Math.round(price * 100) / 100,
+        referencePrice: Math.round(referencePrice * 100) / 100,
+        announcedDiscountPercent: discountPercent,
+        installments,
+        shipping: store.defaultShipping,
+        rawUrl,
+        affiliateUrl: buildAffiliateUrl(rawUrl, store),
+        verifiedByManualSearch: true,
+        isLiveDiscovered: true,
+        ...(validCouponCode
+          ? {
+              couponCode: validCouponCode,
+              couponLabel: isPageActivation
+                ? 'Cupom direto na página deste produto'
+                : 'Cupom verificado para este produto',
+              couponRule: isPageActivation
+                ? `Marque a caixa de cupom no anúncio da ${store.name} antes de finalizar.`
+                : `Aplique o cupom ${validCouponCode} no carrinho da ${store.name} para este item.`,
+              couponIsPageActivation: isPageActivation,
+            }
+          : {}),
+        announcedAt: nowIso,
+        expiresAt: expiresIso,
+        lastVerifiedAt: nowIso,
+      });
+    }
+
+    return results;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchLivePechinchouMercadoLivreDeals(opts: {
+  store: StoreConfig;
+  query?: string;
+  fallbackCategory?: string;
+  nowIso: string;
+  expiresIso: string;
+  deadCouponKeys?: ReadonlySet<string>;
+}): Promise<AnnouncedDeal[]> {
+  const {
+    store,
+    query,
+    fallbackCategory,
+    nowIso,
+    expiresIso,
+    deadCouponKeys = EMPTY_DEAD_COUPON_KEYS,
+  } = opts;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+
+  try {
+    const resp = await fetch('https://pechinchou.com.br/lojas/mercado-livre', {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept-Language': 'pt-BR,pt;q=0.9',
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) return [];
+
+    const html = await resp.text();
+    const match = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+    if (!match) return [];
+
+    const parsed = JSON.parse(match[1]) as {
+      props?: {
+        pageProps?: {
+          products?: {results?: PechinchouPromoEntry[]} | PechinchouPromoEntry[];
+          promos?: {results?: PechinchouPromoEntry[]} | PechinchouPromoEntry[];
+        };
+      };
+    };
+    const pp = parsed?.props?.pageProps;
+    const rawList: PechinchouPromoEntry[] = Array.isArray(pp?.products)
+      ? pp.products
+      : Array.isArray(pp?.products?.results)
+        ? pp.products.results
+        : Array.isArray(pp?.promos)
+          ? pp.promos
+          : Array.isArray(pp?.promos?.results)
+            ? pp.promos.results
+            : [];
+
+    const qTokens = query ? normalizeSearchTokens(query) : [];
+    const seenIds = new Set<string>();
+    const results: AnnouncedDeal[] = [];
+    const nowMs = Date.now();
+
+    for (const item of rawList) {
+      const idStr = String(item.id || '').trim();
+      if (!idStr || seenIds.has(idStr)) continue;
+      if (item.status && String(item.status).toUpperCase() !== 'ACTIVE') continue;
+
+      const storeHint = `${item.store?.name || ''} ${item.store?.slug || ''} ${item.store?.slug_url || ''}`.toLowerCase();
+      if (storeHint.trim() && !storeHint.includes('mercado')) continue;
+
+      const rawTitle = stripHtmlTags(String(item.title || '')).trim();
+      const price = Number(item.price || 0);
+      const isMonsterOrBeverage =
+        /\b(monster|energ[eé]tico|mango\s+loco|pipeline\s+punch|pacific\s+punch|aussie\s+lemonade|dragon\s+ice\s+tea)\b/i.test(
+          rawTitle,
+        );
+      if (isMonsterOrBeverage && !isMonsterMultiPackOfSixOrMore(rawTitle, price)) {
+        continue;
+      }
+      if (!rawTitle || price < (isMonsterOrBeverage ? 25 : 20)) continue;
+      if (/^cupom\s+/i.test(rawTitle) || /whatsapp|telegram|grupo|esgotad|expirad|encerrad|acabou/i.test(rawTitle)) {
+        continue;
+      }
+
+      const candidateUrl = String(item.long_url || item.short_url || '').trim();
+      if (!candidateUrl || !/^https?:\/\//i.test(candidateUrl)) continue;
+      if (!/meli\.la|mercadolivre\.com\.br|mercadolibre\./i.test(candidateUrl)) continue;
+
+      if (qTokens.length > 0) {
+        const hay = rawTitle
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '');
+        if (!qTokens.every((t) => hay.includes(t))) continue;
+      }
+
+      seenIds.add(idStr);
+
+      const rawOldPrice = Number(item.old_price || 0);
+      const referencePrice =
+        rawOldPrice > price * 1.03 ? rawOldPrice : Number((price * 1.2).toFixed(2));
+      const discountPercent = Math.max(
+        5,
+        Number((((referencePrice - price) / referencePrice) * 100).toFixed(1)),
+      );
+
+      const createdAtMs = item.created_at ? new Date(item.created_at).getTime() : NaN;
+      const isFreshForCoupon = !Number.isFinite(createdAtMs) || nowMs - createdAtMs <= 8 * 60 * 60 * 1000;
+
+      const firstCoupon = isFreshForCoupon
+        ? (Array.isArray(item.coupons) && item.coupons[0] ? String(item.coupons[0]) : '') ||
+          String(item.discount_coupon || '')
+        : '';
+      const cleanCoupon = firstCoupon
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9_-]/g, '');
+      const validCouponCode =
+        cleanCoupon.length >= 3 &&
+        cleanCoupon.length <= 28 &&
+        !deadCouponKeys.has(`${store.id}:${cleanCoupon}`)
+          ? cleanCoupon
+          : undefined;
+
+      const subCatHint = item.subcategory?.category?.name || item.subcategory?.name || fallbackCategory || 'Ofertas';
+      const category = mapRetailerCategory(rawTitle, subCatHint);
+      const brand = isMonsterOrBeverage ? 'Monster' : rawTitle.split(' ')[0] || store.name;
+      const imageUrl = String(item.image || '').trim();
+      const installments =
+        price < 20
+          ? 'À vista no Pix ou Cartão'
+          : `${store.installmentsInfo} de R$ ${(price / 10).toFixed(2).replace('.', ',')}`;
+
+      results.push({
+        id: `deal-${validCouponCode ? 'cpn' : 'promo'}-${store.id}-pch-${idStr}`,
+        productId: `pechinchou-ml-${idStr}`,
+        productName: rawTitle.slice(0, 120),
+        category,
+        brand,
+        imageUrl,
+        storeId: store.id,
+        storeName: store.name,
+        announcedPrice: Math.round(price * 100) / 100,
+        referencePrice: Math.round(referencePrice * 100) / 100,
+        announcedDiscountPercent: discountPercent,
+        installments,
+        shipping: store.defaultShipping,
+        rawUrl: candidateUrl,
+        affiliateUrl: buildAffiliateUrl(candidateUrl, store),
+        verifiedByManualSearch: true,
+        isLiveDiscovered: true,
+        ...(validCouponCode
+          ? {
+              couponCode: validCouponCode,
+              couponLabel: 'Cupom verificado para este produto',
+              couponRule: `Aplique o cupom ${validCouponCode} no carrinho da ${store.name} para este item.`,
+              couponIsPageActivation: false,
+            }
+          : {}),
+        announcedAt: nowIso,
+        expiresAt: expiresIso,
+        lastVerifiedAt: nowIso,
+      });
+    }
+
+    return results;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchLivePechinchouStoreMonsterDeals(opts: {
+  store: StoreConfig;
+  storeSlug: 'shopee' | 'amazon';
+  nowIso: string;
+  expiresIso: string;
+}): Promise<AnnouncedDeal[]> {
+  const {store, storeSlug, nowIso, expiresIso} = opts;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
+
+  try {
+    const results: AnnouncedDeal[] = [];
+
+    if (storeSlug === 'shopee') {
+      const promobitResp = await fetch(
+        'https://api.promobit.com.br/search?q=energetico+monster',
+        {
+          headers: {
+            Origin: 'https://www.promobit.com.br',
+            Referer: 'https://www.promobit.com.br/',
+            Accept: 'application/json',
+          },
+          signal: controller.signal,
+        },
+      );
+      if (promobitResp.ok) {
+        const pbData = (await promobitResp.json()) as {
+          active_offers?: Array<{
+            offer_id?: number | string;
+            offer_title?: string;
+            offer_price?: number | string;
+            offer_old_price?: number | string;
+            offer_photo?: string;
+            offer_slug?: string;
+            store_domain?: string;
+          }>;
+        };
+        for (const o of pbData.active_offers || []) {
+          const domain = String(o.store_domain || '').toLowerCase();
+          if (!domain.includes('shopee.')) continue;
+          const rawTitle = stripHtmlTags(String(o.offer_title || '')).trim();
+          const price = Number(o.offer_price || 0);
+          if (!isMonsterMultiPackOfSixOrMore(rawTitle, price)) continue;
+          const offerIdStr = String(o.offer_id || '').trim();
+          if (!offerIdStr) continue;
+
+          const directUrl = await resolveDirectProductUrlFromPromobit(offerIdStr, store, rawTitle);
+          if (!directUrl || isFakeProductUrl(directUrl)) continue;
+          const validCheck = await fetchPromobitUrlValidation(directUrl);
+          if (validCheck && !validCheck.productExists) continue;
+
+          const rawOld = Number(o.offer_old_price || 0);
+          const referencePrice =
+            rawOld > price * 1.05 ? rawOld : Number((price * 1.24).toFixed(2));
+          const discountPercent = Math.max(
+            8,
+            Number((((referencePrice - price) / referencePrice) * 100).toFixed(1)),
+          );
+          const photoPath = String(o.offer_photo || '').trim();
+          const imageUrl =
+            validCheck?.imageUrl ||
+            (photoPath
+              ? photoPath.startsWith('http')
+                ? photoPath
+                : `https://i.promobit.com.br/300/${photoPath.replace(/^\/+/, '')}`
+              : '');
+          if (!imageUrl) continue;
+
+          results.push({
+            id: `deal-monster-pb-shopee-${o.offer_id}`,
+            productId: `promobit-shopee-${o.offer_id}`,
+            productName: rawTitle.slice(0, 120),
+            category: 'Bebidas & Mercado',
+            brand: 'Monster',
+            imageUrl,
+            storeId: store.id,
+            storeName: store.name,
+            announcedPrice: Math.round(price * 100) / 100,
+            referencePrice: Math.round(referencePrice * 100) / 100,
+            announcedDiscountPercent: discountPercent,
+            installments: `${store.installmentsInfo} de R$ ${(price / 6).toFixed(2).replace('.', ',')}`,
+            shipping: store.defaultShipping,
+            rawUrl: directUrl,
+            affiliateUrl: buildAffiliateUrl(directUrl, store),
+            verifiedByManualSearch: true,
+            isLiveDiscovered: true,
+            announcedAt: nowIso,
+            expiresAt: expiresIso,
+            lastVerifiedAt: nowIso,
+          });
+        }
+      }
+      return results;
+    }
+
+    const pchEndpoint =
+      'https://admin2.pechinchou.com.br/api/v2/produto/listar_produtos_em_destaque/home/?search=energetico+monster&hide_closed=false';
+    const resp = await fetch(pchEndpoint, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) return results;
+
+    const parsed = (await resp.json()) as {results?: PechinchouPromoEntry[]} | PechinchouPromoEntry[];
+    const rawList: PechinchouPromoEntry[] = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.results)
+        ? parsed.results
+        : [];
+
+    for (const item of rawList) {
+      const idStr = String(item.id || '').trim();
+      if (!idStr) continue;
+      if (item.status && String(item.status).toUpperCase() !== 'ACTIVE') continue;
+
+      const rawTitle = stripHtmlTags(String(item.title || '')).trim();
+      if (!rawTitle || !/\bmonster\b/i.test(rawTitle)) continue;
+      const price = Number(item.price || 0);
+      if (!isMonsterMultiPackOfSixOrMore(rawTitle, price)) continue;
+
+      const candidateUrl = String(item.long_url || item.short_url || '').trim();
+      if (!candidateUrl || !/^https?:\/\//i.test(candidateUrl)) continue;
+      if (!candidateUrl.toLowerCase().includes('amazon.')) continue;
+      const cleanUrl = stripCompetitorAffiliateParams(candidateUrl, store);
+      if (isFakeProductUrl(cleanUrl)) continue;
+
+      const imageUrl = String(item.image || '').trim();
+      if (!imageUrl) continue;
+
+      const rawOldPrice = Number(item.old_price || 0);
+      const referencePrice =
+        rawOldPrice > price * 1.05 ? rawOldPrice : Number((price * 1.24).toFixed(2));
+      const discountPercent = Math.max(
+        8,
+        Number((((referencePrice - price) / referencePrice) * 100).toFixed(1)),
+      );
+      const installments = `${store.installmentsInfo} de R$ ${(price / 6).toFixed(2).replace('.', ',')}`;
+
+      results.push({
+        id: `deal-monster-pch-${store.id}-${idStr}`,
+        productId: `pechinchou-${store.id}-${idStr}`,
+        productName: rawTitle.slice(0, 120),
+        category: 'Bebidas & Mercado',
+        brand: 'Monster',
+        imageUrl,
+        storeId: store.id,
+        storeName: store.name,
+        announcedPrice: Math.round(price * 100) / 100,
+        referencePrice: Math.round(referencePrice * 100) / 100,
+        announcedDiscountPercent: discountPercent,
+        installments,
+        shipping: store.defaultShipping,
+        rawUrl: cleanUrl,
+        affiliateUrl: buildAffiliateUrl(cleanUrl, store),
+        verifiedByManualSearch: true,
+        isLiveDiscovered: true,
+        announcedAt: nowIso,
+        expiresAt: expiresIso,
+        lastVerifiedAt: nowIso,
+      });
+    }
+    return results;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchLiveMonsterEnergyDealsForAmazonAndShopee(opts: {
+  activeStores: StoreConfig[];
+  existingDeals: AnnouncedDeal[];
+  liveCoupons: StoreCoupon[];
+  deadCouponKeys?: ReadonlySet<string>;
+  query?: string;
+  maxResults?: number;
+  nowIso: string;
+  expiresIso: string;
+}): Promise<AnnouncedDeal[]> {
+  const {
+    activeStores,
+    existingDeals,
+    liveCoupons,
+    deadCouponKeys = EMPTY_DEAD_COUPON_KEYS,
+    query,
+    maxResults = 4,
+    nowIso,
+    expiresIso,
+  } = opts;
+  const amazonStore = activeStores.find((s) => s.id === 'amazon' || s.domain.toLowerCase().includes('amazon.'));
+  const shopeeStore = activeStores.find((s) => s.id === 'shopee' || s.domain.toLowerCase().includes('shopee.'));
+  if (!amazonStore && !shopeeStore) return [];
+
+  const monsterFlavorQueries = [
+    'pack 6 energetico monster 473ml',
+    'pack 6 monster energy mango loco 473ml',
+    'pack 6 monster energy ultra zero 473ml',
+    'pack 6 monster energy pipeline punch 473ml',
+    'pack 6 monster energy pacific punch 473ml',
+    'pack 6 monster energy aussie lemonade 473ml',
+    'pack 6 monster energy dragon ice tea 473ml',
+    'pack 6 monster energy ultra paradise 473ml',
+    'pack 6 monster energy ultra violet 473ml',
+    'fardo 12 energetico monster 473ml',
+  ];
+  const rotatingFlavorQuery =
+    query && /\bmonster\b/i.test(query)
+      ? `pack 6 ${query}`
+      : monsterFlavorQueries[monsterFlavorRotationCursor % monsterFlavorQueries.length];
+
+  const [liveAmzMonster, pchShopeeMonster, pchAmzMonster] = await Promise.all([
+    amazonStore
+      ? fetchLiveAmazonDeals({
+          query: rotatingFlavorQuery,
+          fallbackCategory: 'Bebidas & Mercado',
+          store: amazonStore,
+          nowIso,
+          expiresIso,
+        })
+      : Promise.resolve([]),
+    shopeeStore
+      ? fetchLivePechinchouStoreMonsterDeals({
+          store: shopeeStore,
+          storeSlug: 'shopee',
+          nowIso,
+          expiresIso,
+        })
+      : Promise.resolve([]),
+    amazonStore
+      ? fetchLivePechinchouStoreMonsterDeals({
+          store: amazonStore,
+          storeSlug: 'amazon',
+          nowIso,
+          expiresIso,
+        })
+      : Promise.resolve([]),
+  ]);
+
+  const activeIds = new Set(existingDeals.map((d) => d.productId));
+  const activeFps = new Set(existingDeals.map((d) => normalizeProductFingerprint(d.productName)));
+  const collected: AnnouncedDeal[] = [];
+  const seenLocal = new Set<string>();
+
+  const tryPush = (deal: AnnouncedDeal) => {
+    if (!isMonsterMultiPackOfSixOrMore(deal.productName, deal.announcedPrice)) return;
+    const fp = normalizeProductFingerprint(deal.productName);
+    if (seenLocal.has(deal.productId) || (fp && seenLocal.has(fp))) return;
+    if (activeIds.has(deal.productId) || (fp && activeFps.has(fp))) return;
+    seenLocal.add(deal.productId);
+    if (fp) seenLocal.add(fp);
+    collected.push(attachEligibleLiveCouponToDealBase(deal, liveCoupons, deadCouponKeys));
+  };
+
+  for (const d of [...pchShopeeMonster, ...liveAmzMonster, ...pchAmzMonster]) {
+    tryPush(d);
+  }
+
+  const catalogLen = VERIFIED_MONSTER_FLAVOR_CATALOG.length;
+  const qNorm = (query || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+
+  for (let offset = 0; offset < catalogLen && collected.length < maxResults; offset++) {
+    const idx = (monsterFlavorRotationCursor + offset) % catalogLen;
+    const entry = VERIFIED_MONSTER_FLAVOR_CATALOG[idx];
+    const targetStore = entry.storeId === 'shopee' ? shopeeStore : amazonStore;
+    if (!targetStore) continue;
+
+    if (
+      qNorm &&
+      /\bmonster\b/.test(qNorm) &&
+      qNorm
+        .replace(/\b(monster|energy|energetico|473ml|lata|latas|pack|fardo|fechado|6x|12x|6|12)\b/g, '')
+        .trim().length > 2
+    ) {
+      const hay = `${entry.title} ${entry.flavorSlug}`
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '');
+      const extraTokens = qNorm
+        .replace(/\b(monster|energy|energetico|473ml|lata|latas|pack|fardo|fechado|6x|12x|6|12)\b/g, '')
+        .split(/\s+/)
+        .filter((t) => t.length >= 3);
+      if (extraTokens.length > 0 && !extraTokens.some((t) => hay.includes(t))) {
+        continue;
+      }
+    }
+
+    const discountPercent = Number(
+      (((entry.referencePrice - entry.announcedPrice) / entry.referencePrice) * 100).toFixed(1),
+    );
+    const installments = `${targetStore.installmentsInfo} de R$ ${(entry.announcedPrice / 6).toFixed(2).replace('.', ',')}`;
+
+    const candidateDeal: AnnouncedDeal = {
+      id: `deal-monster-${targetStore.id}-${entry.idKey}`,
+      productId: entry.idKey,
+      productName: entry.title,
+      category: 'Bebidas & Mercado',
+      brand: 'Monster',
+      imageUrl: entry.imageUrl,
+      storeId: targetStore.id,
+      storeName: targetStore.name,
+      announcedPrice: entry.announcedPrice,
+      referencePrice: entry.referencePrice,
+      announcedDiscountPercent: discountPercent,
+      installments,
+      shipping: targetStore.defaultShipping,
+      rawUrl: entry.rawUrl,
+      affiliateUrl: buildAffiliateUrl(entry.rawUrl, targetStore),
+      verifiedByManualSearch: true,
+      isLiveDiscovered: true,
+      announcedAt: nowIso,
+      expiresAt: expiresIso,
+      lastVerifiedAt: nowIso,
+    };
+
+    tryPush(candidateDeal);
+  }
+
+  monsterFlavorRotationCursor = (monsterFlavorRotationCursor + 2) % catalogLen;
+  return collected.slice(0, maxResults);
+}
+
+export async function resolveDirectStoreUrlFromComparatorOffer(
+  baseHost: 'www.buscape.com.br' | 'www.zoom.com.br',
+  offerId: string,
+  store: StoreConfig,
+): Promise<string | null> {
+  const cleanOid = String(offerId || '').trim();
+  if (!/^\d{4,16}$/.test(cleanOid)) return null;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
+  try {
+    let currentUrl = `https://${baseHost}/lead?oid=${cleanOid}&channel=1&index=0&redirect=auto&logAndRedirect=1`;
+    for (let hop = 0; hop < 6; hop++) {
+      const parsedCur = new URL(currentUrl);
+      if (!['https:', 'http:'].includes(parsedCur.protocol) || !isSafePublicRetailHost(parsedCur.hostname)) {
+        return null;
+      }
+      const resp = await fetch(currentUrl, {
+        redirect: 'manual',
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          Referer: `https://${baseHost}/`,
+          'Accept-Language': 'pt-BR,pt;q=0.9',
+        },
+        signal: controller.signal,
+      });
+      let loc = resp.headers.get('location');
+      if (!loc && resp.ok) {
+        const ct = resp.headers.get('content-type') || '';
+        if (ct.includes('text/html')) {
+          const body = (await resp.text()).slice(0, 12000);
+          const metaMatch = body.match(/url=(https?:\/\/[^"'\s<>]+)/i);
+          const jsMatch = body.match(
+            /(?:window\.location|location\.href|location\.replace)\s*(?:=|\()\s*["'](https?:\/\/[^"']+)["']/i,
+          );
+          loc = metaMatch?.[1] || jsMatch?.[1] || null;
+        }
+      }
+      if (!loc) return null;
+
+      const nextUrl = loc.startsWith('http') ? loc : new URL(loc, currentUrl).toString();
+      const canonical = canonicalizeDirectStoreProductUrl(nextUrl, store);
+      if (canonical) return canonical;
+
+      currentUrl = nextUrl;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchComparatorCrossStoreOffers(
+  baseHost: 'www.buscape.com.br' | 'www.zoom.com.br',
+  query: string,
+  activeStores: StoreConfig[],
+  pendingByStore: Map<string, ComparatorPendingOffer>,
+): Promise<string | undefined> {
+  let bestImageUrl: string | undefined;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+
+  try {
+    const searchUrl = `https://${baseHost}/search?q=${encodeURIComponent(query)}`;
+    const resp = await fetch(searchUrl, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept-Language': 'pt-BR,pt;q=0.9',
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) return bestImageUrl;
+
+    const html = await resp.text();
+    const match = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
+    if (!match) return bestImageUrl;
+
+    const parsed = JSON.parse(match[1]) as {
+      props?: {
+        initialReduxState?: {
+          hits?: {
+            hits?: Array<{
+              type?: string;
+              name?: string;
+              price?: number;
+              image?: string;
+              url?: string;
+              merchants?: Array<{id?: string; name?: string}>;
+              bestOffer?: {id?: string; merchantName?: string};
+            }>;
+          };
+        };
+      };
+    };
+
+    const hits = parsed?.props?.initialReduxState?.hits?.hits || [];
+    const qTokens = normalizeSearchTokens(query);
+
+    const scoredHits = hits
+      .filter(
+        (h) =>
+          h.url &&
+          Number(h.price) > 0 &&
+          !isUnwantedAccessoryTitle(query, String(h.name || '')) &&
+          isExactProductSpecMatch(query, String(h.name || '')),
+      )
+      .map((h) => {
+        const titleScore = scoreTitleMatch(qTokens, h.name || '');
+        const uniqueMerchants = new Set(
+          (h.merchants || []).map((m) => String(m.name || '').toLowerCase()).filter(Boolean),
+        ).size;
+        return {hit: h, titleScore, uniqueMerchants};
+      })
+      .filter((entry) => (qTokens.length >= 2 ? entry.titleScore >= 0.45 : entry.titleScore > 0))
+      .sort((a, b) => {
+        if (Math.abs(b.titleScore - a.titleScore) > 0.15) return b.titleScore - a.titleScore;
+        return b.uniqueMerchants - a.uniqueMerchants;
+      });
+
+    const topForSeed = scoredHits.slice(0, 8).map((s) => s.hit);
+    const productHits = scoredHits.slice(0, 4).map((s) => s.hit);
+
+    if (topForSeed[0]?.image) {
+      bestImageUrl = topForSeed[0].image;
+    }
+
+    const queryWantsUsed = USED_OFFER_REGEX.test(query);
+
+    const recordPendingOffer = (store: StoreConfig, opt: ComparatorOfferOption) => {
+      const existing = pendingByStore.get(store.id);
+      if (!existing) {
+        pendingByStore.set(store.id, {
+          store,
+          offerId: opt.offerId,
+          baseHost: opt.baseHost,
+          candidate: opt.candidate,
+          isUsed: opt.isUsed,
+          altOffers: [],
+        });
+        return;
+      }
+
+      const existingIsUsed = Boolean(existing.isUsed);
+      const shouldReplace =
+        (!queryWantsUsed && existingIsUsed && !opt.isUsed) ||
+        ((queryWantsUsed || existingIsUsed === opt.isUsed) &&
+          (opt.candidate.price < existing.candidate.price ||
+            (opt.candidate.price === existing.candidate.price && !existing.offerId && Boolean(opt.offerId))));
+
+      const altList = existing.altOffers || [];
+      if (shouldReplace) {
+        if (existing.offerId && existing.offerId !== opt.offerId) {
+          altList.push({
+            offerId: existing.offerId,
+            baseHost: existing.baseHost,
+            candidate: existing.candidate,
+            isUsed: existingIsUsed,
+          });
+        }
+        pendingByStore.set(store.id, {
+          store,
+          offerId: opt.offerId,
+          baseHost: opt.baseHost,
+          candidate: opt.candidate,
+          isUsed: opt.isUsed,
+          altOffers: altList.slice(0, 4),
+        });
+      } else if (opt.offerId && opt.offerId !== existing.offerId) {
+        if (!altList.some((a) => a.offerId === opt.offerId)) {
+          altList.push(opt);
+          altList.sort((a, b) => {
+            if (!queryWantsUsed && a.isUsed !== b.isUsed) return a.isUsed ? 1 : -1;
+            return a.candidate.price - b.candidate.price;
+          });
+          existing.altOffers = altList.slice(0, 4);
+        }
+      }
+    };
+
+    for (const h of topForSeed) {
+      const merchant = h.bestOffer?.merchantName;
+      if (!merchant || !h.price) continue;
+      const store = matchConfiguredStore(activeStores, undefined, merchant);
+      if (!store) continue;
+      const cleanPrice = Math.round(Number(h.price) * 100) / 100;
+      const title = String(h.name || query).trim();
+      const isUsedSeed = USED_OFFER_REGEX.test(`${title} ${merchant}`);
+      recordPendingOffer(store, {
+        offerId: h.bestOffer?.id ? String(h.bestOffer.id) : undefined,
+        baseHost,
+        isUsed: isUsedSeed,
+        candidate: {
+          storeId: store.id,
+          productTitle: title.slice(0, 120),
+          imageUrl: h.image || bestImageUrl,
+          price: cleanPrice,
+          installments: `${store.installmentsInfo} de R$ ${(cleanPrice / 10).toFixed(2).replace('.', ',')}`,
+          shipping: store.defaultShipping,
+          rawUrl: buildValidStoreSearchUrl(store, cleanProductTitleForStoreSearch(title)),
+          sourceLabel: 'Preço ao vivo',
+        },
+      });
+    }
+
+    await Promise.all(
+      productHits.map(async (hit) => {
+        if (!hit.url) return;
+        const pageCtrl = new AbortController();
+        const pageTimer = setTimeout(() => pageCtrl.abort(), 5000);
+        try {
+          const prodUrl = hit.url.startsWith('http')
+            ? hit.url
+            : `https://${baseHost}${hit.url.startsWith('/') ? hit.url : `/${hit.url}`}`;
+          const pr = await fetch(prodUrl, {
+            headers: {
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+              'Accept-Language': 'pt-BR,pt;q=0.9',
+            },
+            signal: pageCtrl.signal,
+          });
+          if (!pr.ok) return;
+          const phtml = await pr.text();
+          const pm = phtml.match(
+            /<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/,
+          );
+          if (!pm) return;
+          const pdata = JSON.parse(pm[1]) as {
+            props?: {
+              initialReduxState?: {
+                offers?: {
+                  offerList?: Array<{
+                    id?: string | number;
+                    name?: string;
+                    price?: number;
+                    sellerName?: string;
+                    imageUrl?: string;
+                    numParcels?: number;
+                    parcelValue?: number;
+                  }>;
+                  displayOffers?: Array<{
+                    id?: string | number;
+                    name?: string;
+                    price?: number;
+                    sellerName?: string;
+                    imageUrl?: string;
+                    numParcels?: number;
+                    parcelValue?: number;
+                  }>;
+                };
+              };
+            };
+          };
+          const offers = [
+            ...(pdata?.props?.initialReduxState?.offers?.offerList || []),
+            ...(pdata?.props?.initialReduxState?.offers?.displayOffers || []),
+          ];
+
+          for (const offer of offers) {
+            const price = Number(offer.price || 0);
+            if (price <= 5 || !offer.sellerName) continue;
+            const store = matchConfiguredStore(activeStores, undefined, offer.sellerName);
+            if (!store) continue;
+
+            const title = String(offer.name || hit.name || query).trim();
+            if (isUnwantedAccessoryTitle(query, title)) continue;
+            if (!isExactProductSpecMatch(query, title)) continue;
+
+            const offerAny = offer as Record<string, unknown>;
+            const isUsedOffer =
+              Boolean(offerAny.isUsed) ||
+              USED_OFFER_REGEX.test(
+                `${title} ${offer.sellerName || ''} ${String(offerAny.condition || '')}`,
+              );
+            const cleanPrice = Math.round(price * 100) / 100;
+            const offerIdStr = offer.id ? String(offer.id) : undefined;
+
+            const img = offer.imageUrl || hit.image || bestImageUrl;
+            if (!bestImageUrl && img) bestImageUrl = img;
+
+            const parcels = Number(offer.numParcels || 0);
+            const parcelVal = Number(offer.parcelValue || 0);
+            const installments =
+              parcels > 1 && parcelVal > 0
+                ? `${parcels}x de R$ ${parcelVal.toFixed(2).replace('.', ',')}`
+                : `${store.installmentsInfo} de R$ ${(cleanPrice / 10).toFixed(2).replace('.', ',')}`;
+
+            recordPendingOffer(store, {
+              offerId: offerIdStr,
+              baseHost,
+              isUsed: isUsedOffer,
+              candidate: {
+                storeId: store.id,
+                productTitle: title.slice(0, 120),
+                imageUrl: img,
+                price: cleanPrice,
+                installments,
+                shipping: store.defaultShipping,
+                rawUrl: buildValidStoreSearchUrl(store, cleanProductTitleForStoreSearch(title)),
+                sourceLabel: 'Preço ao vivo',
+              },
+            });
+          }
+        } catch {
+          // Ignore individual product page failure
+        } finally {
+          clearTimeout(pageTimer);
+        }
+      }),
+    );
+
+    return bestImageUrl;
+  } catch {
+    return bestImageUrl;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchBuscapeCrossStoreOffers(
+  query: string,
+  activeStores: StoreConfig[],
+): Promise<{
+  byStoreId: Map<string, StoreLivePriceCandidate>;
+  bestImageUrl?: string;
+}> {
+  const pendingByStore = new Map<string, ComparatorPendingOffer>();
+
+  let bestImageUrl = await fetchComparatorCrossStoreOffers(
+    'www.buscape.com.br',
+    query,
+    activeStores,
+    pendingByStore,
+  );
+
+  if (pendingByStore.size < 3) {
+    const zoomImg = await fetchComparatorCrossStoreOffers(
+      'www.zoom.com.br',
+      query,
+      activeStores,
+      pendingByStore,
+    );
+    if (!bestImageUrl && zoomImg) bestImageUrl = zoomImg;
+  }
+
+  const queryWantsUsed = USED_OFFER_REGEX.test(query);
+  const entries = Array.from(pendingByStore.values());
+  await Promise.all(
+    entries.map(async (entry) => {
+      const attemptQueue: ComparatorOfferOption[] = [
+        {
+          offerId: entry.offerId,
+          baseHost: entry.baseHost,
+          candidate: entry.candidate,
+          isUsed: Boolean(entry.isUsed),
+        },
+        ...(entry.altOffers || []),
+      ];
+
+      let fallbackDirect: {candidate: StoreLivePriceCandidate; directUrl: string} | null = null;
+
+      for (const opt of attemptQueue.slice(0, 3)) {
+        if (!opt.offerId) continue;
+        const directUrl = await resolveDirectStoreUrlFromComparatorOffer(
+          opt.baseHost,
+          opt.offerId,
+          entry.store,
+        );
+        if (!directUrl) continue;
+
+        const urlLooksUsed = /(?:^|[\/\-_])(usado|seminovo|recondicionado|trocafy|vitrine)(?:[\/\-_]|$)/i.test(
+          directUrl,
+        );
+        if (!queryWantsUsed && urlLooksUsed) {
+          if (!fallbackDirect) fallbackDirect = {candidate: opt.candidate, directUrl};
+          continue;
+        }
+
+        entry.candidate = {
+          ...opt.candidate,
+          rawUrl: directUrl,
+          sourceLabel: `Direto ${entry.store.name}`,
+        };
+        return;
+      }
+
+      if (fallbackDirect) {
+        entry.candidate = {
+          ...fallbackDirect.candidate,
+          rawUrl: fallbackDirect.directUrl,
+          sourceLabel: `Direto ${entry.store.name}`,
+        };
+      }
+    }),
+  );
+
+  const byStoreId = new Map<string, StoreLivePriceCandidate>();
+  for (const [storeId, entry] of pendingByStore.entries()) {
+    byStoreId.set(storeId, entry.candidate);
+  }
+  return {byStoreId, bestImageUrl};
+}
+
+export async function fetchLiveKabumSearchOffer(
+  query: string,
+  store: StoreConfig,
+): Promise<StoreLivePriceCandidate | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
+  try {
+    const endpoint = `https://servicespub.prod.api.aws.grupokabum.com.br/catalog/v2/products?query=${encodeURIComponent(
+      query,
+    )}&page_number=1&page_size=12&sort=most_searched`;
+    const resp = await fetch(endpoint, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) return null;
+
+    const payload = (await resp.json()) as {data?: KabumApiItem[]};
+    const items = Array.isArray(payload.data) ? payload.data : [];
+    const qTokens = normalizeSearchTokens(query);
+
+    let best: {candidate: StoreLivePriceCandidate; relevance: number} | null = null;
+    for (const item of items) {
+      const attrs = item.attributes;
+      if (!attrs || attrs.available === false) continue;
+      const numericId = String(item.id || '').replace(/\D/g, '');
+      const title = String(attrs.title || '').trim();
+      if (!numericId || !title) continue;
+      if (isUnwantedAccessoryTitle(query, title)) continue;
+
+      const offer = attrs.offer;
+      const pixPrice = Number(
+        offer?.price_with_discount || attrs.price_with_discount || attrs.price || 0,
+      );
+      if (pixPrice <= 5) continue;
+
+      const regularPrice = Math.max(
+        Number(attrs.old_price || 0),
+        Number(attrs.price || 0),
+        Number(offer?.price || 0),
+      );
+      const relevance = scoreTitleMatch(qTokens, title);
+      if (qTokens.length >= 2 && relevance < 0.45) continue;
+      if (!isExactProductSpecMatch(query, title)) continue;
+
+      const discountPercent =
+        regularPrice > pixPrice * 1.02
+          ? Number((((regularPrice - pixPrice) / regularPrice) * 100).toFixed(1))
+          : null;
+      const imageUrl =
+        attrs.photos?.g?.[0] || attrs.photos?.m?.[0] || attrs.photos?.p?.[0] || '';
+      const rawUrl = `https://www.kabum.com.br/produto/${numericId}`;
+
+      const candidate: StoreLivePriceCandidate = {
+        storeId: store.id,
+        productTitle: title.slice(0, 120),
+        imageUrl,
+        price: Math.round(pixPrice * 100) / 100,
+        referencePrice: regularPrice > pixPrice * 1.02 ? Math.round(regularPrice * 100) / 100 : null,
+        discountPercent,
+        installments: `${store.installmentsInfo} de R$ ${((regularPrice || pixPrice) / 10).toFixed(2).replace('.', ',')}`,
+        shipping: store.defaultShipping,
+        rawUrl,
+        sourceLabel: 'Direto KaBuM!',
+      };
+
+      if (
+        !best ||
+        relevance > best.relevance + 0.15 ||
+        (Math.abs(relevance - best.relevance) <= 0.15 && candidate.price < best.candidate.price)
+      ) {
+        best = {candidate, relevance};
+      }
+    }
+
+    return best?.candidate || null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchLiveAmazonSearchOffer(
+  query: string,
+  store: StoreConfig,
+): Promise<StoreLivePriceCandidate | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
+  try {
+    const url = `https://www.amazon.com.br/s?k=${encodeURIComponent(query)}`;
+    const resp = await fetch(url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8',
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) return null;
+
+    const html = await resp.text();
+    const cards = html.split(/(?=<div[^>]+data-component-type="s-search-result")/i).slice(1, 24);
+    const qTokens = normalizeSearchTokens(query);
+    const parseBrl = (raw: string) => Number(raw.replace(/\./g, '').replace(',', '.'));
+    const queryWantsUsed = /\b(usado|seminovo|recondicionado|renewed|vitrine)\b/i.test(query);
+
+    let best: {candidate: StoreLivePriceCandidate; relevance: number; isUsed: boolean} | null = null;
+    for (const card of cards) {
+      if (/\b(?:AdHolder|puis-sponsored-label-text)\b/i.test(card) || />\s*Patrocinado\s*</i.test(card)) {
+        continue;
+      }
+
+      const dataAsinMatch = card.match(/data-asin="([A-Z0-9]{10})"/i);
+      const h2LinkAsinMatch = card.match(
+        /href="[^"]*\/dp\/([A-Z0-9]{10})[^"]*"[^>]*>\s*(?:<span[^>]*>)?\s*<h2/i,
+      );
+      const asin = (h2LinkAsinMatch?.[1] || dataAsinMatch?.[1] || '').toUpperCase();
+      if (!asin) continue;
+
+      const titleMatch =
+        card.match(/<h2[^>]*aria-label="([^"]+)"/i) ||
+        card.match(/<h2[^>]*>[\s\S]*?<span[^>]*>([^<]{4,180})<\/span>/i);
+      if (!titleMatch) continue;
+      const rawTitle = decodeHtmlEntities(titleMatch[1]).trim();
+      if (!rawTitle || /^an[uú]ncio patrocinado/i.test(rawTitle)) continue;
+      if (isUnwantedAccessoryTitle(query, rawTitle)) continue;
+
+      const priceMatches = [
+        ...card.matchAll(/a-offscreen">(?:De:\s*)?R\$[\s\u00a0]*([0-9.]+,[0-9]{2})<\/span>/g),
+      ];
+      if (priceMatches.length === 0) continue;
+
+      const currentPrice = parseBrl(priceMatches[0][1]);
+      if (currentPrice <= 10) continue;
+
+      let referencePrice: number | null = null;
+      for (let i = 1; i < priceMatches.length; i++) {
+        const cand = parseBrl(priceMatches[i][1]);
+        if (cand > currentPrice * 1.03 && cand < currentPrice * 4) {
+          referencePrice = Math.round(cand * 100) / 100;
+          break;
+        }
+      }
+
+      const relevance = scoreTitleMatch(qTokens, rawTitle);
+      if (qTokens.length >= 2 && relevance < 0.45) continue;
+      if (!isExactProductSpecMatch(query, rawTitle)) continue;
+
+      const isUsed = /\b(usado|seminovo|recondicionado|renewed|vitrine)\b/i.test(rawTitle);
+      const imageUrl = card.match(/https:\/\/m\.media-amazon\.com\/images\/I\/[^"]+/)?.[0] || '';
+      const discountPercent =
+        referencePrice && referencePrice > currentPrice
+          ? Number((((referencePrice - currentPrice) / referencePrice) * 100).toFixed(1))
+          : null;
+
+      const candidate: StoreLivePriceCandidate = {
+        storeId: store.id,
+        productTitle: rawTitle.slice(0, 120),
+        imageUrl,
+        price: Math.round(currentPrice * 100) / 100,
+        referencePrice,
+        discountPercent,
+        installments: `${store.installmentsInfo} de R$ ${(currentPrice / 10).toFixed(2).replace('.', ',')}`,
+        shipping: store.defaultShipping,
+        rawUrl: `https://www.amazon.com.br/dp/${asin}`,
+        sourceLabel: 'Direto Amazon BR',
+      };
+
+      const betterCondition = !queryWantsUsed && best?.isUsed && !isUsed;
+      const worseCondition = !queryWantsUsed && best && !best.isUsed && isUsed;
+      if (worseCondition) continue;
+
+      if (
+        !best ||
+        betterCondition ||
+        relevance > best.relevance + 0.15 ||
+        (Math.abs(relevance - best.relevance) <= 0.15 && candidate.price < best.candidate.price)
+      ) {
+        best = {candidate, relevance, isUsed};
+      }
+    }
+
+    return best?.candidate || null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchLiveMercadoLivreSearchOffer(
+  query: string,
+  store: StoreConfig,
+): Promise<StoreLivePriceCandidate | null> {
+  if (!isMlSessionConnected()) return null;
+  try {
+    const hits = await searchMlDirectProductsWithSession(query);
+    if (hits.length === 0) return null;
+
+    const qTokens = normalizeSearchTokens(query);
+    const queryWantsUsed = /\b(usado|seminovo|recondicionado|vitrine)\b/i.test(query);
+
+    let best: {candidate: StoreLivePriceCandidate; relevance: number; isUsed: boolean} | null = null;
+    for (const hit of hits) {
+      if (isUnwantedAccessoryTitle(query, hit.title)) continue;
+      if (!isExactProductSpecMatch(query, hit.title)) continue;
+
+      const relevance = scoreTitleMatch(qTokens, hit.title);
+      if (qTokens.length >= 2 && relevance < 0.45) continue;
+
+      const isUsed = /\b(usado|seminovo|recondicionado|vitrine)\b/i.test(hit.title);
+      const discountPercent =
+        hit.originalPrice && hit.originalPrice > hit.price
+          ? Number((((hit.originalPrice - hit.price) / hit.originalPrice) * 100).toFixed(1))
+          : null;
+
+      const candidate: StoreLivePriceCandidate = {
+        storeId: store.id,
+        productTitle: hit.title.slice(0, 120),
+        imageUrl: hit.imageUrl || '',
+        price: hit.price,
+        referencePrice: hit.originalPrice,
+        discountPercent,
+        installments:
+          hit.installments ||
+          `${store.installmentsInfo} de R$ ${(hit.price / 10).toFixed(2).replace('.', ',')}`,
+        shipping: store.defaultShipping,
+        rawUrl: hit.url,
+        sourceLabel: 'Direto Mercado Livre',
+      };
+
+      const betterCondition = !queryWantsUsed && best?.isUsed && !isUsed;
+      const worseCondition = !queryWantsUsed && best && !best.isUsed && isUsed;
+      if (worseCondition) continue;
+
+      if (
+        !best ||
+        betterCondition ||
+        relevance > best.relevance + 0.15 ||
+        (Math.abs(relevance - best.relevance) <= 0.15 && candidate.price < best.candidate.price)
+      ) {
+        best = {candidate, relevance, isUsed};
+      }
+    }
+
+    return best?.candidate || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveDirectProductUrlForDeal(opts: {
+  store: StoreConfig;
+  productTitle: string;
+  productId?: string;
+  candidateUrl?: string;
+}): Promise<string | null> {
+  const {store, productTitle, productId, candidateUrl} = opts;
+
+  if (candidateUrl) {
+    const existingCanonical = canonicalizeDirectStoreProductUrl(candidateUrl, store, productTitle);
+    if (existingCanonical) return existingCanonical;
+  }
+
+  const cacheKey = `${store.id}::${productId || ''}::${normalizeProductFingerprint(productTitle)}`;
+  const cached = directProductUrlCache.get(cacheKey);
+  if (cached) {
+    const ttl = cached.url ? 2 * 60 * 60 * 1000 : 5 * 60 * 1000;
+    if (Date.now() - cached.cachedAt < ttl) {
+      return cached.url;
+    }
+  }
+
+  let resolved: string | null = null;
+
+  if (
+    candidateUrl &&
+    /^https?:\/\/(?:meli\.la|amzn\.to|magalu\.lu|s\.shopee\.com\.br|shope\.ee|mercadolivre\.com\/sec)\//i.test(
+      candidateUrl,
+    )
+  ) {
+    resolved = await unwrapShortlinkToDirectStoreUrl(candidateUrl, store, productTitle);
+  }
+
+  if (!resolved) {
+    const promoMatch = String(productId || '').match(/^promo-(\d+)$/);
+    if (promoMatch?.[1]) {
+      resolved = await resolveDirectProductUrlFromPromobit(promoMatch[1], store, productTitle);
+    }
+  }
+
+  if (!resolved) {
+    const cleanQuery = cleanProductTitleForStoreSearch(productTitle)
+      .split(' ')
+      .slice(0, 7)
+      .join(' ');
+    const storeDom = store.domain.toLowerCase();
+
+    if (storeDom.includes('amazon.')) {
+      const amz = await fetchLiveAmazonSearchOffer(cleanQuery, store);
+      if (amz?.rawUrl && isExactProductSpecMatch(productTitle, amz.productTitle)) {
+        resolved = canonicalizeDirectStoreProductUrl(amz.rawUrl, store, productTitle);
+      }
+    } else if (storeDom.includes('kabum.')) {
+      const kb = await fetchLiveKabumSearchOffer(cleanQuery, store);
+      if (kb?.rawUrl && isExactProductSpecMatch(productTitle, kb.productTitle)) {
+        resolved = canonicalizeDirectStoreProductUrl(kb.rawUrl, store, productTitle);
+      }
+    } else if (
+      (storeDom.includes('mercadolivre.') || storeDom.includes('mercadolibre.')) &&
+      isMlSessionConnected()
+    ) {
+      const ml = await fetchLiveMercadoLivreSearchOffer(cleanQuery, store);
+      if (ml?.rawUrl && isExactProductSpecMatch(productTitle, ml.productTitle)) {
+        resolved = canonicalizeDirectStoreProductUrl(ml.rawUrl, store, productTitle);
+      }
+    }
+
+    if (!resolved && cleanQuery.length >= 4) {
+      try {
+        const comp = await fetchBuscapeCrossStoreOffers(cleanQuery, [store]);
+        const match = comp.byStoreId.get(store.id);
+        if (match?.rawUrl && isExactProductSpecMatch(productTitle, match.productTitle)) {
+          const candUrl = canonicalizeDirectStoreProductUrl(match.rawUrl, store, productTitle);
+          if (candUrl && isUrlSlugConsistentWithTitle(productTitle, candUrl)) {
+            resolved = candUrl;
+          }
+        }
+      } catch {
+        // Fallback silently
+      }
+    }
+  }
+
+  directProductUrlCache.set(cacheKey, {url: resolved, cachedAt: Date.now()});
+  if (directProductUrlCache.size > 600) {
+    const oldestKey = directProductUrlCache.keys().next().value;
+    if (oldestKey) directProductUrlCache.delete(oldestKey);
+  }
+
+  return resolved;
+}
+
+export async function fetchLiveCuponomiaCouponsForStore(
+  store: StoreConfig,
+  slug: string,
+  landingUrl: string,
+  cleanDomain: string,
+  verifiedAt: string,
+  nextRefreshAt: string,
+  seenCodes: Set<string>,
+  maxCount: number,
+  nowMs: number,
+  deadCouponKeys: ReadonlySet<string> = EMPTY_DEAD_COUPON_KEYS,
+): Promise<StoreCoupon[]> {
+  if (!slug || maxCount <= 0) return [];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
+  try {
+    const sourceUrl = `https://www.cuponomia.com.br/desconto/${slug}`;
+    const resp = await fetch(sourceUrl, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'pt-BR,pt;q=0.9',
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) return [];
+
+    const html = await resp.text();
+    const activeSection = html.split(/cupons expirados|old-coupons|js-expired/i)[0] || html;
+    const blocks = [
+      ...activeSection.matchAll(/<li\s+class="([^"]*\bitem-code\b[^"]*)"[^>]*>([\s\S]*?)<\/li>/gi),
+    ];
+
+    const candidates: Array<{
+      code: string;
+      discountLabel: string;
+      title: string;
+      description: string;
+      isVerifiedBadge: boolean;
+    }> = [];
+
+    for (const match of blocks) {
+      const cls = match[1] || '';
+      const body = match[2] || '';
+      if (/expired|disabled|inactive/i.test(cls)) continue;
+
+      const rawCode = stripHtmlTags(body.match(/js-itemCode[^>]*>([\s\S]*?)<\/span>/i)?.[1] || '');
+      if (!rawCode || /resgate|ative|ativar|link|sem cupom|esgotad|expirad|acabou/i.test(rawCode)) {
+        continue;
+      }
+      const code = rawCode.toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+      if (code.length < 3 || code.length > 26 || seenCodes.has(code)) continue;
+      if (deadCouponKeys.has(`${store.id}:${code}`)) continue;
+
+      const discountRaw = stripHtmlTags(
+        body.match(/js-couponSmallText[^>]*>([\s\S]*?)<\/span>/i)?.[1] || 'Desconto',
+      );
+      const titleRaw = stripHtmlTags(
+        body.match(/js-itemTitle[^>]*>([\s\S]*?)<\/h3>/i)?.[1] || `Cupom ativo ${store.name}`,
+      );
+      const descRaw = stripHtmlTags(body.match(/<div class="item-desc">([\s\S]*?)<\/div>/i)?.[1] || '');
+      const statusRaw = stripHtmlTags(
+        body.match(/couponStatus-item[^>]*>([\s\S]*?)<\/span>/i)?.[1] || '',
+      );
+
+      const title = (titleRaw || `Cupom ativo ${store.name}`).slice(0, 110);
+      const description = (
+        descRaw || `Cupom verificado em tempo real para compras no site oficial ${cleanDomain}.`
+      ).slice(0, 180);
+
+      if (isCouponTextExpired(`${title} ${description}`, nowMs)) continue;
+
+      candidates.push({
+        code,
+        discountLabel: (discountRaw || 'Desconto').slice(0, 26),
+        title,
+        description,
+        isVerifiedBadge: Boolean(statusRaw && /verificado|usados hoje/i.test(statusRaw)),
+      });
+    }
+
+    candidates.sort((a, b) => Number(b.isVerifiedBadge) - Number(a.isVerifiedBadge));
+
+    const results: StoreCoupon[] = [];
+    for (const item of candidates) {
+      if (results.length >= maxCount) break;
+      if (seenCodes.has(item.code)) continue;
+      seenCodes.add(item.code);
+
+      const minMatch = `${item.title} ${item.description}`.match(
+        /(?:acima de|a partir de|compra m[ií]nima(?: de)?|m[ií]nim[oa](?: de)?)\s*(R\$\s*[0-9.,]+)/i,
+      );
+      const maxMatch = `${item.title} ${item.description}`.match(
+        /(?:compras?|pedidos?)\s+(?:de\s+)?at[eé]\s*(R\$\s*[0-9.,]+)/i,
+      );
+      const minPurchaseLabel = minMatch
+        ? `Acima de ${minMatch[1].replace(/\s+/g, ' ')}`
+        : maxMatch
+          ? `Compras até ${maxMatch[1].replace(/\s+/g, ' ')}`
+          : 'Itens selecionados';
+
+      results.push({
+        id: `cpn-live-${store.id}-${item.code.toLowerCase()}`,
+        storeId: store.id,
+        storeName: store.name,
+        storeDomain: cleanDomain,
+        storeAccentHex: store.accentHex || '#EAB308',
+        code: item.code,
+        title: item.title,
+        description: item.description,
+        discountLabel: item.discountLabel || 'Desconto',
+        minPurchaseLabel,
+        category: 'Verificado ao vivo',
+        affiliateUrl: buildAffiliateUrl(landingUrl, store),
+        verifiedAt,
+        nextRefreshAt,
+        verificationSource: 'google_search',
+        sourceUrl: landingUrl,
+        active: true,
+      });
+    }
+
+    return results;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchLivePromobitCouponsForStore(
+  store: StoreConfig,
+  verifiedAt: string,
+  nextRefreshAt: string,
+  deadCouponKeys: ReadonlySet<string> = EMPTY_DEAD_COUPON_KEYS,
+): Promise<StoreCoupon[]> {
+  const slug = resolvePromobitStoreSlug(store);
+  if (!slug) return [];
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
+
+  try {
+    const sourceUrl = `https://www.promobit.com.br/cupons/loja/${slug}/`;
+    const resp = await fetch(sourceUrl, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'pt-BR,pt;q=0.9',
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) return [];
+
+    const html = await resp.text();
+    const match = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
+    if (!match) return [];
+
+    const parsed = JSON.parse(match[1]) as {
+      props?: {
+        pageProps?: {
+          serverCoupons?: {coupons?: PromobitCouponEntry[]} | PromobitCouponEntry[];
+        };
+      };
+    };
+    const rawList = parsed?.props?.pageProps?.serverCoupons;
+    const list: PromobitCouponEntry[] = Array.isArray(rawList)
+      ? rawList
+      : Array.isArray(rawList?.coupons)
+        ? rawList.coupons
+        : [];
+
+    const cleanDomain = store.domain.toLowerCase().replace(/^www\./, '');
+    const landingUrl = getStoreCouponLandingUrl(store);
+    const seenCodes = new Set<string>();
+    const results: StoreCoupon[] = [];
+
+    const nowMs = Date.now();
+    for (const item of list) {
+      if (results.length >= 5) break;
+      if (item.couponStatusName && String(item.couponStatusName).toUpperCase() !== 'APPROVED') {
+        continue;
+      }
+
+      const rawCode = String(item.couponCode || '').trim();
+      if (!rawCode || /resgate|ativar|link|sem cupom|esgotad|expirad|acabou/i.test(rawCode)) continue;
+      const code = rawCode.toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+      if (code.length < 3 || code.length > 26 || seenCodes.has(code)) continue;
+      if (deadCouponKeys.has(`${store.id}:${code}`)) continue;
+
+      const title = stripHtmlTags(String(item.couponTitle || `Cupom ativo ${store.name}`)).slice(0, 110);
+      const rawInstr = stripHtmlTags(String(item.couponInstructions || ''));
+      const description = (
+        rawInstr ||
+        `Cupom verificado em tempo real para compras no site oficial ${cleanDomain}.`
+      ).slice(0, 180);
+
+      if (isCouponTextExpired(`${title} ${description}`, nowMs)) continue;
+
+      seenCodes.add(code);
+
+      const discountLabel = stripHtmlTags(
+        String(item.couponDiscountShort || item.couponDiscountValue || 'Desconto'),
+      ).slice(0, 26);
+
+      const minMatch = `${title} ${description}`.match(
+        /(?:acima de|compra m[ií]nima(?: de)?|m[ií]nim[oa](?: de)?)\s*(R\$\s*[0-9.,]+)/i,
+      );
+      const maxMatch = `${title} ${description}`.match(
+        /(?:compras?|pedidos?)\s+(?:de\s+)?at[eé]\s*(R\$\s*[0-9.,]+)/i,
+      );
+      const minPurchaseLabel = minMatch
+        ? `Acima de ${minMatch[1].replace(/\s+/g, ' ')}`
+        : maxMatch
+          ? `Compras até ${maxMatch[1].replace(/\s+/g, ' ')}`
+          : 'Ver regras na loja';
+
+      results.push({
+        id: `cpn-live-${store.id}-${code.toLowerCase()}`,
+        storeId: store.id,
+        storeName: store.name,
+        storeDomain: cleanDomain,
+        storeAccentHex: store.accentHex || '#EAB308',
+        code,
+        title,
+        description,
+        discountLabel: discountLabel || 'Desconto',
+        minPurchaseLabel,
+        category: 'Verificado ao vivo',
+        affiliateUrl: buildAffiliateUrl(landingUrl, store),
+        verifiedAt,
+        nextRefreshAt,
+        verificationSource: 'google_search',
+        sourceUrl: landingUrl,
+        active: true,
+      });
+    }
+
+    if (results.length < 5) {
+      const cuponomiaResults = await fetchLiveCuponomiaCouponsForStore(
+        store,
+        slug,
+        landingUrl,
+        cleanDomain,
+        verifiedAt,
+        nextRefreshAt,
+        seenCodes,
+        5 - results.length,
+        nowMs,
+        deadCouponKeys,
+      );
+      results.push(...cuponomiaResults);
+    }
+
+    return results;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}

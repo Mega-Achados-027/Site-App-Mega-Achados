@@ -1,0 +1,1552 @@
+import type {
+  AnnouncedDeal,
+  AppStateSnapshot,
+  CrossStoreProductOffer,
+  GroupForwardEntry,
+  StoreCoupon,
+  WhatsappMirrorConvertedLink,
+  WhatsappMirrorLogEntry,
+  WhatsappQueueStatus,
+} from '../src/types.ts';
+import {extractProductMetadataFromAnyUrl} from './customerLinkCompare.ts';
+import {parseSafePublicWebhookUrl} from './emailWebhookAlerts.ts';
+import {
+  extractHintTitleFromPromoMessage,
+  isBlockedOrUnwrappedCompetitorUrl,
+  isCompetitorInviteOrChannelUrl,
+  normalizeKnownAffiliatePath,
+  stripCompetitorAffiliateParams,
+  stripCompetitorBrandingLines,
+  unwrapPromoShortlinkUrl,
+} from './mirrorUrlUtils.ts';
+import {
+  generateMlAffiliateLinkWithSession,
+  getCachedMlShortUrl,
+  isMlSessionConnected,
+  isOfficialMlShortUrl,
+} from './mlLinkBuilder.ts';
+import {
+  DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG,
+  DEFAULT_WHATSAPP_GROUP_MIRROR_CONFIG,
+  buildAffiliateUrl,
+  buildGroupDealMessage,
+  isWithinBotSchedule,
+} from './radarStateUtils.ts';
+import {matchConfiguredStore} from './storeCatalogData.ts';
+import {
+  normalizeSearchTokens,
+  scoreTitleMatch,
+  verifyDealProductExistsOnStore,
+} from './storeScrapers.ts';
+import {
+  canAutoHealWhatsappDirect,
+  ensureWhatsappDirectConnected,
+  fetchSafeWhatsappImage,
+  formatBrasiliaTimestamp,
+  isWhatsappDirectConnected,
+  recoverWhatsappDirectAfterSocketError,
+  runWhatsappDirectHealthCheck,
+  sendWhatsappDirectToGroup,
+  type IncomingWhatsappChannelMessage,
+  type IncomingWhatsappGroupMessage,
+} from './whatsappDirect.ts';
+
+export interface WhatsappDispatchEngineDeps {
+  getState: () => AppStateSnapshot;
+  saveState: (nextState: AppStateSnapshot) => void;
+  broadcast: (type: string, payload: unknown) => void;
+  applyFirstPeriodGreeting: (baseMessage: string) => {
+    message: string;
+    periodKeyToCommit: string | null;
+  };
+  commitPeriodGreetingSent: (periodKey: string | null) => void;
+  resolveVerifiedImageForDeal: (
+    deal: AnnouncedDeal,
+  ) => Promise<{imageUrl: string; buffer: Buffer; mimetype: string} | null>;
+  searchProductAcrossConfiguredStores: (
+    query: string,
+  ) => Promise<{productImageUrl?: string | null; results: CrossStoreProductOffer[]}>;
+  refreshStoreCoupons: () => Promise<StoreCoupon[]>;
+}
+
+type WhatsappQueuedGroupItem =
+  | {
+      kind: 'deal';
+      queueKey: string;
+      deal: AnnouncedDeal;
+      entryId: string;
+    }
+  | {
+      kind: 'mirror';
+      queueKey: string;
+      mirrorEntryId: string;
+      title: string;
+      message: string;
+      imageBuffer?: Buffer | null;
+      imageMimetype?: string | null;
+    };
+
+const WHATSAPP_QUEUE_MIN_DELAY_SEC = 30;
+const WHATSAPP_QUEUE_MAX_DELAY_SEC = 100;
+
+const MIRROR_SITE_FOOTER = [
+  '━━━━━━━━━━━━━━━',
+  '',
+  '🚨 Receba as melhores ofertas e cupons de desconto no Mega Achados 027 👇',
+  'https://megaachados027.onrender.com/',
+].join('\n');
+
+const MIRROR_DEDUPE_TTL_MS = 6 * 60 * 60 * 1000;
+
+export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
+  const {
+    getState,
+    saveState,
+    broadcast,
+    applyFirstPeriodGreeting,
+    commitPeriodGreetingSent,
+    resolveVerifiedImageForDeal,
+    searchProductAcrossConfiguredStores,
+    refreshStoreCoupons,
+  } = deps;
+
+  const whatsappGroupQueue: WhatsappQueuedGroupItem[] = [];
+  const whatsappGroupQueueIds = new Set<string>();
+  const whatsappDealAutoRetryCount = new Map<string, number>();
+  const mirroredPromoDedupeMap = new Map<string, number>();
+
+  let isWhatsappQueueWorkerRunning = false;
+  let whatsappQueueWorkerStartedAtMs = 0;
+  let whatsappQueueItemStartedAtMs = 0;
+  let lastWhatsappQueueDispatchMs = 0;
+  let lastPendingGroupRequeueMs = 0;
+  let consecutiveWhatsappQueueFailures = 0;
+  let isSendingCouponGroupDigest = false;
+
+  let whatsappQueueStatus: WhatsappQueueStatus = {
+    pendingCount: 0,
+    isProcessing: false,
+    currentDealTitle: null,
+    nextDelaySec: null,
+    nextSendAt: null,
+    lastSentAt: null,
+    lastSentTitle: null,
+    minDelaySec: WHATSAPP_QUEUE_MIN_DELAY_SEC,
+    maxDelaySec: WHATSAPP_QUEUE_MAX_DELAY_SEC,
+  };
+
+  function rollWhatsappQueueDelaySec(): number {
+    return (
+      WHATSAPP_QUEUE_MIN_DELAY_SEC +
+      Math.floor(Math.random() * (WHATSAPP_QUEUE_MAX_DELAY_SEC - WHATSAPP_QUEUE_MIN_DELAY_SEC + 1))
+    );
+  }
+
+  function getWhatsappQueueStatus(): WhatsappQueueStatus {
+    let remainingSec: number | null = null;
+    if (whatsappQueueStatus.nextSendAt) {
+      const rawSec = Math.ceil(
+        (new Date(whatsappQueueStatus.nextSendAt).getTime() - Date.now()) / 1000,
+      );
+      const capSec = whatsappQueueStatus.nextDelaySec || WHATSAPP_QUEUE_MAX_DELAY_SEC;
+      remainingSec = Math.max(0, Math.min(capSec, rawSec));
+    }
+    return {
+      ...whatsappQueueStatus,
+      remainingSec,
+      pendingCount: whatsappGroupQueue.length,
+    };
+  }
+
+  function broadcastWhatsappQueueStatus() {
+    broadcast('whatsappQueue:synced', getWhatsappQueueStatus());
+  }
+
+  function getQueueRuntimeMeta() {
+    return {
+      pendingCount: whatsappGroupQueue.length,
+      isProcessing: whatsappQueueStatus.isProcessing,
+      isWorkerRunning: isWhatsappQueueWorkerRunning,
+      workerStartedAtMs: whatsappQueueWorkerStartedAtMs,
+      itemStartedAtMs: whatsappQueueItemStartedAtMs,
+      lastDispatchMs: lastWhatsappQueueDispatchMs,
+      lastSentAt: whatsappQueueStatus.lastSentAt,
+      isSendingCouponGroupDigest,
+    };
+  }
+
+  function enqueueDealIfAbsent(deal: AnnouncedDeal, entryId: string): boolean {
+    if (whatsappGroupQueueIds.has(deal.id)) return false;
+    whatsappGroupQueueIds.add(deal.id);
+    whatsappGroupQueue.push({
+      kind: 'deal',
+      queueKey: deal.id,
+      deal,
+      entryId,
+    });
+    whatsappQueueStatus = {
+      ...whatsappQueueStatus,
+      pendingCount: whatsappGroupQueue.length,
+    };
+    broadcastWhatsappQueueStatus();
+    void runWhatsappGroupQueueWorker();
+    return true;
+  }
+
+  async function dispatchSingleDealToWhatsappGroup(
+    deal: AnnouncedDeal,
+    entryId: string,
+  ): Promise<boolean> {
+    const state = getState();
+    const groupName = (state.botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027').trim();
+    const groupJid = String(state.botConfig.whatsappGroupJid || '').trim();
+    const groupInviteUrl = String(state.botConfig.whatsappGroupInviteUrl || '').trim();
+    const senderPhone = String(state.botConfig.whatsappPhone || '').trim();
+    const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
+
+    let effectiveDeal = state.announcedDeals.find((item) => item.id === deal.id) || deal;
+
+    // 1. Verify that the product actually exists on the store before posting to WhatsApp
+    const productExists = await verifyDealProductExistsOnStore(effectiveDeal);
+    if (!productExists) {
+      state.announcedDeals = state.announcedDeals.filter((item) => item.id !== effectiveDeal.id);
+      state.groupForwardLog = (state.groupForwardLog || []).filter(
+        (e) => e.id !== entryId && e.dealId !== effectiveDeal.id,
+      );
+      saveState(state);
+      broadcast('announcedDeals:synced', state.announcedDeals);
+      broadcast('groupForwardLog:synced', state.groupForwardLog);
+      return false;
+    }
+
+    // 2. Verify and auto-heal the product image so every WhatsApp group post includes a working product photo
+    const verifiedImage = await resolveVerifiedImageForDeal(effectiveDeal);
+    if (verifiedImage && verifiedImage.imageUrl !== effectiveDeal.imageUrl) {
+      effectiveDeal = {...effectiveDeal, imageUrl: verifiedImage.imageUrl};
+      const dealIdx = state.announcedDeals.findIndex((item) => item.id === effectiveDeal.id);
+      if (dealIdx !== -1) {
+        state.announcedDeals[dealIdx] = {
+          ...state.announcedDeals[dealIdx],
+          imageUrl: verifiedImage.imageUrl,
+        };
+        broadcast('announcedDeals:synced', state.announcedDeals);
+      }
+    }
+
+    if (
+      effectiveDeal.storeId === 'mercadolivre' &&
+      !isOfficialMlShortUrl(effectiveDeal.affiliateUrl)
+    ) {
+      const sourceUrl = effectiveDeal.rawUrl || effectiveDeal.affiliateUrl;
+      const cachedShort =
+        getCachedMlShortUrl(sourceUrl) || getCachedMlShortUrl(effectiveDeal.affiliateUrl);
+      if (cachedShort) {
+        effectiveDeal = {...effectiveDeal, affiliateUrl: cachedShort};
+      } else if (isMlSessionConnected()) {
+        try {
+          let gen = await generateMlAffiliateLinkWithSession(sourceUrl);
+          if ((!gen.ok || !gen.shortUrl) && effectiveDeal.affiliateUrl !== sourceUrl) {
+            gen = await generateMlAffiliateLinkWithSession(effectiveDeal.affiliateUrl, {
+              bypassCache: true,
+            });
+          }
+          if (gen.ok && gen.shortUrl) {
+            effectiveDeal = {...effectiveDeal, affiliateUrl: gen.shortUrl};
+          }
+        } catch {
+          // Keep existing affiliateUrl if ML API failed transiently
+        }
+      }
+      if (effectiveDeal.affiliateUrl !== deal.affiliateUrl) {
+        const idx = state.announcedDeals.findIndex((item) => item.id === effectiveDeal.id);
+        if (idx !== -1) {
+          state.announcedDeals[idx] = {
+            ...state.announcedDeals[idx],
+            affiliateUrl: effectiveDeal.affiliateUrl,
+          };
+          broadcast('announcedDeals:synced', state.announcedDeals);
+        }
+      }
+    }
+
+    const isUnshortenedMlDeal =
+      effectiveDeal.storeId === 'mercadolivre' &&
+      !isOfficialMlShortUrl(effectiveDeal.affiliateUrl);
+
+    const baseMessage = buildGroupDealMessage(effectiveDeal, groupName, state.botConfig);
+    const {message, periodKeyToCommit} = applyFirstPeriodGreeting(baseMessage);
+    let status: GroupForwardEntry['status'] = 'ready_for_group';
+    const hasDirectQrReady = canAutoHealWhatsappDirect() && Boolean(groupJid);
+    let lastAttemptDetail = isUnshortenedMlDeal
+      ? 'Aguardando prefixo oficial meli.la (verifique a conexão do Gerador Oficial Mercado Livre na aba Lojas & Afiliados)'
+      : hasDirectQrReady
+        ? undefined
+        : parsedWebhook
+          ? undefined
+          : canAutoHealWhatsappDirect()
+            ? 'WhatsApp conectado via QR Code — selecione o Grupo no painel acima para envio automático'
+            : 'Pronto na fila do grupo (conecte o WhatsApp via QR Code ou Webhook para envio automático)';
+
+    if (!isUnshortenedMlDeal && hasDirectQrReady) {
+      const directRes = await sendWhatsappDirectToGroup(groupJid, message, {
+        imageUrl: verifiedImage?.imageUrl || effectiveDeal.imageUrl,
+        imageBuffer: verifiedImage?.buffer,
+        imageMimetype: verifiedImage?.mimetype,
+      });
+      if (directRes.ok) {
+        status = 'webhook_sent';
+        lastAttemptDetail = directRes.detail;
+        commitPeriodGreetingSent(periodKeyToCommit);
+      } else {
+        lastAttemptDetail = directRes.detail;
+      }
+    }
+
+    if (!isUnshortenedMlDeal && status !== 'webhook_sent' && parsedWebhook) {
+      try {
+        const resp = await fetch(parsedWebhook.toString(), {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          signal: AbortSignal.timeout(8000),
+          body: JSON.stringify({
+            event: 'megaachados027.group_deal_forward',
+            targetType: 'group',
+            senderPhone,
+            groupName,
+            groupJid,
+            groupInviteUrl,
+            deal: {
+              id: effectiveDeal.id,
+              productId: effectiveDeal.productId,
+              productName: effectiveDeal.productName,
+              storeName: effectiveDeal.storeName,
+              price: effectiveDeal.announcedPrice,
+              referencePrice: effectiveDeal.referencePrice,
+              discountPercent: effectiveDeal.announcedDiscountPercent,
+              couponCode: effectiveDeal.couponCode || null,
+              installments: effectiveDeal.installments || null,
+              affiliateUrl: effectiveDeal.affiliateUrl,
+              imageUrl: effectiveDeal.imageUrl,
+            },
+            message,
+            timestamp: new Date().toISOString(),
+          }),
+        });
+        if (resp.ok) {
+          status = 'webhook_sent';
+          lastAttemptDetail = `Enviado automaticamente ao grupo (HTTP ${resp.status})`;
+          commitPeriodGreetingSent(periodKeyToCommit);
+        } else {
+          status = 'ready_for_group';
+          lastAttemptDetail = `Webhook retornou HTTP ${resp.status} — disponível para envio manual`;
+        }
+      } catch (err) {
+        status = 'ready_for_group';
+        lastAttemptDetail =
+          err instanceof Error ? `Erro no Webhook: ${err.message}` : 'Erro ao conectar no Webhook';
+      }
+    }
+
+    const currentLog = Array.isArray(state.groupForwardLog) ? state.groupForwardLog : [];
+    const logIdx = currentLog.findIndex((e) => e.id === entryId || e.dealId === effectiveDeal.id);
+    if (logIdx !== -1) {
+      currentLog[logIdx] = {
+        ...currentLog[logIdx],
+        affiliateUrl: effectiveDeal.affiliateUrl,
+        couponCode: effectiveDeal.couponCode,
+        groupName,
+        message,
+        status,
+        lastAttemptDetail,
+      };
+      state.groupForwardLog = [...currentLog];
+    } else {
+      state.groupForwardLog = [
+        {
+          id: entryId,
+          dealId: effectiveDeal.id,
+          productName: effectiveDeal.productName,
+          storeName: effectiveDeal.storeName,
+          price: effectiveDeal.announcedPrice,
+          referencePrice: effectiveDeal.referencePrice,
+          discountPercent: effectiveDeal.announcedDiscountPercent,
+          couponCode: effectiveDeal.couponCode,
+          affiliateUrl: effectiveDeal.affiliateUrl,
+          groupName,
+          message,
+          status,
+          createdAt: new Date().toISOString(),
+          lastAttemptDetail,
+        },
+        ...currentLog,
+      ].slice(0, 60);
+    }
+
+    saveState(state);
+    broadcast('groupForwardLog:synced', state.groupForwardLog);
+    return status === 'webhook_sent';
+  }
+
+  function requeuePendingGroupDealsOnReady(options?: {forceResetRetries?: boolean}): number {
+    const state = getState();
+    if (!state.botConfig.enabled || !isWithinBotSchedule(state.botConfig)) return 0;
+    if (state.botConfig.autoForwardAllDealsToGroup === false) return 0;
+
+    const groupJid = String(state.botConfig.whatsappGroupJid || '').trim();
+    const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
+    const hasDirectQrReady =
+      Boolean(groupJid) && (isWhatsappDirectConnected() || canAutoHealWhatsappDirect());
+    if (!hasDirectQrReady && !parsedWebhook) return 0;
+
+    if (options?.forceResetRetries) {
+      whatsappDealAutoRetryCount.clear();
+    }
+
+    const nowMs = Date.now();
+    const dealById = new Map<string, AnnouncedDeal>();
+    for (const d of state.announcedDeals) {
+      if (d.expiresAt && new Date(d.expiresAt).getTime() <= nowMs) continue;
+      dealById.set(d.id, d);
+    }
+    for (const trackedId of whatsappDealAutoRetryCount.keys()) {
+      if (!dealById.has(trackedId)) {
+        whatsappDealAutoRetryCount.delete(trackedId);
+      }
+    }
+
+    const mlConnected = isMlSessionConnected();
+    const entries = [...(Array.isArray(state.groupForwardLog) ? state.groupForwardLog : [])].reverse();
+    let requeuedCount = 0;
+
+    for (const entry of entries) {
+      if (entry.status !== 'ready_for_group') continue;
+      const deal = dealById.get(entry.dealId);
+      if (!deal || whatsappGroupQueueIds.has(deal.id)) continue;
+
+      if (
+        entry.lastAttemptDetail &&
+        /Sem permissão|HTTP 403|removido do grupo/i.test(entry.lastAttemptDetail)
+      ) {
+        continue;
+      }
+      if (
+        deal.storeId === 'mercadolivre' &&
+        !isOfficialMlShortUrl(deal.affiliateUrl) &&
+        !mlConnected
+      ) {
+        continue;
+      }
+
+      const retries = whatsappDealAutoRetryCount.get(deal.id) || 0;
+      if (retries >= 3) continue;
+
+      whatsappDealAutoRetryCount.set(deal.id, retries + 1);
+      whatsappGroupQueueIds.add(deal.id);
+      whatsappGroupQueue.push({
+        kind: 'deal',
+        queueKey: deal.id,
+        deal,
+        entryId: entry.id,
+      });
+      requeuedCount += 1;
+    }
+
+    if (requeuedCount > 0) {
+      whatsappQueueStatus = {
+        ...whatsappQueueStatus,
+        pendingCount: whatsappGroupQueue.length,
+      };
+      broadcastWhatsappQueueStatus();
+      void runWhatsappGroupQueueWorker();
+    }
+    return requeuedCount;
+  }
+
+  async function runWhatsappGroupQueueWorker(): Promise<void> {
+    if (isWhatsappQueueWorkerRunning) {
+      if (
+        whatsappQueueWorkerStartedAtMs > 0 &&
+        Date.now() - whatsappQueueWorkerStartedAtMs > 240_000
+      ) {
+        console.warn(
+          `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Lock antigo detectado (>4min); reiniciando worker da fila e verificando saúde do socket.`,
+        );
+        isWhatsappQueueWorkerRunning = false;
+        whatsappQueueWorkerStartedAtMs = 0;
+        whatsappQueueItemStartedAtMs = 0;
+        void runWhatsappDirectHealthCheck({autoHeal: true, source: 'watchdog'});
+      } else {
+        return;
+      }
+    }
+    if (whatsappGroupQueue.length === 0) return;
+    const initialBotConfig = getState().botConfig;
+    if (!initialBotConfig.enabled || !isWithinBotSchedule(initialBotConfig)) return;
+
+    isWhatsappQueueWorkerRunning = true;
+    whatsappQueueWorkerStartedAtMs = Date.now();
+    whatsappQueueStatus = {
+      ...whatsappQueueStatus,
+      isProcessing: true,
+      pendingCount: whatsappGroupQueue.length,
+    };
+    broadcastWhatsappQueueStatus();
+
+    try {
+      while (whatsappGroupQueue.length > 0) {
+        whatsappQueueWorkerStartedAtMs = Date.now();
+        const botConfig = getState().botConfig;
+        if (!botConfig.enabled || !isWithinBotSchedule(botConfig)) {
+          break;
+        }
+        const elapsedSinceLastMs =
+          lastWhatsappQueueDispatchMs > 0 ? Date.now() - lastWhatsappQueueDispatchMs : Infinity;
+        if (elapsedSinceLastMs < WHATSAPP_QUEUE_MIN_DELAY_SEC * 1000) {
+          const cooldownSec = rollWhatsappQueueDelaySec();
+          whatsappQueueStatus = {
+            ...whatsappQueueStatus,
+            isProcessing: true,
+            currentDealTitle: null,
+            nextDelaySec: cooldownSec,
+            nextSendAt: new Date(Date.now() + cooldownSec * 1000).toISOString(),
+            pendingCount: whatsappGroupQueue.length,
+          };
+          broadcastWhatsappQueueStatus();
+          await new Promise((resolve) => setTimeout(resolve, cooldownSec * 1000));
+          if (whatsappGroupQueue.length === 0) break;
+        }
+
+        const latestBotConfig = getState().botConfig;
+        const groupJidForQueue = String(latestBotConfig.whatsappGroupJid || '').trim();
+        const hasWebhookForQueue = Boolean(
+          parseSafePublicWebhookUrl(latestBotConfig.whatsappWebhookUrl || ''),
+        );
+        if (groupJidForQueue && !isWhatsappDirectConnected()) {
+          if (canAutoHealWhatsappDirect()) {
+            await ensureWhatsappDirectConnected(15_000);
+          }
+          if (!isWhatsappDirectConnected() && !hasWebhookForQueue) {
+            break;
+          }
+        }
+
+        const item = whatsappGroupQueue.shift();
+        if (!item) break;
+        whatsappGroupQueueIds.delete(item.queueKey);
+        whatsappQueueItemStartedAtMs = Date.now();
+        whatsappQueueWorkerStartedAtMs = whatsappQueueItemStartedAtMs;
+
+        const itemTitle = item.kind === 'deal' ? item.deal.productName : item.title;
+
+        whatsappQueueStatus = {
+          ...whatsappQueueStatus,
+          isProcessing: true,
+          currentDealTitle: itemTitle,
+          nextDelaySec: null,
+          nextSendAt: null,
+          pendingCount: whatsappGroupQueue.length,
+        };
+        broadcastWhatsappQueueStatus();
+
+        try {
+          const dispatchPromise =
+            item.kind === 'deal'
+              ? dispatchSingleDealToWhatsappGroup(item.deal, item.entryId)
+              : dispatchMirroredPromoToWhatsappGroup({
+                  mirrorEntryId: item.mirrorEntryId,
+                  message: item.message,
+                  imageBuffer: item.imageBuffer,
+                  imageMimetype: item.imageMimetype,
+                });
+          const sent = await Promise.race<boolean>([
+            dispatchPromise,
+            new Promise<boolean>((_, reject) =>
+              setTimeout(
+                () => reject(new Error('Tempo limite (75s) excedido no disparo do item')),
+                75_000,
+              ),
+            ),
+          ]);
+          if (sent) {
+            consecutiveWhatsappQueueFailures = 0;
+            if (item.kind === 'deal') {
+              whatsappDealAutoRetryCount.delete(item.deal.id);
+            }
+            lastWhatsappQueueDispatchMs = Date.now();
+            whatsappQueueStatus = {
+              ...whatsappQueueStatus,
+              lastSentAt: new Date(lastWhatsappQueueDispatchMs).toISOString(),
+              lastSentTitle: itemTitle,
+            };
+          } else {
+            consecutiveWhatsappQueueFailures += 1;
+            console.warn(
+              `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Envio sem confirmação para "${itemTitle}" (falhas consecutivas na fila=${consecutiveWhatsappQueueFailures}).`,
+            );
+            if (consecutiveWhatsappQueueFailures >= 3) {
+              consecutiveWhatsappQueueFailures = 0;
+              console.warn(
+                `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] 3 falhas consecutivas na fila — executando verificação real de saúde e auto-recuperação do WhatsApp.`,
+              );
+              await runWhatsappDirectHealthCheck({autoHeal: true, source: 'watchdog'});
+            }
+          }
+        } catch (err) {
+          consecutiveWhatsappQueueFailures += 1;
+          const errMsg = err instanceof Error ? err.message : String(err || 'erro desconhecido');
+          console.warn(
+            `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Falha #${consecutiveWhatsappQueueFailures} ao disparar "${itemTitle}": ${errMsg}`,
+          );
+          if (/Tempo limite|timeout|esgotado/i.test(errMsg)) {
+            recoverWhatsappDirectAfterSocketError('queue-dispatch-timeout', {force: true});
+          } else if (consecutiveWhatsappQueueFailures >= 3) {
+            consecutiveWhatsappQueueFailures = 0;
+            await runWhatsappDirectHealthCheck({autoHeal: true, source: 'watchdog'});
+          }
+        } finally {
+          whatsappQueueItemStartedAtMs = 0;
+        }
+
+        if (whatsappGroupQueue.length > 0) {
+          const delaySec = rollWhatsappQueueDelaySec();
+          whatsappQueueStatus = {
+            ...whatsappQueueStatus,
+            isProcessing: true,
+            currentDealTitle: null,
+            nextDelaySec: delaySec,
+            nextSendAt: new Date(Date.now() + delaySec * 1000).toISOString(),
+            pendingCount: whatsappGroupQueue.length,
+          };
+          broadcastWhatsappQueueStatus();
+          await new Promise((resolve) => setTimeout(resolve, delaySec * 1000));
+        }
+      }
+    } finally {
+      isWhatsappQueueWorkerRunning = false;
+      whatsappQueueWorkerStartedAtMs = 0;
+      whatsappQueueItemStartedAtMs = 0;
+      whatsappQueueStatus = {
+        ...whatsappQueueStatus,
+        isProcessing: false,
+        currentDealTitle: null,
+        nextDelaySec: null,
+        nextSendAt: null,
+        pendingCount: whatsappGroupQueue.length,
+      };
+      broadcastWhatsappQueueStatus();
+    }
+  }
+
+  function tickWhatsappQueue(botActiveNow: boolean) {
+    if (!botActiveNow) return;
+    const now = Date.now();
+    if (
+      isWhatsappQueueWorkerRunning &&
+      whatsappQueueItemStartedAtMs > 0 &&
+      now - whatsappQueueItemStartedAtMs > 120_000
+    ) {
+      console.warn(
+        `[${formatBrasiliaTimestamp()}] [Scheduler Watchdog] Worker da fila travado em um item há >120s — forçando recuperação da conexão WhatsApp.`,
+      );
+      isWhatsappQueueWorkerRunning = false;
+      whatsappQueueWorkerStartedAtMs = 0;
+      whatsappQueueItemStartedAtMs = 0;
+      recoverWhatsappDirectAfterSocketError('scheduler-queue-stall', {force: true});
+    }
+    if (whatsappGroupQueue.length > 0 && !isWhatsappQueueWorkerRunning) {
+      void runWhatsappGroupQueueWorker();
+    }
+    if (now - lastPendingGroupRequeueMs >= 45_000) {
+      lastPendingGroupRequeueMs = now;
+      requeuePendingGroupDealsOnReady();
+    }
+  }
+
+  async function forwardDealsToWhatsappGroup(
+    deals: AnnouncedDeal[],
+    options?: {force?: boolean},
+  ): Promise<GroupForwardEntry[]> {
+    const state = getState();
+    if (!Array.isArray(deals) || deals.length === 0) return [];
+    if (!options?.force && state.botConfig.autoForwardAllDealsToGroup === false) {
+      return [];
+    }
+
+    const currentLog = Array.isArray(state.groupForwardLog) ? state.groupForwardLog : [];
+    const existingDealIds = new Set(currentLog.map((entry) => entry.dealId));
+    const groupName = (state.botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027').trim();
+    const groupJid = String(state.botConfig.whatsappGroupJid || '').trim();
+    const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
+    const hasDirectQrReady = canAutoHealWhatsappDirect() && Boolean(groupJid);
+    const canAutoDispatch = hasDirectQrReady || Boolean(parsedWebhook);
+
+    const createdEntries: GroupForwardEntry[] = [];
+    let enqueuedCount = 0;
+
+    for (const deal of deals) {
+      if (!options?.force && (existingDealIds.has(deal.id) || whatsappGroupQueueIds.has(deal.id))) {
+        continue;
+      }
+
+      const entryId = `grp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const message = buildGroupDealMessage(deal, groupName, state.botConfig);
+      const lastAttemptDetail = canAutoDispatch
+        ? `Na fila anti-banimento do WhatsApp (delay aleatório de ${WHATSAPP_QUEUE_MIN_DELAY_SEC}s–${WHATSAPP_QUEUE_MAX_DELAY_SEC}s)`
+        : canAutoHealWhatsappDirect()
+          ? 'WhatsApp conectado via QR Code — selecione o Grupo no painel acima para envio automático'
+          : 'Pronto na fila do grupo (conecte o WhatsApp via QR Code ou Webhook para envio automático)';
+
+      createdEntries.push({
+        id: entryId,
+        dealId: deal.id,
+        productName: deal.productName,
+        storeName: deal.storeName,
+        price: deal.announcedPrice,
+        referencePrice: deal.referencePrice,
+        discountPercent: deal.announcedDiscountPercent,
+        couponCode: deal.couponCode,
+        affiliateUrl: deal.affiliateUrl,
+        groupName,
+        message,
+        status: 'ready_for_group',
+        createdAt: new Date().toISOString(),
+        lastAttemptDetail,
+      });
+
+      if (canAutoDispatch && !whatsappGroupQueueIds.has(deal.id)) {
+        whatsappGroupQueueIds.add(deal.id);
+        whatsappGroupQueue.push({kind: 'deal', queueKey: deal.id, deal, entryId});
+        enqueuedCount++;
+      }
+    }
+
+    if (createdEntries.length > 0) {
+      const newIds = new Set(createdEntries.map((e) => e.dealId));
+      const retained = currentLog.filter((e) => !newIds.has(e.dealId));
+      state.groupForwardLog = [...createdEntries, ...retained].slice(0, 60);
+      saveState(state);
+      broadcast('groupForwardLog:synced', state.groupForwardLog);
+    }
+
+    if (enqueuedCount > 0) {
+      whatsappQueueStatus = {
+        ...whatsappQueueStatus,
+        pendingCount: whatsappGroupQueue.length,
+      };
+      broadcastWhatsappQueueStatus();
+      void runWhatsappGroupQueueWorker();
+    }
+
+    return createdEntries;
+  }
+
+  async function convertSinglePromoUrlToUserAffiliate(
+    rawUrl: string,
+    hintTitle?: string,
+  ): Promise<WhatsappMirrorConvertedLink | null> {
+    const activeStores = getState().stores.filter((s) => s.active);
+    const resolvedUrl = await unwrapPromoShortlinkUrl(rawUrl, hintTitle);
+    const normalizedResolved = normalizeKnownAffiliatePath(resolvedUrl);
+
+    if (isBlockedOrUnwrappedCompetitorUrl(normalizedResolved)) {
+      return null;
+    }
+
+    let resolvedHostname = '';
+    try {
+      resolvedHostname = new URL(normalizedResolved).hostname;
+    } catch {
+      return null;
+    }
+
+    const matchedStore = matchConfiguredStore(activeStores, resolvedHostname);
+    if (!matchedStore) return null;
+
+    const cleanProductUrl = stripCompetitorAffiliateParams(normalizedResolved, matchedStore);
+    if (isBlockedOrUnwrappedCompetitorUrl(cleanProductUrl)) {
+      return null;
+    }
+
+    const cleanDomain = matchedStore.domain.toLowerCase().replace(/^www\./, '');
+    const isMlStore =
+      matchedStore.id === 'mercadolivre' ||
+      cleanDomain.includes('mercadolivre.') ||
+      cleanDomain.includes('mercadolibre.');
+
+    let convertedUrl = buildAffiliateUrl(cleanProductUrl, matchedStore);
+    let usedMlLinkBuilder = isOfficialMlShortUrl(convertedUrl);
+
+    if (isMlStore && !usedMlLinkBuilder) {
+      const cachedShort = getCachedMlShortUrl(cleanProductUrl);
+      if (cachedShort) {
+        convertedUrl = cachedShort;
+        usedMlLinkBuilder = true;
+      } else if (isMlSessionConnected()) {
+        try {
+          let gen = await generateMlAffiliateLinkWithSession(cleanProductUrl);
+          if (!gen.ok || !gen.shortUrl) {
+            gen = await generateMlAffiliateLinkWithSession(cleanProductUrl, {bypassCache: true});
+          }
+          if (gen.ok && gen.shortUrl) {
+            convertedUrl = gen.shortUrl;
+            usedMlLinkBuilder = true;
+          }
+        } catch {
+          // Handled below by official shortlink check
+        }
+      }
+
+      if (!isOfficialMlShortUrl(convertedUrl)) {
+        return null;
+      }
+    }
+
+    return {
+      storeId: matchedStore.id,
+      storeName: matchedStore.name,
+      originalUrl: rawUrl,
+      resolvedUrl: cleanProductUrl,
+      convertedUrl,
+      usedMlLinkBuilder,
+    };
+  }
+
+  async function convertGroupPromoMessageWithAffiliates(
+    rawText: string,
+    options?: {
+      replaceCompetitorInvites?: boolean;
+      appendFooter?: boolean;
+      sourceName?: string;
+    },
+  ): Promise<{
+    convertedMessage: string;
+    convertedLinks: WhatsappMirrorConvertedLink[];
+    unmatchedUrls: string[];
+  }> {
+    const state = getState();
+    const replaceCompetitorInvites = options?.replaceCompetitorInvites !== false;
+    const appendFooter = options?.appendFooter !== false;
+
+    const urlRegex = /https?:\/\/[^\s<>"'\])]+/gi;
+    const rawMatches = rawText.match(urlRegex) || [];
+    const uniqueUrls: string[] = [];
+    const seen = new Set<string>();
+
+    for (const m of rawMatches) {
+      const cleaned = m.replace(/[.,;!?)]+$/, '');
+      if (!cleaned || seen.has(cleaned)) continue;
+      seen.add(cleaned);
+      uniqueUrls.push(cleaned);
+    }
+
+    const hintTitle = extractHintTitleFromPromoMessage(rawText);
+    const replacements = new Map<string, string>();
+    const convertedLinks: WhatsappMirrorConvertedLink[] = [];
+    const unmatchedUrls: string[] = [];
+    const ownInviteUrl = String(state.botConfig.whatsappGroupInviteUrl || '').trim();
+
+    await Promise.all(
+      uniqueUrls.slice(0, 8).map(async (urlStr) => {
+        if (isCompetitorInviteOrChannelUrl(urlStr, state.botConfig.whatsappPhone)) {
+          if (replaceCompetitorInvites) {
+            replacements.set(urlStr, ownInviteUrl || '');
+          }
+          return;
+        }
+
+        const converted = await convertSinglePromoUrlToUserAffiliate(urlStr, hintTitle);
+        if (converted) {
+          replacements.set(urlStr, converted.convertedUrl);
+          convertedLinks.push(converted);
+        } else {
+          unmatchedUrls.push(urlStr);
+          if (replaceCompetitorInvites && isBlockedOrUnwrappedCompetitorUrl(urlStr)) {
+            replacements.set(urlStr, '');
+          }
+        }
+      }),
+    );
+
+    let rewritten = rawText;
+    const sortedKeys = Array.from(replacements.keys()).sort((a, b) => b.length - a.length);
+    for (const orig of sortedKeys) {
+      const nextVal = replacements.get(orig) ?? '';
+      rewritten = rewritten.split(orig).join(nextVal);
+    }
+
+    if (replaceCompetitorInvites) {
+      rewritten = stripCompetitorBrandingLines(rewritten, options?.sourceName);
+    } else {
+      rewritten = rewritten.replace(/\n{3,}/g, '\n\n').trim();
+    }
+
+    if (
+      appendFooter &&
+      rewritten &&
+      !rewritten.toLowerCase().includes('megaachados027.onrender.com')
+    ) {
+      rewritten = `${rewritten}\n\n${MIRROR_SITE_FOOTER}`;
+    }
+
+    return {
+      convertedMessage: rewritten,
+      convertedLinks,
+      unmatchedUrls,
+    };
+  }
+
+  async function resolveFallbackProductImageForMirror(
+    convertedLinks: WhatsappMirrorConvertedLink[],
+    cleanedMessage: string,
+  ): Promise<{buffer: Buffer; mimetype: string} | null> {
+    const primaryLink = convertedLinks[0];
+    let productQuery = '';
+
+    if (primaryLink?.resolvedUrl) {
+      try {
+        const meta = await extractProductMetadataFromAnyUrl(primaryLink.resolvedUrl);
+        if (meta.imageUrl) {
+          const directImg = await fetchSafeWhatsappImage(meta.imageUrl);
+          if (directImg) return directImg;
+        }
+        if (
+          meta.searchQuery &&
+          meta.searchQuery.length >= 4 &&
+          !/^produto de /i.test(meta.searchQuery)
+        ) {
+          productQuery = meta.searchQuery;
+        }
+      } catch {
+        // Fall through to message-title lookup
+      }
+    }
+
+    if (!productQuery) {
+      const titleLine = cleanedMessage
+        .split('\n')
+        .map((l) => l.replace(/[*_~`]/g, '').trim())
+        .find(
+          (l) =>
+            l.length >= 8 &&
+            !/https?:\/\//i.test(l) &&
+            !/^(?:de:|por:|cupom|use o cupom|compre aqui|garanta|aproveite|r\$)/i.test(l) &&
+            !/megaachados027/i.test(l),
+        );
+      if (titleLine) {
+        productQuery = titleLine
+          .replace(/[^\p{L}\p{N}\s\-./]+/gu, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 90);
+      }
+    }
+
+    if (!productQuery || productQuery.length < 4) return null;
+
+    const qTokens = normalizeSearchTokens(productQuery);
+    if (qTokens.length >= 2) {
+      const dealMatch = getState().announcedDeals.find(
+        (d) => d.imageUrl && scoreTitleMatch(qTokens, d.productName) >= 0.65,
+      );
+      if (dealMatch?.imageUrl) {
+        const img = await fetchSafeWhatsappImage(dealMatch.imageUrl);
+        if (img) return img;
+      }
+    }
+
+    try {
+      const searchRes = await searchProductAcrossConfiguredStores(productQuery);
+      const candidateImageUrls: string[] = [];
+      if (searchRes.productImageUrl) candidateImageUrls.push(searchRes.productImageUrl);
+      for (const offer of searchRes.results) {
+        if (offer.imageUrl && !candidateImageUrls.includes(offer.imageUrl)) {
+          candidateImageUrls.push(offer.imageUrl);
+        }
+      }
+      for (const imgUrl of candidateImageUrls.slice(0, 4)) {
+        const fetched = await fetchSafeWhatsappImage(imgUrl);
+        if (fetched) return fetched;
+      }
+    } catch {
+      // Non-fatal: send text-only if all image sources fail
+    }
+
+    return null;
+  }
+
+  function updateWhatsappMirrorLogEntry(
+    entryId: string,
+    patch: Partial<WhatsappMirrorLogEntry>,
+  ) {
+    const state = getState();
+    const current = Array.isArray(state.whatsappMirrorLog) ? state.whatsappMirrorLog : [];
+    const idx = current.findIndex((e) => e.id === entryId);
+    if (idx === -1) return;
+    current[idx] = {...current[idx], ...patch};
+    state.whatsappMirrorLog = [...current];
+    saveState(state);
+    broadcast('whatsappMirrorLog:synced', state.whatsappMirrorLog);
+  }
+
+  function prependWhatsappMirrorLogEntry(entry: WhatsappMirrorLogEntry) {
+    const state = getState();
+    const current = Array.isArray(state.whatsappMirrorLog) ? state.whatsappMirrorLog : [];
+    state.whatsappMirrorLog = [entry, ...current].slice(0, 50);
+    saveState(state);
+    broadcast('whatsappMirrorLog:synced', state.whatsappMirrorLog);
+  }
+
+  async function upgradeMlUrlsInTextToOfficialShortlinks(text: string): Promise<{
+    text: string;
+    hasUnconvertedMlUrl: boolean;
+  }> {
+    const mlUrlRegex =
+      /https?:\/\/(?:www\.|produto\.|lista\.|ofertas\.)?mercadolivre\.com\.br\/[^\s<>"'\])]+/gi;
+    const matches = Array.from(new Set(text.match(mlUrlRegex) || []));
+    if (matches.length === 0) {
+      return {text, hasUnconvertedMlUrl: false};
+    }
+
+    let updatedText = text;
+    let hasUnconvertedMlUrl = false;
+
+    for (const rawMatch of matches) {
+      const cleanMatch = rawMatch.replace(/[.,;:!?)]+$/, '');
+      if (isOfficialMlShortUrl(cleanMatch)) continue;
+
+      let shortUrl = getCachedMlShortUrl(cleanMatch);
+      if (!shortUrl && isMlSessionConnected()) {
+        try {
+          const gen = await generateMlAffiliateLinkWithSession(cleanMatch);
+          if (gen.ok && gen.shortUrl) {
+            shortUrl = gen.shortUrl;
+          }
+        } catch {
+          // Handled below
+        }
+      }
+
+      if (shortUrl && isOfficialMlShortUrl(shortUrl)) {
+        updatedText = updatedText.split(cleanMatch).join(shortUrl);
+      } else {
+        hasUnconvertedMlUrl = true;
+      }
+    }
+
+    return {text: updatedText, hasUnconvertedMlUrl};
+  }
+
+  async function dispatchMirroredPromoToWhatsappGroup(opts: {
+    mirrorEntryId: string;
+    message: string;
+    imageBuffer?: Buffer | null;
+    imageMimetype?: string | null;
+  }): Promise<boolean> {
+    const state = getState();
+    const groupJid = String(state.botConfig.whatsappGroupJid || '').trim();
+    const groupName = (state.botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027').trim();
+    const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
+
+    const upgraded = await upgradeMlUrlsInTextToOfficialShortlinks(opts.message);
+    if (upgraded.hasUnconvertedMlUrl) {
+      updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
+        status: 'failed',
+        detail:
+          'Bloqueado: link do Mercado Livre sem prefixo oficial meli.la (verifique a conexão do Gerador Oficial Mercado Livre na aba Lojas & Afiliados)',
+      });
+      return false;
+    }
+
+    const {message: messageToSend, periodKeyToCommit} = applyFirstPeriodGreeting(upgraded.text);
+
+    if (canAutoHealWhatsappDirect() && groupJid) {
+      const directRes = await sendWhatsappDirectToGroup(groupJid, messageToSend, {
+        imageBuffer: opts.imageBuffer,
+        imageMimetype: opts.imageMimetype,
+      });
+      if (directRes.ok) {
+        commitPeriodGreetingSent(periodKeyToCommit);
+        updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
+          status: 'sent',
+          detail: directRes.withImage
+            ? `Enviado com imagem para "${groupName}"`
+            : `Enviado para "${groupName}"`,
+        });
+        return true;
+      }
+      updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
+        status: 'failed',
+        detail: directRes.detail,
+      });
+      return false;
+    }
+
+    if (parsedWebhook) {
+      try {
+        const resp = await fetch(parsedWebhook.toString(), {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          signal: AbortSignal.timeout(8000),
+          body: JSON.stringify({
+            event: 'megaachados027.group_mirror_forward',
+            targetType: 'group',
+            groupName,
+            groupJid,
+            message: messageToSend,
+            timestamp: new Date().toISOString(),
+          }),
+        });
+        if (resp.ok) {
+          commitPeriodGreetingSent(periodKeyToCommit);
+          updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
+            status: 'sent',
+            detail: `Enviado via Webhook (HTTP ${resp.status})`,
+          });
+          return true;
+        }
+        updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
+          status: 'failed',
+          detail: `Webhook retornou HTTP ${resp.status}`,
+        });
+        return false;
+      } catch (err) {
+        updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
+          status: 'failed',
+          detail: err instanceof Error ? err.message : 'Erro ao enviar via Webhook',
+        });
+        return false;
+      }
+    }
+
+    updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
+      status: 'failed',
+      detail: 'Grupo oficial de destino não vinculado ou WhatsApp desconectado.',
+    });
+    return false;
+  }
+
+  function enqueueMirroredPromoMessage(opts: {
+    sourceType?: 'group' | 'channel' | 'manual';
+    sourceGroupJid: string;
+    sourceGroupName: string;
+    originalSnippet: string;
+    convertedMessage: string;
+    convertedLinks: WhatsappMirrorConvertedLink[];
+    imageBuffer?: Buffer | null;
+    imageMimetype?: string | null;
+  }): WhatsappMirrorLogEntry {
+    const targetGroupName = (
+      getState().botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027'
+    ).trim();
+    const entryId = `mir-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const storesLabel =
+      Array.from(new Set(opts.convertedLinks.map((l) => l.storeName))).join(', ') || 'Promoção';
+    const sourcePrefix = opts.sourceType === 'channel' ? 'Canal' : 'Espelho';
+    const title = `[${sourcePrefix} · ${storesLabel}] ${opts.originalSnippet.slice(0, 65)}`;
+
+    const entry: WhatsappMirrorLogEntry = {
+      id: entryId,
+      sourceType: opts.sourceType || 'group',
+      sourceGroupJid: opts.sourceGroupJid,
+      sourceGroupName: opts.sourceGroupName,
+      targetGroupName,
+      originalSnippet: opts.originalSnippet.slice(0, 140),
+      convertedMessage: opts.convertedMessage,
+      convertedLinks: opts.convertedLinks,
+      hasImage: Boolean(opts.imageBuffer),
+      status: 'queued',
+      detail: `Na fila anti-banimento (${WHATSAPP_QUEUE_MIN_DELAY_SEC}s–${WHATSAPP_QUEUE_MAX_DELAY_SEC}s)`,
+      createdAt: new Date().toISOString(),
+    };
+
+    prependWhatsappMirrorLogEntry(entry);
+
+    if (!whatsappGroupQueueIds.has(entryId)) {
+      whatsappGroupQueueIds.add(entryId);
+      whatsappGroupQueue.push({
+        kind: 'mirror',
+        queueKey: entryId,
+        mirrorEntryId: entryId,
+        title,
+        message: opts.convertedMessage,
+        imageBuffer: opts.imageBuffer,
+        imageMimetype: opts.imageMimetype,
+      });
+      whatsappQueueStatus = {
+        ...whatsappQueueStatus,
+        pendingCount: whatsappGroupQueue.length,
+      };
+      broadcastWhatsappQueueStatus();
+      void runWhatsappGroupQueueWorker();
+    }
+
+    return entry;
+  }
+
+  function pruneMirrorDedupeMap(now: number) {
+    for (const [key, ts] of mirroredPromoDedupeMap.entries()) {
+      if (now - ts > MIRROR_DEDUPE_TTL_MS) {
+        mirroredPromoDedupeMap.delete(key);
+      }
+    }
+    while (mirroredPromoDedupeMap.size > 2000) {
+      const oldestKey = mirroredPromoDedupeMap.keys().next().value;
+      if (oldestKey === undefined) break;
+      mirroredPromoDedupeMap.delete(oldestKey);
+    }
+  }
+
+  async function processIncomingMirrorSource(opts: {
+    sourceType: 'group' | 'channel';
+    sourceJid: string;
+    sourceName: string;
+    messageId: string;
+    text: string;
+    hasImage: boolean;
+    downloadImage: () => Promise<{buffer: Buffer; mimetype: string} | null>;
+    onlyWithConvertedAffiliateLink: boolean;
+    replaceCompetitorInvites: boolean;
+    appendFooter: boolean;
+    preserveImage: boolean;
+  }): Promise<void> {
+    const now = Date.now();
+    pruneMirrorDedupeMap(now);
+
+    const msgDedupeKey = `msgid:${opts.sourceJid}:${opts.messageId}`;
+    if (mirroredPromoDedupeMap.has(msgDedupeKey)) return;
+    mirroredPromoDedupeMap.set(msgDedupeKey, now);
+
+    if (opts.onlyWithConvertedAffiliateLink && !/https?:\/\//i.test(opts.text)) {
+      return;
+    }
+
+    const conversion = await convertGroupPromoMessageWithAffiliates(opts.text, {
+      replaceCompetitorInvites: opts.replaceCompetitorInvites,
+      appendFooter: opts.appendFooter,
+      sourceName: opts.sourceName,
+    });
+
+    if (opts.onlyWithConvertedAffiliateLink && conversion.convertedLinks.length === 0) {
+      return;
+    }
+
+    const promoFingerprint =
+      conversion.convertedLinks.length > 0
+        ? `urls:${conversion.convertedLinks
+            .map((l) => l.resolvedUrl.toLowerCase())
+            .sort()
+            .join('|')}`
+        : `txt:${conversion.convertedMessage.slice(0, 120).toLowerCase()}`;
+    if (mirroredPromoDedupeMap.has(promoFingerprint)) {
+      return;
+    }
+    mirroredPromoDedupeMap.set(promoFingerprint, now);
+
+    let downloadedMedia: {buffer: Buffer; mimetype: string} | null = null;
+    if (opts.preserveImage !== false) {
+      if (opts.hasImage) {
+        downloadedMedia = await opts.downloadImage();
+      }
+      if (!downloadedMedia && conversion.convertedLinks.length > 0) {
+        downloadedMedia = await resolveFallbackProductImageForMirror(
+          conversion.convertedLinks,
+          conversion.convertedMessage,
+        );
+      }
+    }
+
+    const firstLine =
+      conversion.convertedMessage
+        .split('\n')
+        .map((l) => l.trim())
+        .find((l) => l.length > 3) || opts.text.trim();
+
+    enqueueMirroredPromoMessage({
+      sourceType: opts.sourceType,
+      sourceGroupJid: opts.sourceJid,
+      sourceGroupName: opts.sourceName,
+      originalSnippet: firstLine,
+      convertedMessage: conversion.convertedMessage,
+      convertedLinks: conversion.convertedLinks,
+      imageBuffer: downloadedMedia?.buffer || null,
+      imageMimetype: downloadedMedia?.mimetype || null,
+    });
+  }
+
+  async function handleIncomingGroupMessageForMirror(
+    msg: IncomingWhatsappGroupMessage,
+  ): Promise<void> {
+    const state = getState();
+    if (!state.botConfig.enabled || !isWithinBotSchedule(state.botConfig)) {
+      return;
+    }
+    const cfg = state.botConfig.whatsappGroupMirror || DEFAULT_WHATSAPP_GROUP_MIRROR_CONFIG;
+    if (!cfg.enabled || !Array.isArray(cfg.sourceGroups) || cfg.sourceGroups.length === 0) {
+      return;
+    }
+
+    const targetGroupJid = String(state.botConfig.whatsappGroupJid || '').trim();
+    if (targetGroupJid && msg.groupJid === targetGroupJid) return;
+
+    const sourceMatch = cfg.sourceGroups.find((g) => g.jid === msg.groupJid);
+    if (!sourceMatch) return;
+
+    await processIncomingMirrorSource({
+      sourceType: 'group',
+      sourceJid: sourceMatch.jid,
+      sourceName: sourceMatch.subject || sourceMatch.jid,
+      messageId: msg.messageId,
+      text: msg.text,
+      hasImage: msg.hasImage,
+      downloadImage: msg.downloadImage,
+      onlyWithConvertedAffiliateLink: cfg.onlyWithConvertedAffiliateLink,
+      replaceCompetitorInvites: cfg.replaceCompetitorInvites,
+      appendFooter: cfg.appendFooter,
+      preserveImage: cfg.preserveImage !== false,
+    });
+  }
+
+  async function handleIncomingChannelMessageForMirror(
+    msg: IncomingWhatsappChannelMessage,
+  ): Promise<void> {
+    const state = getState();
+    if (!state.botConfig.enabled || !isWithinBotSchedule(state.botConfig)) {
+      return;
+    }
+    const cfg = state.botConfig.whatsappChannelMirror || DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG;
+    if (!cfg.enabled || !Array.isArray(cfg.sourceChannels) || cfg.sourceChannels.length === 0) {
+      return;
+    }
+
+    const sourceMatch = cfg.sourceChannels.find((ch) => ch.jid === msg.channelJid);
+    if (!sourceMatch) return;
+
+    await processIncomingMirrorSource({
+      sourceType: 'channel',
+      sourceJid: sourceMatch.jid,
+      sourceName: sourceMatch.name || msg.channelName || sourceMatch.jid,
+      messageId: msg.messageId,
+      text: msg.text,
+      hasImage: msg.hasImage,
+      downloadImage: msg.downloadImage,
+      onlyWithConvertedAffiliateLink: cfg.onlyWithConvertedAffiliateLink,
+      replaceCompetitorInvites: cfg.replaceCompetitorInvites,
+      appendFooter: cfg.appendFooter,
+      preserveImage: cfg.preserveImage !== false,
+    });
+  }
+
+  async function buildGroupCouponsDigestMessage(
+    coupons: StoreCoupon[],
+    groupName: string,
+  ): Promise<string> {
+    const activeCoupons = coupons.filter((c) => c.active && c.code && c.code.trim().length >= 3);
+    const byStore = new Map<string, StoreCoupon[]>();
+    for (const coupon of activeCoupons) {
+      const list = byStore.get(coupon.storeId) || [];
+      list.push(coupon);
+      byStore.set(coupon.storeId, list);
+    }
+
+    const selected: StoreCoupon[] = [];
+    let round = 0;
+    while (selected.length < 8 && round < 5) {
+      let addedInRound = false;
+      for (const list of byStore.values()) {
+        if (selected.length >= 8) break;
+        if (list[round]) {
+          selected.push(list[round]);
+          addedInRound = true;
+        }
+      }
+      if (!addedInRound) break;
+      round += 1;
+    }
+
+    const lines: string[] = [
+      `🎟️ *CUPONS ATIVOS AGORA · ${groupName}*`,
+      `Seleção atualizada a cada 2h para economizar ainda mais:`,
+      '',
+    ];
+
+    for (const coupon of selected) {
+      let targetUrl = coupon.affiliateUrl;
+      if (
+        coupon.storeId === 'mercadolivre' &&
+        !isOfficialMlShortUrl(targetUrl) &&
+        isMlSessionConnected()
+      ) {
+        const cached = getCachedMlShortUrl(targetUrl);
+        if (cached) {
+          targetUrl = cached;
+        } else {
+          try {
+            const gen = await generateMlAffiliateLinkWithSession(targetUrl);
+            if (gen.ok && gen.shortUrl) targetUrl = gen.shortUrl;
+          } catch {
+            // Keep existing coupon link
+          }
+        }
+      }
+
+      lines.push(`🏷️ *${coupon.storeName}* — ${coupon.discountLabel}`);
+      lines.push(`• Cupom: *${coupon.code}*`);
+      if (coupon.minPurchaseLabel) {
+        lines.push(`• Regra: ${coupon.minPurchaseLabel}`);
+      }
+      lines.push(`🔗 ${targetUrl}`);
+      lines.push('');
+    }
+
+    lines.push(`⚡ _Mega Achados 027 · Envio automático de cupons (a cada 2h)_`);
+    return lines.join('\n').trim();
+  }
+
+  async function forwardCouponsToWhatsappGroup(options?: {
+    force?: boolean;
+  }): Promise<{ok: boolean; detail: string; couponsCount: number}> {
+    const state = getState();
+    if (isSendingCouponGroupDigest) {
+      return {ok: false, detail: 'Envio de cupons já está em andamento.', couponsCount: 0};
+    }
+    if (!options?.force && state.botConfig.autoForwardCouponsToGroup === false) {
+      return {ok: false, detail: 'Envio automático de cupons está desativado.', couponsCount: 0};
+    }
+
+    const groupName = (state.botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027').trim();
+    const groupJid = String(state.botConfig.whatsappGroupJid || '').trim();
+    const groupInviteUrl = String(state.botConfig.whatsappGroupInviteUrl || '').trim();
+    const senderPhone = String(state.botConfig.whatsappPhone || '').trim();
+    const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
+    const hasDirectQrReady = canAutoHealWhatsappDirect() && Boolean(groupJid);
+
+    if (!hasDirectQrReady && !parsedWebhook) {
+      return {
+        ok: false,
+        detail:
+          'Conecte o WhatsApp via QR Code e selecione um Grupo (ou configure um Webhook) para enviar cupons.',
+        couponsCount: 0,
+      };
+    }
+
+    isSendingCouponGroupDigest = true;
+    try {
+      const activeCoupons = state.coupons.filter((c) => c.active);
+      if (activeCoupons.length === 0) {
+        await refreshStoreCoupons();
+      }
+      const finalCoupons = getState().coupons.filter((c) => c.active);
+      if (finalCoupons.length === 0) {
+        return {ok: false, detail: 'Nenhum cupom ativo encontrado no momento.', couponsCount: 0};
+      }
+
+      const baseMessage = await buildGroupCouponsDigestMessage(finalCoupons, groupName);
+      const {message, periodKeyToCommit} = applyFirstPeriodGreeting(baseMessage);
+      let sentOk = false;
+      let detail = '';
+
+      if (hasDirectQrReady) {
+        const directRes = await sendWhatsappDirectToGroup(groupJid, message);
+        sentOk = directRes.ok;
+        detail = directRes.detail;
+      }
+
+      if (!sentOk && parsedWebhook) {
+        try {
+          const resp = await fetch(parsedWebhook.toString(), {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            signal: AbortSignal.timeout(8000),
+            body: JSON.stringify({
+              event: 'megaachados027.group_coupons_digest',
+              targetType: 'group',
+              senderPhone,
+              groupName,
+              groupJid,
+              groupInviteUrl,
+              couponsCount: finalCoupons.length,
+              message,
+              timestamp: new Date().toISOString(),
+            }),
+          });
+          sentOk = resp.ok;
+          detail = resp.ok
+            ? `Cupons enviados via Webhook (HTTP ${resp.status})`
+            : `Webhook retornou HTTP ${resp.status}`;
+        } catch (err) {
+          detail = err instanceof Error ? `Erro no Webhook: ${err.message}` : 'Erro no Webhook';
+        }
+      }
+
+      const nowMs = Date.now();
+      const latestState = getState();
+      const intervalHours = Math.max(1, Number(latestState.botConfig.couponGroupIntervalHours) || 2);
+      if (sentOk) {
+        commitPeriodGreetingSent(periodKeyToCommit);
+        latestState.botConfig = {
+          ...latestState.botConfig,
+          lastCouponGroupSentAt: new Date(nowMs).toISOString(),
+          nextCouponGroupSendAt: new Date(nowMs + intervalHours * 60 * 60 * 1000).toISOString(),
+        };
+        const entry: GroupForwardEntry = {
+          id: `grp-coupons-${nowMs}`,
+          dealId: `coupons-${nowMs}`,
+          productName: `Resumo de Cupons Ativos (${Math.min(8, finalCoupons.length)} cupons)`,
+          storeName: 'Cupons das Lojas',
+          price: 0,
+          referencePrice: 0,
+          discountPercent: 0,
+          affiliateUrl: groupInviteUrl || 'https://megaachados027.app',
+          groupName,
+          message,
+          status: 'webhook_sent',
+          createdAt: new Date(nowMs).toISOString(),
+          lastAttemptDetail: detail,
+        };
+        const currentLog = Array.isArray(latestState.groupForwardLog)
+          ? latestState.groupForwardLog
+          : [];
+        latestState.groupForwardLog = [entry, ...currentLog].slice(0, 60);
+        saveState(latestState);
+        broadcast('botConfig:synced', latestState.botConfig);
+        broadcast('groupForwardLog:synced', latestState.groupForwardLog);
+      }
+
+      return {
+        ok: sentOk,
+        detail:
+          detail || (sentOk ? 'Cupons enviados no grupo!' : 'Falha ao enviar cupons no grupo.'),
+        couponsCount: Math.min(8, finalCoupons.length),
+      };
+    } finally {
+      isSendingCouponGroupDigest = false;
+    }
+  }
+
+  return {
+    getWhatsappQueueStatus,
+    broadcastWhatsappQueueStatus,
+    getQueueRuntimeMeta,
+    enqueueDealIfAbsent,
+    dispatchSingleDealToWhatsappGroup,
+    requeuePendingGroupDealsOnReady,
+    runWhatsappGroupQueueWorker,
+    tickWhatsappQueue,
+    forwardDealsToWhatsappGroup,
+    convertSinglePromoUrlToUserAffiliate,
+    convertGroupPromoMessageWithAffiliates,
+    resolveFallbackProductImageForMirror,
+    updateWhatsappMirrorLogEntry,
+    prependWhatsappMirrorLogEntry,
+    upgradeMlUrlsInTextToOfficialShortlinks,
+    dispatchMirroredPromoToWhatsappGroup,
+    enqueueMirroredPromoMessage,
+    handleIncomingGroupMessageForMirror,
+    handleIncomingChannelMessageForMirror,
+    buildGroupCouponsDigestMessage,
+    forwardCouponsToWhatsappGroup,
+    isSendingCouponGroupDigest: () => isSendingCouponGroupDigest,
+  };
+}
+
+export type WhatsappDispatchEngine = ReturnType<typeof createWhatsappDispatchEngine>;
