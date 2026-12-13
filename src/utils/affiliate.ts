@@ -254,8 +254,11 @@ export function buildAffiliateUrl(rawUrl: string, store?: StoreConfig | null): s
       return parsed.toString();
     }
 
-    const isShopee = store.id === 'shopee' || host.includes('shopee.');
+    const isShopee = store.id === 'shopee' || host.includes('shopee.') || host === 'shp.ee' || host === 'shope.ee';
     if (isShopee) {
+      if (host === 's.shopee.com.br' || host === 'shp.ee' || host === 'shope.ee') {
+        return parsed.toString();
+      }
       // Canonicalize Shopee /universal-link/ and /opaanlp/ product links & wipe dirty competitor tracking params
       const opaanlpMatch = parsed.pathname.match(/\/opaanlp\/(\d+)\/(\d+)/i);
       const prodMatch = parsed.pathname.match(/\/(?:universal-link\/)?product\/(\d+)\/(\d+)/i);

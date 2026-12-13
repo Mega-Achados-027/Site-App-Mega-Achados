@@ -533,34 +533,50 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
     }
   };
 
+  const cleanTelegramInput = (raw: string) =>
+    raw.replace(/[\u200B-\u200D\uFEFF\r\n\t]/g, '').trim();
+
   const handleSaveTelegramGroup = async (clearToken = false) => {
     setSavingTgGroup(true);
     setTgGroupFeedback(null);
     try {
       const headers = await getAdminAuthHeaders();
+      const cleanedToken = cleanTelegramInput(tgBotTokenInput);
+      const cleanedChatId = cleanTelegramInput(tgChatId);
+      const cleanedGroupName = tgGroupName.trim();
       const payload: Record<string, unknown> = {
         telegramGroupEnabled: tgGroupEnabled,
-        telegramChatId: tgChatId.trim(),
-        telegramGroupName: tgGroupName.trim(),
+        telegramChatId: cleanedChatId,
+        telegramGroupName: cleanedGroupName,
       };
       if (clearToken) {
         payload.clearTelegramBotToken = true;
-      } else if (tgBotTokenInput.trim()) {
-        payload.telegramBotToken = tgBotTokenInput.trim();
+      } else if (cleanedToken) {
+        payload.telegramBotToken = cleanedToken;
       }
       const resp = await fetch('/api/bot/config', {
         method: 'PATCH',
         headers: {'Content-Type': 'application/json', ...headers},
         body: JSON.stringify(payload),
       });
-      const data = (await resp.json().catch(() => ({}))) as {error?: string};
+      const rawText = await resp.text();
+      let data: {error?: string} = {};
+      try {
+        data = rawText ? (JSON.parse(rawText) as {error?: string}) : {};
+      } catch {
+        data = {};
+      }
       if (!resp.ok) {
         setTgGroupFeedback({
           ok: false,
-          text: data.error || 'Não foi possível salvar a configuração do Telegram.',
+          text:
+            data.error ||
+            `Não foi possível salvar a configuração do Telegram (HTTP ${resp.status}).`,
         });
         return;
       }
+      setTgChatId(cleanedChatId);
+      setTgGroupName(cleanedGroupName);
       setTgBotTokenInput('');
       setTgGroupFeedback({
         ok: true,
@@ -568,10 +584,13 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
           ? 'Token do bot do Telegram removido com segurança.'
           : 'Configuração do grupo/canal do Telegram salva com sucesso!',
       });
-    } catch {
+    } catch (err) {
       setTgGroupFeedback({
         ok: false,
-        text: 'Erro de conexão ao salvar o grupo do Telegram.',
+        text:
+          err instanceof Error
+            ? `Erro de conexão ao salvar o Telegram: ${err.message}`
+            : 'Erro de conexão ao salvar o grupo do Telegram.',
       });
     } finally {
       setSavingTgGroup(false);
@@ -579,6 +598,18 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   };
 
   const handleTestTelegramGroup = async () => {
+    const cleanedToken = cleanTelegramInput(tgBotTokenInput);
+    const cleanedChatId = cleanTelegramInput(tgChatId);
+    const cleanedGroupName = tgGroupName.trim();
+
+    if (!cleanedToken && !botConfig.telegramBotTokenConfigured) {
+      setTgGroupFeedback({
+        ok: false,
+        text: 'Token não informado. Cole o token do @BotFather no campo acima ou salve um token primeiro.',
+      });
+      return;
+    }
+
     setTestingTgGroup(true);
     setTgGroupFeedback(null);
     try {
@@ -587,27 +618,49 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
         method: 'POST',
         headers: {'Content-Type': 'application/json', ...headers},
         body: JSON.stringify({
-          botToken: tgBotTokenInput.trim() || undefined,
-          chatId: tgChatId.trim() || undefined,
-          groupName: tgGroupName.trim() || undefined,
+          botToken: cleanedToken || undefined,
+          chatId: cleanedChatId || undefined,
+          groupName: cleanedGroupName || undefined,
         }),
       });
-      const data = (await resp.json().catch(() => ({}))) as {
+      const rawText = await resp.text();
+      let data: {
         ok?: boolean;
+        errorCode?: number;
+        description?: string;
         detail?: string;
         error?: string;
-      };
+      } = {};
+      try {
+        data = rawText ? (JSON.parse(rawText) as typeof data) : {};
+      } catch {
+        data = {};
+      }
+
+      const apiErrorText =
+        data.detail ||
+        (data.errorCode !== undefined && data.description
+          ? `Erro da API do Telegram (${data.errorCode}): ${data.description}`
+          : data.error) ||
+        (!resp.ok
+          ? `Servidor retornou HTTP ${resp.status}${rawText ? `: ${rawText.slice(0, 160)}` : ''}`
+          : '');
+
       setTgGroupFeedback({
         ok: Boolean(resp.ok && data.ok),
         text:
-          data.detail ||
-          data.error ||
-          (resp.ok ? 'Mensagem de teste enviada no Telegram!' : 'Falha ao enviar teste no Telegram.'),
+          apiErrorText ||
+          (resp.ok && data.ok
+            ? 'Mensagem de teste enviada no Telegram!'
+            : `Falha ao enviar teste no Telegram (HTTP ${resp.status}).`),
       });
-    } catch {
+    } catch (err) {
       setTgGroupFeedback({
         ok: false,
-        text: 'Erro de conexão ao testar envio no Telegram.',
+        text:
+          err instanceof Error
+            ? `Erro de rede ao testar envio no Telegram: ${err.message}`
+            : 'Erro de conexão ao testar envio no Telegram.',
       });
     } finally {
       setTestingTgGroup(false);
@@ -2035,8 +2088,13 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
           <div>
             <div className="flex items-center justify-between gap-2 mb-1">
-              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                Token do Bot (@BotFather)
+              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-1.5">
+                <span>Token do Bot (@BotFather)</span>
+                {botConfig.telegramBotTokenConfigured && (
+                  <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                    ✓ preenchido
+                  </span>
+                )}
               </label>
               {botConfig.telegramBotTokenConfigured && (
                 <button
@@ -2056,14 +2114,14 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
               onChange={(e) => setTgBotTokenInput(e.target.value)}
               placeholder={
                 botConfig.telegramBotTokenConfigured
-                  ? 'Token salvo no servidor (preencha para trocar)'
+                  ? '••••••• (preenchido — deixe em branco para manter)'
                   : '123456789:AAH...'
               }
               className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs font-mono text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
             />
             {botConfig.telegramBotTokenConfigured && (
               <p className="mt-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-                Token salvo com segurança no servidor.
+                ✓ preenchido — deixe em branco para manter o token salvo no servidor.
               </p>
             )}
           </div>
@@ -2076,7 +2134,7 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
               type="text"
               value={tgChatId}
               onChange={(e) => setTgChatId(e.target.value)}
-              placeholder="Ex: -1001234567890 ou @megaachados027"
+              placeholder="Ex: -1004466946331 ou @megaachados027"
               className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs font-mono text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
             />
           </div>
@@ -2103,15 +2161,16 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
         </div>
 
         {tgGroupFeedback && (
-          <p
-            className={`text-xs font-medium ${
+          <div
+            role="status"
+            className={`rounded-xl border px-3 py-2 text-xs font-medium break-words ${
               tgGroupFeedback.ok
-                ? 'text-emerald-700 dark:text-emerald-400'
-                : 'text-red-600 dark:text-red-400'
+                ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
+                : 'border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300'
             }`}
           >
             {tgGroupFeedback.text}
-          </p>
+          </div>
         )}
       </section>
 

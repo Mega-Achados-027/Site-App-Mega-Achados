@@ -4,7 +4,7 @@
 1. **Default Deny**: Every unmatched path is denied (`allow read, write: if false`).
 2. **Admin Privilege Isolation**:
    - No client can self-assign `role: 'admin'` on `/users/{userId}`.
-   - Only the verified bootstrapped admin (`HeitorModder_YT@hotmail.com` with `email_verified == true`) or an existing admin listed in `/admins/{uid}` can create/read/delete `/admins/{uid}` documents or modify another user's `role`.
+   - Only verified bootstrapped admins (`HeitorModder_YT@hotmail.com` or `paulogabrielcm26@gmail.com`, both requiring `email_verified == true`) or an existing admin listed in `/admins/{uid}` can create/read/delete `/admins/{uid}` documents or modify another user's `role`.
 3. **PII Isolation (Split Collection)**:
    - Emails and avatar URLs live exclusively in `/users/{userId}/private/info` and are strictly readable/writable only by `isOwner(userId)` or `isAdmin()`.
    - `/users/{userId}` itself is strictly restricted to `isOwner(userId)` or `isAdmin()` (no blanket `isSignedIn()` read or list).

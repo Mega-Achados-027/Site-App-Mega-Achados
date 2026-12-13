@@ -86,6 +86,12 @@ import {
   type PechinchouPromoEntry,
   type StoreLivePriceCandidate,
 } from './storeScrapers.ts';
+import {fetchLiveMagaluDeals, fetchLiveMagaluSearchOffer} from './magaluPlaywrightScraper.ts';
+import {
+  fetchLiveShopeeDeals,
+  fetchLiveShopeeSearchOffer,
+  isOfficialShopeeAffiliateUrl,
+} from './shopeeOpenApi.ts';
 import {stripHtmlTags} from './textJsonUtils.ts';
 import {fetchSafeWhatsappImage} from './whatsappDirect.ts';
 
@@ -525,14 +531,18 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
       const store = storeMap.get(deal.storeId);
       if (!store) continue;
 
+      const isDirectLiveShopeeOrMagalu =
+        deal.id.startsWith('deal-live-shopee-') || deal.id.startsWith('deal-live-magalu-');
       const immediate = canonicalizeDirectStoreProductUrl(deal.rawUrl, store, deal.productName);
       if (immediate && !isFakeProductUrl(immediate)) {
-        const exists = await verifyDealProductExistsOnStore({
-          rawUrl: immediate,
-          storeId: store.id,
-          productName: deal.productName,
-        });
-        if (!exists) continue;
+        if (!isDirectLiveShopeeOrMagalu) {
+          const exists = await verifyDealProductExistsOnStore({
+            rawUrl: immediate,
+            storeId: store.id,
+            productName: deal.productName,
+          });
+          if (!exists) continue;
+        }
 
         let effectiveImage = deal.imageUrl;
         if (!effectiveImage || /61wP6R8e5UL|61\+1wW4yB4L|61I0sB7vHFL/i.test(effectiveImage)) {
@@ -544,7 +554,10 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
           if (resolvedImg) effectiveImage = resolvedImg.imageUrl;
         }
 
-        let affUrl = buildAffiliateUrl(immediate, store);
+        let affUrl =
+          store.id === 'shopee' && isOfficialShopeeAffiliateUrl(deal.affiliateUrl)
+            ? deal.affiliateUrl
+            : buildAffiliateUrl(immediate, store);
         if (store.id === 'mercadolivre' && isMlSessionConnected() && !isOfficialMlShortUrl(affUrl)) {
           const mlGen = await generateMlAffiliateLinkWithSession(immediate);
           if (mlGen.ok && mlGen.shortUrl) affUrl = mlGen.shortUrl;
@@ -755,6 +768,15 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
     const historySet = getPublishedHistorySet();
     const amazonStore = activeStores.find((s) => s.domain.toLowerCase().includes('amazon.'));
     const kabumStore = activeStores.find((s) => s.domain.toLowerCase().includes('kabum.'));
+    const shopeeStore = activeStores.find(
+      (s) => s.id === 'shopee' || s.domain.toLowerCase().includes('shopee.'),
+    );
+    const magaluStore = activeStores.find(
+      (s) =>
+        s.id === 'magalu' ||
+        s.domain.toLowerCase().includes('magazineluiza.') ||
+        s.domain.toLowerCase().includes('magalu.'),
+    );
 
     const seenFinal = new Set<string>();
     const seenBatchFp = new Set<string>();
@@ -830,65 +852,93 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
       const shouldIncludeMonsterDeals =
         isExplicitMonsterQuery || (passIndex === 0 && !qRaw && (!cat || cat === 'all'));
 
-      const [promobitBatches, liveMlRaw, liveAmazonRaw, liveKabumRaw, liveMonsterDeals] =
-        await Promise.all([
-          Promise.all(
-            selectedRoutes.map((route) =>
-              fetchPromobitPageCouponOffers({
-                routePath: route.path,
-                fallbackCategory: route.category,
-                activeStores,
-                nowIso,
-                expiresIso,
-              }),
-            ),
+      const [
+        promobitBatches,
+        liveMlRaw,
+        liveAmazonRaw,
+        liveKabumRaw,
+        liveShopeeRaw,
+        liveMagaluRaw,
+        liveMonsterDeals,
+      ] = await Promise.all([
+        Promise.all(
+          selectedRoutes.map((route) =>
+            fetchPromobitPageCouponOffers({
+              routePath: route.path,
+              fallbackCategory: route.category,
+              activeStores,
+              nowIso,
+              expiresIso,
+            }),
           ),
-          mlStore && passIndex === 0
-            ? fetchLivePechinchouMercadoLivreDeals({
-                store: mlStore,
-                query: qRaw || undefined,
-                fallbackCategory: effectiveFallbackCategory,
-                nowIso,
-                expiresIso,
-              })
-            : Promise.resolve([]),
-          amazonStore
-            ? fetchLiveAmazonDeals({
-                query: effectiveSearchTerm,
-                fallbackCategory: effectiveFallbackCategory,
-                store: amazonStore,
-                nowIso,
-                expiresIso,
-              })
-            : Promise.resolve([]),
-          kabumStore
-            ? fetchLiveKabumDeals({
-                query: qRaw || (cat && cat !== 'all' ? effectiveSearchTerm : rotatingTopic.query),
-                pageNumber: qRaw ? 1 : rotatingKabumPage,
-                store: kabumStore,
-                nowIso,
-                expiresIso,
-              })
-            : Promise.resolve([]),
-          shouldIncludeMonsterDeals
-            ? fetchLiveMonsterEnergyDealsForAmazonAndShopee({
-                activeStores,
-                existingDeals: state.announcedDeals,
-                liveCoupons: state.coupons,
-                deadCouponKeys,
-                query: qRaw || undefined,
-                maxResults: isExplicitMonsterQuery ? 8 : 2,
-                nowIso,
-                expiresIso,
-              })
-            : Promise.resolve([]),
-        ]);
+        ),
+        mlStore && passIndex === 0
+          ? fetchLivePechinchouMercadoLivreDeals({
+              store: mlStore,
+              query: qRaw || undefined,
+              fallbackCategory: effectiveFallbackCategory,
+              nowIso,
+              expiresIso,
+            })
+          : Promise.resolve([]),
+        amazonStore
+          ? fetchLiveAmazonDeals({
+              query: effectiveSearchTerm,
+              fallbackCategory: effectiveFallbackCategory,
+              store: amazonStore,
+              nowIso,
+              expiresIso,
+            })
+          : Promise.resolve([]),
+        kabumStore
+          ? fetchLiveKabumDeals({
+              query: qRaw || (cat && cat !== 'all' ? effectiveSearchTerm : rotatingTopic.query),
+              pageNumber: qRaw ? 1 : rotatingKabumPage,
+              store: kabumStore,
+              nowIso,
+              expiresIso,
+            })
+          : Promise.resolve([]),
+        shopeeStore
+          ? fetchLiveShopeeDeals({
+              query: qRaw || (passIndex === 0 && (!cat || cat === 'all') ? undefined : effectiveSearchTerm),
+              fallbackCategory: effectiveFallbackCategory,
+              store: shopeeStore,
+              limit: 20,
+              nowIso,
+              expiresIso,
+            })
+          : Promise.resolve([]),
+        magaluStore && passIndex === 0
+          ? fetchLiveMagaluDeals({
+              query: effectiveSearchTerm,
+              fallbackCategory: effectiveFallbackCategory,
+              store: magaluStore,
+              nowIso,
+              expiresIso,
+            })
+          : Promise.resolve([]),
+        shouldIncludeMonsterDeals
+          ? fetchLiveMonsterEnergyDealsForAmazonAndShopee({
+              activeStores,
+              existingDeals: state.announcedDeals,
+              liveCoupons: state.coupons,
+              deadCouponKeys,
+              query: qRaw || undefined,
+              maxResults: isExplicitMonsterQuery ? 8 : 2,
+              nowIso,
+              expiresIso,
+            })
+          : Promise.resolve([]),
+      ]);
 
       checkedCount +=
         promobitBatches.reduce((sum, b) => sum + b.length, 0) +
         liveMlRaw.length +
         liveAmazonRaw.length +
         liveKabumRaw.length +
+        liveShopeeRaw.length +
+        liveMagaluRaw.length +
         liveMonsterDeals.length;
 
       const seenPromoIds = new Set<string>();
@@ -956,17 +1006,51 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
             )
           : liveKabumRaw;
 
+      const filteredShopeeRaw =
+        qTokens.length > 0
+          ? liveShopeeRaw.filter(
+              (d) =>
+                evaluateSearchQueryMatch(
+                  qRaw,
+                  {title: d.productName, brand: d.brand, category: d.category},
+                  0.65,
+                ).matches,
+            )
+          : liveShopeeRaw;
+      const filteredMagaluRaw =
+        qTokens.length > 0
+          ? liveMagaluRaw.filter(
+              (d) =>
+                evaluateSearchQueryMatch(
+                  qRaw,
+                  {title: d.productName, brand: d.brand, category: d.category},
+                  0.65,
+                ).matches,
+            )
+          : liveMagaluRaw;
+
       const liveAmazon = filteredAmazonRaw.map((d) =>
         attachEligibleLiveCouponToDeal(d, state.coupons),
       );
       const liveKabum = filteredKabumRaw.map((d) =>
         attachEligibleLiveCouponToDeal(d, state.coupons),
       );
+      const liveShopee = filteredShopeeRaw.map((d) =>
+        attachEligibleLiveCouponToDeal(d, state.coupons),
+      );
+      const liveMagalu = filteredMagaluRaw.map((d) =>
+        attachEligibleLiveCouponToDeal(d, state.coupons),
+      );
 
       const retailBestDeals: AnnouncedDeal[] = [];
-      const maxRetail = Math.max(liveAmazon.length, liveKabum.length);
+      const maxRetail = Math.max(
+        liveAmazon.length,
+        liveKabum.length,
+        liveShopee.length,
+        liveMagalu.length,
+      );
       for (let i = 0; i < maxRetail; i++) {
-        for (const candidate of [liveAmazon[i], liveKabum[i]]) {
+        for (const candidate of [liveShopee[i], liveMagalu[i], liveAmazon[i], liveKabum[i]]) {
           if (!candidate) continue;
           const adjusted =
             cat && cat !== 'all' && candidate.category !== cat
@@ -975,7 +1059,6 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
           retailBestDeals.push(adjusted);
         }
       }
-      retailBestDeals.sort((a, b) => b.announcedDiscountPercent - a.announcedDiscountPercent);
 
       if (isExplicitMonsterQuery && liveMonsterDeals.length > 0) {
         pushUnique(liveMonsterDeals, 10);
@@ -991,8 +1074,13 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
       if (!isExplicitMonsterQuery && liveMonsterDeals.length > 0) {
         pushUnique(liveMonsterDeals.slice(0, 2), 10);
       }
-      pushUnique(resolvedPromobit, 10);
-      pushUnique(retailBestDeals, 12);
+      const discoveryInterleaved: AnnouncedDeal[] = [];
+      const maxMix = Math.max(retailBestDeals.length, resolvedPromobit.length);
+      for (let i = 0; i < maxMix; i++) {
+        if (retailBestDeals[i]) discoveryInterleaved.push(retailBestDeals[i]);
+        if (resolvedPromobit[i]) discoveryInterleaved.push(resolvedPromobit[i]);
+      }
+      pushUnique(discoveryInterleaved, 12);
     };
 
     await runDiscoveryPass(0);
@@ -1074,6 +1162,15 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
       const historySet = getPublishedHistorySet();
       const amazonStore = activeStores.find((s) => s.domain.toLowerCase().includes('amazon.'));
       const kabumStore = activeStores.find((s) => s.domain.toLowerCase().includes('kabum.'));
+      const shopeeStore = activeStores.find(
+        (s) => s.id === 'shopee' || s.domain.toLowerCase().includes('shopee.'),
+      );
+      const magaluStore = activeStores.find(
+        (s) =>
+          s.id === 'magalu' ||
+          s.domain.toLowerCase().includes('magazineluiza.') ||
+          s.domain.toLowerCase().includes('magalu.'),
+      );
 
       const dropSize = state.announcedDeals.length < 6 ? 8 : 4;
       const freshCandidates: AnnouncedDeal[] = [];
@@ -1115,57 +1212,83 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
           selectedRoutes.unshift(mlRoute);
         }
 
-        const [promobitBatches, liveMlRaw, liveAmazonRaw, liveKabumRaw, liveMonsterDeals] =
-          await Promise.all([
-            Promise.all(
-              selectedRoutes.map((route) =>
-                fetchPromobitPageCouponOffers({
-                  routePath: route.path,
-                  fallbackCategory: route.category,
-                  activeStores,
-                  nowIso,
-                  expiresIso,
-                }),
-              ),
+        const [
+          promobitBatches,
+          liveMlRaw,
+          liveAmazonRaw,
+          liveKabumRaw,
+          liveShopeeRaw,
+          liveMagaluRaw,
+          liveMonsterDeals,
+        ] = await Promise.all([
+          Promise.all(
+            selectedRoutes.map((route) =>
+              fetchPromobitPageCouponOffers({
+                routePath: route.path,
+                fallbackCategory: route.category,
+                activeStores,
+                nowIso,
+                expiresIso,
+              }),
             ),
-            pass === 0 && mlStore
-              ? fetchLivePechinchouMercadoLivreDeals({
-                  store: mlStore,
-                  fallbackCategory: rotatingTopic.category,
-                  nowIso,
-                  expiresIso,
-                })
-              : Promise.resolve([]),
-            amazonStore
-              ? fetchLiveAmazonDeals({
-                  query: rotatingTopic.query,
-                  fallbackCategory: rotatingTopic.category,
-                  store: amazonStore,
-                  nowIso,
-                  expiresIso,
-                })
-              : Promise.resolve([]),
-            kabumStore
-              ? fetchLiveKabumDeals({
-                  query: pass === 0 ? undefined : rotatingTopic.query,
-                  pageNumber: rotatingKabumPage,
-                  store: kabumStore,
-                  nowIso,
-                  expiresIso,
-                })
-              : Promise.resolve([]),
-            pass === 0
-              ? fetchLiveMonsterEnergyDealsForAmazonAndShopee({
-                  activeStores,
-                  existingDeals: state.announcedDeals,
-                  liveCoupons: state.coupons,
-                  deadCouponKeys,
-                  maxResults: 2,
-                  nowIso,
-                  expiresIso,
-                })
-              : Promise.resolve([]),
-          ]);
+          ),
+          pass === 0 && mlStore
+            ? fetchLivePechinchouMercadoLivreDeals({
+                store: mlStore,
+                fallbackCategory: rotatingTopic.category,
+                nowIso,
+                expiresIso,
+              })
+            : Promise.resolve([]),
+          amazonStore
+            ? fetchLiveAmazonDeals({
+                query: rotatingTopic.query,
+                fallbackCategory: rotatingTopic.category,
+                store: amazonStore,
+                nowIso,
+                expiresIso,
+              })
+            : Promise.resolve([]),
+          kabumStore
+            ? fetchLiveKabumDeals({
+                query: pass === 0 ? undefined : rotatingTopic.query,
+                pageNumber: rotatingKabumPage,
+                store: kabumStore,
+                nowIso,
+                expiresIso,
+              })
+            : Promise.resolve([]),
+          shopeeStore
+            ? fetchLiveShopeeDeals({
+                query: pass === 0 ? undefined : rotatingTopic.query,
+                fallbackCategory: rotatingTopic.category,
+                store: shopeeStore,
+                limit: 20,
+                nowIso,
+                expiresIso,
+              })
+            : Promise.resolve([]),
+          magaluStore && pass === 0
+            ? fetchLiveMagaluDeals({
+                query: rotatingTopic.query,
+                fallbackCategory: rotatingTopic.category,
+                store: magaluStore,
+                nowIso,
+                expiresIso,
+              })
+            : Promise.resolve([]),
+          pass === 0
+            ? fetchLiveMonsterEnergyDealsForAmazonAndShopee({
+                activeStores,
+                existingDeals: state.announcedDeals,
+                liveCoupons: state.coupons,
+                deadCouponKeys,
+                maxResults: 2,
+                nowIso,
+                expiresIso,
+              })
+            : Promise.resolve([]),
+        ]);
 
         if (liveMonsterDeals.length > 0) {
           collectNeverRepeated(liveMonsterDeals);
@@ -1187,17 +1310,44 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
           if (aDirectMl !== bDirectMl) return bDirectMl - aDirectMl;
           return b.announcedDiscountPercent - a.announcedDiscountPercent;
         });
-        collectNeverRepeated(promoFlat);
         const amazonDeals = liveAmazonRaw.map((d) =>
           attachEligibleLiveCouponToDeal(d, state.coupons),
         );
         const kabumDeals = liveKabumRaw.map((d) =>
           attachEligibleLiveCouponToDeal(d, state.coupons),
         );
-        collectNeverRepeated(amazonDeals);
-        collectNeverRepeated(kabumDeals);
+        const shopeeDeals = liveShopeeRaw.map((d) =>
+          attachEligibleLiveCouponToDeal(d, state.coupons),
+        );
+        const magaluDeals = liveMagaluRaw.map((d) =>
+          attachEligibleLiveCouponToDeal(d, state.coupons),
+        );
 
-        for (const d of [...liveMonsterDeals, ...amazonDeals, ...kabumDeals]) {
+        // Interleave Shopee, Magalu, Promobit/ML, Amazon, and KaBuM so all active stores get fair representation
+        const interleaved: AnnouncedDeal[] = [];
+        const maxLen = Math.max(
+          shopeeDeals.length,
+          magaluDeals.length,
+          promoFlat.length,
+          amazonDeals.length,
+          kabumDeals.length,
+        );
+        for (let i = 0; i < maxLen; i++) {
+          if (shopeeDeals[i]) interleaved.push(shopeeDeals[i]);
+          if (magaluDeals[i]) interleaved.push(magaluDeals[i]);
+          if (promoFlat[i]) interleaved.push(promoFlat[i]);
+          if (amazonDeals[i]) interleaved.push(amazonDeals[i]);
+          if (kabumDeals[i]) interleaved.push(kabumDeals[i]);
+        }
+        collectNeverRepeated(interleaved);
+
+        for (const d of [
+          ...liveMonsterDeals,
+          ...shopeeDeals,
+          ...magaluDeals,
+          ...amazonDeals,
+          ...kabumDeals,
+        ]) {
           if (!isStoreSearchUrl(d.rawUrl) && !isProductAlreadyPublished(d, historySet)) {
             directOnlyFallback.push(d);
           }
@@ -1413,6 +1563,15 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
     const mlStore = activeStores.find(
       (s) => s.id === 'mercadolivre' || s.domain.toLowerCase().includes('mercadolivre.'),
     );
+    const shopeeStore = activeStores.find(
+      (s) => s.id === 'shopee' || s.domain.toLowerCase().includes('shopee.'),
+    );
+    const magaluStore = activeStores.find(
+      (s) =>
+        s.id === 'magalu' ||
+        s.domain.toLowerCase().includes('magazineluiza.') ||
+        s.domain.toLowerCase().includes('magalu.'),
+    );
 
     const dynamicSlug = qTokens[0] || '';
     const matchedRoutes = PROMOBIT_COUPON_ROUTES.filter((r) =>
@@ -1424,11 +1583,21 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
     }
     promobitRoutePaths.add('/');
 
-    const [buscapeRes, kabumOffer, amazonOffer, mlOffer, promobitBatches] = await Promise.all([
+    const [
+      buscapeRes,
+      kabumOffer,
+      amazonOffer,
+      mlOffer,
+      shopeeOffer,
+      magaluOffer,
+      promobitBatches,
+    ] = await Promise.all([
       fetchBuscapeCrossStoreOffers(query, activeStores),
       kabumStore ? fetchLiveKabumSearchOffer(query, kabumStore) : Promise.resolve(null),
       amazonStore ? fetchLiveAmazonSearchOffer(query, amazonStore) : Promise.resolve(null),
       mlStore ? fetchLiveMercadoLivreSearchOffer(query, mlStore) : Promise.resolve(null),
+      shopeeStore ? fetchLiveShopeeSearchOffer(query, shopeeStore) : Promise.resolve(null),
+      magaluStore ? fetchLiveMagaluSearchOffer(query, magaluStore) : Promise.resolve(null),
       Promise.all(
         Array.from(promobitRoutePaths)
           .slice(0, 3)
@@ -1492,6 +1661,40 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
         if (mlOffer.imageUrl) existingMl.imageUrl = mlOffer.imageUrl;
       }
       if (!sharedImageUrl && mlOffer.imageUrl) sharedImageUrl = mlOffer.imageUrl;
+    }
+
+    if (
+      shopeeOffer &&
+      (buscapeMedianPrice === 0 || shopeeOffer.price >= buscapeMedianPrice * 0.35)
+    ) {
+      const existingShopee = candidatesByStore.get(shopeeOffer.storeId);
+      if (
+        !existingShopee ||
+        shopeeOffer.price <= existingShopee.price * 1.15 ||
+        isStoreSearchUrl(existingShopee.rawUrl)
+      ) {
+        candidatesByStore.set(shopeeOffer.storeId, shopeeOffer);
+      }
+      if (!sharedImageUrl && shopeeOffer.imageUrl) sharedImageUrl = shopeeOffer.imageUrl;
+    }
+
+    if (
+      magaluOffer &&
+      (buscapeMedianPrice === 0 || magaluOffer.price >= buscapeMedianPrice * 0.35)
+    ) {
+      const existingMagalu = candidatesByStore.get(magaluOffer.storeId);
+      if (
+        !existingMagalu ||
+        magaluOffer.price <= existingMagalu.price * 1.15 ||
+        isStoreSearchUrl(existingMagalu.rawUrl)
+      ) {
+        candidatesByStore.set(magaluOffer.storeId, magaluOffer);
+      } else if (existingMagalu) {
+        existingMagalu.rawUrl = magaluOffer.rawUrl;
+        existingMagalu.sourceLabel = 'Direto Magalu (Stealth)';
+        if (magaluOffer.imageUrl) existingMagalu.imageUrl = magaluOffer.imageUrl;
+      }
+      if (!sharedImageUrl && magaluOffer.imageUrl) sharedImageUrl = magaluOffer.imageUrl;
     }
 
     const promobitToResolve: Array<{deal: AnnouncedDeal; store: StoreConfig}> = [];

@@ -34,7 +34,7 @@ export interface StoredLocalAccount {
   email: string | null;
   phoneNumber: string | null;
   displayName: string;
-  role: 'member';
+  role: 'member' | 'admin';
   preferredCategories: string[];
   passwordSalt: string;
   passwordHash: string;
@@ -47,6 +47,21 @@ export interface StoredLocalAccount {
 const SESSION_COOKIE_NAME = 'ma027_session';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const EMAIL_VALIDATION_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const DEFAULT_ADMIN_EMAILS = [
+  'heitormodder_yt@hotmail.com',
+  'paulogabrielcm26@gmail.com',
+] as const;
+
+function buildAdminEmailSet(): Set<string> {
+  const rawEnv = [process.env.ADMIN_EMAILS, process.env.ADMIN_EMAIL]
+    .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+    .join(',');
+  const envEmails = rawEnv
+    .split(/[,;\s]+/)
+    .map((email) => email.trim().toLowerCase())
+    .filter((email) => EMAIL_VALIDATION_REGEX.test(email));
+  return new Set<string>([...DEFAULT_ADMIN_EMAILS, ...envEmails]);
+}
 
 function resolveSessionSecret(dataDir: string): string {
   const envSecret = process.env.SESSION_SECRET?.trim();
@@ -141,6 +156,11 @@ export function registerAuthRoutes(
   const accountsFile = path.join(deps.dataDir, 'accounts-db.json');
   const sessionSecret = resolveSessionSecret(deps.dataDir);
   const authRateBuckets = new Map<string, number[]>();
+  const adminEmailSet = buildAdminEmailSet();
+  const isAdminEmail = (email?: string | null): boolean => {
+    const normalized = String(email || '').trim().toLowerCase();
+    return normalized.length >= 3 && adminEmailSet.has(normalized);
+  };
 
   const loadLocalAccounts = (): StoredLocalAccount[] => {
     try {
@@ -312,6 +332,12 @@ export function registerAuthRoutes(
       const normalizedEmail = rawIdentifier.toLowerCase().slice(0, 160);
       if (!EMAIL_VALIDATION_REGEX.test(normalizedEmail)) {
         res.status(400).json({error: 'Informe um endereço de e-mail válido.'});
+        return;
+      }
+      if (isAdminEmail(normalizedEmail)) {
+        res.status(403).json({
+          error: 'Esta conta de administrador utiliza autenticação verificada via Google. Use o botão Entrar com Google.',
+        });
         return;
       }
       if (localAccounts.some((a) => a.email && a.email.toLowerCase() === normalizedEmail)) {
@@ -564,7 +590,6 @@ export function registerAuthRoutes(
     res.json({ok: true});
   });
 
-  const ADMIN_BOOTSTRAP_EMAIL = 'heitormodder_yt@hotmail.com';
   const firebaseWebApiKey = (() => {
     try {
       const cfgPath = path.resolve(deps.rootDir, 'firebase-applet-config.json');
@@ -586,7 +611,7 @@ export function registerAuthRoutes(
 
   async function verifyAdminRequest(req: express.Request): Promise<boolean> {
     const localAccount = getAuthenticatedLocalAccount(req, true);
-    if (localAccount?.email && localAccount.email.toLowerCase() === ADMIN_BOOTSTRAP_EMAIL) {
+    if (localAccount?.role === 'admin' && isAdminEmail(localAccount.email)) {
       return true;
     }
 
@@ -602,7 +627,7 @@ export function registerAuthRoutes(
     const tokenHash = crypto.createHash('sha256').update(idToken).digest('hex');
     const cached = verifiedFirebaseAdminCache.get(tokenHash);
     if (cached && cached.expiresAt > Date.now()) {
-      return cached.email === ADMIN_BOOTSTRAP_EMAIL;
+      return isAdminEmail(cached.email);
     }
 
     const controller = new AbortController();
@@ -623,7 +648,7 @@ export function registerAuthRoutes(
       };
       const firstUser = lookupJson.users?.[0];
       const email = (firstUser?.email || '').trim().toLowerCase();
-      if (firstUser?.emailVerified && email === ADMIN_BOOTSTRAP_EMAIL) {
+      if (firstUser?.emailVerified && isAdminEmail(email)) {
         verifiedFirebaseAdminCache.set(tokenHash, {
           email,
           expiresAt: Date.now() + 2 * 60 * 1000,
@@ -642,6 +667,11 @@ export function registerAuthRoutes(
     }
   }
 
+  app.get('/api/auth/admin-status', async (req, res) => {
+    const isAdmin = await verifyAdminRequest(req);
+    res.json({isAdmin});
+  });
+
   async function verifyAuthenticatedCustomer(
     req: express.Request,
   ): Promise<{uid: string; displayName: string; email?: string; isAdmin: boolean} | null> {
@@ -651,9 +681,7 @@ export function registerAuthRoutes(
         uid: localAccount.uid,
         displayName: localAccount.displayName || 'Cliente',
         email: localAccount.email || undefined,
-        isAdmin: Boolean(
-          localAccount.email && localAccount.email.toLowerCase() === ADMIN_BOOTSTRAP_EMAIL,
-        ),
+        isAdmin: Boolean(localAccount.role === 'admin' && isAdminEmail(localAccount.email)),
       };
     }
 
@@ -673,7 +701,7 @@ export function registerAuthRoutes(
         uid: cached.uid,
         displayName: cached.displayName,
         email: cached.email || undefined,
-        isAdmin: cached.emailVerified && cached.email === ADMIN_BOOTSTRAP_EMAIL,
+        isAdmin: cached.emailVerified && isAdminEmail(cached.email),
       };
     }
 
@@ -721,7 +749,7 @@ export function registerAuthRoutes(
         uid,
         displayName,
         email: email || undefined,
-        isAdmin: emailVerified && email === ADMIN_BOOTSTRAP_EMAIL,
+        isAdmin: emailVerified && isAdminEmail(email),
       };
     } catch {
       return null;

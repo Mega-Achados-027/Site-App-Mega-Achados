@@ -11,6 +11,27 @@ googleProvider.setCustomParameters({prompt: 'select_account'});
 
 export const ADMIN_BOOTSTRAP_EMAIL = 'heitormodder_yt@hotmail.com';
 
+export const DEFAULT_ADMIN_EMAILS = [
+  'heitormodder_yt@hotmail.com',
+  'paulogabrielcm26@gmail.com',
+] as const;
+
+const envAdminEmails = String(import.meta.env.VITE_ADMIN_EMAILS || '')
+  .split(/[,;\s]+/)
+  .map((email) => email.trim().toLowerCase())
+  .filter((email) => email.length >= 3 && email.includes('@'));
+
+export const ADMIN_EMAILS: readonly string[] = Array.from(
+  new Set<string>([...DEFAULT_ADMIN_EMAILS, ...envAdminEmails]),
+);
+
+const ADMIN_EMAIL_SET = new Set<string>(ADMIN_EMAILS);
+
+export function isAdminEmail(email?: string | null): boolean {
+  const normalized = String(email || '').trim().toLowerCase();
+  return normalized.length >= 3 && ADMIN_EMAIL_SET.has(normalized);
+}
+
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',

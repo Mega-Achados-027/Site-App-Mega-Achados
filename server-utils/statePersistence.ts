@@ -33,6 +33,7 @@ import {
   isFakeProductUrl,
   normalizeDealCategory,
 } from './storeCatalogData.ts';
+import {sanitizeTelegramChatId, sanitizeTelegramToken} from './telegramGroupSender.ts';
 
 const ALL_WEEK_DAYS = [0, 1, 2, 3, 4, 5, 6];
 
@@ -298,6 +299,11 @@ export function createInitialState(): AppStateSnapshot {
     botScheduleEnd: '22:00',
     botScheduleDays: [...ALL_WEEK_DAYS],
     autoDispatchWhatsApp: true,
+    telegramGroupEnabled: false,
+    telegramBotToken: '',
+    telegramBotTokenConfigured: false,
+    telegramChatId: '',
+    telegramGroupName: '',
     telegramImportedCount: 0,
     lastScanAt: nowIso,
   };
@@ -544,6 +550,15 @@ export function createStatePersistence(dataDir: string) {
               Number.isFinite(rawBotConfig.maxAcceptablePingMs)
                 ? Math.max(20, Math.min(15000, Math.round(rawBotConfig.maxAcceptablePingMs)))
                 : 300,
+            telegramGroupEnabled: Boolean(rawBotConfig.telegramGroupEnabled),
+            telegramBotToken: sanitizeTelegramToken(rawBotConfig.telegramBotToken),
+            telegramBotTokenConfigured:
+              sanitizeTelegramToken(rawBotConfig.telegramBotToken).length > 0,
+            telegramChatId: sanitizeTelegramChatId(rawBotConfig.telegramChatId),
+            telegramGroupName:
+              typeof rawBotConfig.telegramGroupName === 'string'
+                ? rawBotConfig.telegramGroupName.trim().slice(0, 100)
+                : '',
           };
 
           const groupForwardLog: GroupForwardEntry[] = Array.isArray(parsed.groupForwardLog)

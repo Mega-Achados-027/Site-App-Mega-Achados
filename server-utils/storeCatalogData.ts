@@ -128,7 +128,7 @@ export function isFakeProductUrl(url: string): boolean {
     return true;
   }
   if (/kabum\.com\.br\/produto\/\d+/i.test(url)) return false;
-  if (/(?:magazineluiza|magazinevoce)\.com\.br\/.+\/p\/[a-z0-9]{5,14}/i.test(url)) return false;
+  if (/(?:magazineluiza|magazinevoce)\.com\.br\/(?:[^/]+\/)*p\/[a-z0-9]{5,16}/i.test(url)) return false;
   return /\/produto\/[^/]+/i.test(url);
 }
 

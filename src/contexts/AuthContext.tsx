@@ -24,12 +24,12 @@ import {
   type Timestamp,
 } from 'firebase/firestore';
 import {
-  ADMIN_BOOTSTRAP_EMAIL,
   OperationType,
   auth,
   db,
   googleProvider,
   handleFirestoreError,
+  isAdminEmail,
 } from '../firebase.ts';
 import type {WhatsappForwarderSettings, WhatsappSubscriber} from '../types.ts';
 import {normalizePhoneE164, normalizeWhatsappInviteUrl} from '../utils/phone.ts';
@@ -227,25 +227,58 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
   const syncUserDocuments = useCallback(async (fbUser: User, draft?: PendingSignupDraft | null) => {
     const uid = fbUser.uid;
     const email = (fbUser.email || '').trim().slice(0, 160);
-    const isBootstrap = fbUser.emailVerified && email.toLowerCase() === ADMIN_BOOTSTRAP_EMAIL;
+    const isBootstrap = fbUser.emailVerified && isAdminEmail(email);
 
     let adminFlag = isBootstrap;
+    let firestoreAdminGranted = false;
 
     const adminPath = `admins/${uid}`;
     try {
       const adminSnap = await getDoc(doc(db, 'admins', uid));
       if (adminSnap.exists()) {
         adminFlag = true;
+        firestoreAdminGranted = true;
       } else if (isBootstrap && email.length >= 3) {
-        await setDoc(doc(db, 'admins', uid), {
-          uid,
-          email,
-          createdAt: serverTimestamp(),
-        });
-        adminFlag = true;
+        try {
+          await setDoc(doc(db, 'admins', uid), {
+            uid,
+            email,
+            createdAt: serverTimestamp(),
+          });
+          adminFlag = true;
+          firestoreAdminGranted = true;
+        } catch (writeErr) {
+          console.warn(
+            `[Auth] Nao foi possivel registrar ${adminPath} no Firestore (publique firestore.rules atualizadas no console do Firebase):`,
+            writeErr,
+          );
+        }
       }
     } catch (err) {
       handleFirestoreError(err, OperationType.GET, adminPath);
+    }
+
+    // Fallback check against server-side ADMIN_EMAILS env var so newly configured admins get UI access immediately
+    if (!adminFlag && fbUser.emailVerified) {
+      try {
+        const idToken = await fbUser.getIdToken();
+        if (idToken) {
+          const statusRes = await fetch('/api/auth/admin-status', {
+            headers: {
+              Authorization: `Bearer ${idToken}`,
+              'X-Requested-With': 'MegaAchadosApp',
+            },
+          });
+          if (statusRes.ok) {
+            const statusJson = (await statusRes.json()) as {isAdmin?: boolean};
+            if (statusJson.isAdmin) {
+              adminFlag = true;
+            }
+          }
+        }
+      } catch {
+        // Non-fatal fallback check
+      }
     }
 
     const userPath = `users/${uid}`;
@@ -255,16 +288,21 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
       if (!userSnap.exists()) {
         const displayName = sanitizeDisplayName(draft?.displayName || fbUser.displayName, email);
         const preferredCategories = sanitizeCategories(draft?.preferredCategories);
-        const role: 'member' | 'admin' = adminFlag ? 'admin' : 'member';
+        const firestoreRole: 'member' | 'admin' = firestoreAdminGranted ? 'admin' : 'member';
         await setDoc(doc(db, 'users', uid), {
           uid,
           displayName,
-          role,
+          role: firestoreRole,
           preferredCategories,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-        resolvedProfile = {uid, displayName, role, preferredCategories};
+        resolvedProfile = {
+          uid,
+          displayName,
+          role: adminFlag ? 'admin' : firestoreRole,
+          preferredCategories,
+        };
       } else {
         const data = userSnap.data() as Partial<UserProfileData>;
         const existingRole = data.role === 'admin' || adminFlag ? 'admin' : 'member';
@@ -276,10 +314,16 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
             ? sanitizeCategories(draft.preferredCategories)
             : sanitizeCategories(data.preferredCategories);
 
-        if (draft?.displayName || (draft?.preferredCategories && draft.preferredCategories.length > 0)) {
+        const needsProfileDraftUpdate = Boolean(
+          draft?.displayName || (draft?.preferredCategories && draft.preferredCategories.length > 0),
+        );
+        const needsAdminRoleUpgrade = firestoreAdminGranted && data.role !== 'admin';
+
+        if (needsProfileDraftUpdate || needsAdminRoleUpgrade) {
           await updateDoc(doc(db, 'users', uid), {
             displayName: nextDisplayName,
             preferredCategories: nextCategories,
+            ...(needsAdminRoleUpgrade ? {role: 'admin'} : {}),
             updatedAt: serverTimestamp(),
           });
         }

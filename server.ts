@@ -41,7 +41,11 @@ import {
   createWhatsappDispatchEngine,
   type WhatsappDispatchEngine,
 } from './server-utils/whatsappDispatchEngine.ts';
-import type {AppStateSnapshot} from './src/types.ts';
+import {
+  isTelegramGroupReady,
+  sanitizeBotConfigForClient,
+} from './server-utils/telegramGroupSender.ts';
+import type {AppStateSnapshot, BotConfig} from './src/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -58,7 +62,11 @@ const state: AppStateSnapshot = loadState();
 const clients = new Set<WebSocket>();
 
 function broadcast(type: string, payload: unknown) {
-  const message = JSON.stringify({type, payload, timestamp: new Date().toISOString()});
+  const safePayload =
+    (type === 'bot:updated' || type === 'botConfig:synced') && payload && typeof payload === 'object'
+      ? sanitizeBotConfigForClient(payload as BotConfig)
+      : payload;
+  const message = JSON.stringify({type, payload: safePayload, timestamp: new Date().toISOString()});
   for (const client of clients) {
     if (client.readyState === WebSocket.OPEN) {
       client.send(message);
@@ -125,6 +133,7 @@ whatsappEngine = createWhatsappDispatchEngine({
 function getPublicStatePayload(): AppStateSnapshot {
   return {
     ...state,
+    botConfig: sanitizeBotConfigForClient(state.botConfig),
     whatsappQueueStatus: whatsappEngine.getWhatsappQueueStatus(),
   };
 }
@@ -455,7 +464,8 @@ async function startServer() {
       !whatsappEngine.isSendingCouponGroupDigest() &&
       state.botConfig.autoForwardCouponsToGroup !== false &&
       ((canAutoHealWhatsappDirect() && Boolean(state.botConfig.whatsappGroupJid)) ||
-        Boolean(state.botConfig.whatsappWebhookUrl))
+        Boolean(state.botConfig.whatsappWebhookUrl) ||
+        isTelegramGroupReady(state.botConfig))
     ) {
       const intervalMs =
         Math.max(1, Number(state.botConfig.couponGroupIntervalHours) || 2) * 60 * 60 * 1000;

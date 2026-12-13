@@ -586,7 +586,7 @@ export function canonicalizeDirectStoreProductUrl(
       }
 
       const magaluProdMatch = parsed.pathname.match(
-        /\/([^/]+)\/p\/([a-z0-9]{5,14})(\/[^?#]*)?/i,
+        /\/([^/]+)\/p\/([a-z0-9]{5,16})(\/[^?#]*)?/i,
       );
       if (magaluProdMatch) {
         const segSlug =
@@ -596,6 +596,16 @@ export function canonicalizeDirectStoreProductUrl(
         const sku = magaluProdMatch[2];
         const trailing = (magaluProdMatch[3] || '/').replace(/\/?$/, '/');
         return `https://www.magazineluiza.com.br/${segSlug}/p/${sku}${trailing}`;
+      }
+
+      const magaluShortMatch = parsed.pathname.match(/^\/p\/([a-z0-9]{5,16})(\/[^?#]*)?/i);
+      if (magaluShortMatch) {
+        const sku = magaluShortMatch[1];
+        const trailing = (magaluShortMatch[2] || '/').replace(/\/?$/, '/');
+        const slug = buildCleanUrlSlug(fallbackTitle);
+        return slug
+          ? `https://www.magazineluiza.com.br/${slug}/p/${sku}${trailing}`
+          : `https://www.magazineluiza.com.br/p/${sku}${trailing}`;
       }
       return null;
     }

@@ -38,6 +38,7 @@ import {
   scoreTitleMatch,
   verifyDealProductExistsOnStore,
 } from './storeScrapers.ts';
+import {isTelegramGroupReady, sendToConfiguredTelegramGroup} from './telegramGroupSender.ts';
 import {
   canAutoHealWhatsappDirect,
   ensureWhatsappDirectConnected,
@@ -347,6 +348,33 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       }
     }
 
+    if (!isUnshortenedMlDeal) {
+      const tgResult = await sendToConfiguredTelegramGroup(state.botConfig, {
+        text: message,
+        imageUrl: verifiedImage?.imageUrl || effectiveDeal.imageUrl,
+        imageBuffer: verifiedImage?.buffer,
+        imageMimetype: verifiedImage?.mimetype,
+        contextLabel: 'deal',
+      });
+      if (tgResult) {
+        if (tgResult.ok) {
+          if (status === 'webhook_sent') {
+            lastAttemptDetail = lastAttemptDetail
+              ? `${lastAttemptDetail} • ${tgResult.detail}`
+              : tgResult.detail;
+          } else {
+            status = 'webhook_sent';
+            lastAttemptDetail = tgResult.detail;
+            commitPeriodGreetingSent(periodKeyToCommit);
+          }
+        } else {
+          lastAttemptDetail = lastAttemptDetail
+            ? `${lastAttemptDetail} • ${tgResult.detail}`
+            : tgResult.detail;
+        }
+      }
+    }
+
     const currentLog = Array.isArray(state.groupForwardLog) ? state.groupForwardLog : [];
     const logIdx = currentLog.findIndex((e) => e.id === entryId || e.dealId === effectiveDeal.id);
     if (logIdx !== -1) {
@@ -396,7 +424,8 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
     const hasDirectQrReady =
       Boolean(groupJid) && (isWhatsappDirectConnected() || canAutoHealWhatsappDirect());
-    if (!hasDirectQrReady && !parsedWebhook) return 0;
+    const hasTelegramReady = isTelegramGroupReady(state.botConfig);
+    if (!hasDirectQrReady && !parsedWebhook && !hasTelegramReady) return 0;
 
     if (options?.forceResetRetries) {
       whatsappDealAutoRetryCount.clear();
@@ -1059,29 +1088,21 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
 
     const {message: messageToSend, periodKeyToCommit} = applyFirstPeriodGreeting(upgraded.text);
 
+    let waSentOk = false;
+    let waDetail = '';
+
     if (canAutoHealWhatsappDirect() && groupJid) {
       const directRes = await sendWhatsappDirectToGroup(groupJid, messageToSend, {
         imageBuffer: opts.imageBuffer,
         imageMimetype: opts.imageMimetype,
       });
-      if (directRes.ok) {
-        commitPeriodGreetingSent(periodKeyToCommit);
-        updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
-          status: 'sent',
-          detail: directRes.withImage
-            ? `Enviado com imagem para "${groupName}"`
-            : `Enviado para "${groupName}"`,
-        });
-        return true;
-      }
-      updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
-        status: 'failed',
-        detail: directRes.detail,
-      });
-      return false;
-    }
-
-    if (parsedWebhook) {
+      waSentOk = directRes.ok;
+      waDetail = directRes.ok
+        ? directRes.withImage
+          ? `Enviado com imagem para "${groupName}"`
+          : `Enviado para "${groupName}"`
+        : directRes.detail;
+    } else if (parsedWebhook) {
       try {
         const resp = await fetch(parsedWebhook.toString(), {
           method: 'POST',
@@ -1096,31 +1117,40 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
             timestamp: new Date().toISOString(),
           }),
         });
-        if (resp.ok) {
-          commitPeriodGreetingSent(periodKeyToCommit);
-          updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
-            status: 'sent',
-            detail: `Enviado via Webhook (HTTP ${resp.status})`,
-          });
-          return true;
-        }
-        updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
-          status: 'failed',
-          detail: `Webhook retornou HTTP ${resp.status}`,
-        });
-        return false;
+        waSentOk = resp.ok;
+        waDetail = resp.ok
+          ? `Enviado via Webhook (HTTP ${resp.status})`
+          : `Webhook retornou HTTP ${resp.status}`;
       } catch (err) {
-        updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
-          status: 'failed',
-          detail: err instanceof Error ? err.message : 'Erro ao enviar via Webhook',
-        });
-        return false;
+        waDetail = err instanceof Error ? err.message : 'Erro ao enviar via Webhook';
       }
+    }
+
+    const tgResult = await sendToConfiguredTelegramGroup(state.botConfig, {
+      text: messageToSend,
+      imageBuffer: opts.imageBuffer,
+      imageMimetype: opts.imageMimetype,
+      contextLabel: 'mirror',
+    });
+
+    const anySent = waSentOk || Boolean(tgResult?.ok);
+    const detailParts = [waDetail, tgResult?.detail].filter(Boolean);
+    const combinedDetail =
+      detailParts.join(' • ') ||
+      'Grupo oficial de destino não vinculado ou WhatsApp desconectado.';
+
+    if (anySent) {
+      commitPeriodGreetingSent(periodKeyToCommit);
+      updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
+        status: 'sent',
+        detail: combinedDetail,
+      });
+      return true;
     }
 
     updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
       status: 'failed',
-      detail: 'Grupo oficial de destino não vinculado ou WhatsApp desconectado.',
+      detail: combinedDetail,
     });
     return false;
   }
@@ -1419,12 +1449,13 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     const senderPhone = String(state.botConfig.whatsappPhone || '').trim();
     const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
     const hasDirectQrReady = canAutoHealWhatsappDirect() && Boolean(groupJid);
+    const hasTelegramReady = isTelegramGroupReady(state.botConfig);
 
-    if (!hasDirectQrReady && !parsedWebhook) {
+    if (!hasDirectQrReady && !parsedWebhook && !hasTelegramReady) {
       return {
         ok: false,
         detail:
-          'Conecte o WhatsApp via QR Code e selecione um Grupo (ou configure um Webhook) para enviar cupons.',
+          'Conecte o WhatsApp via QR Code e selecione um Grupo (ou configure Webhook/Telegram) para enviar cupons.',
         couponsCount: 0,
       };
     }
@@ -1475,6 +1506,19 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
             : `Webhook retornou HTTP ${resp.status}`;
         } catch (err) {
           detail = err instanceof Error ? `Erro no Webhook: ${err.message}` : 'Erro no Webhook';
+        }
+      }
+
+      const tgResult = await sendToConfiguredTelegramGroup(state.botConfig, {
+        text: message,
+        contextLabel: 'coupons',
+      });
+      if (tgResult) {
+        if (tgResult.ok) {
+          sentOk = true;
+          detail = detail ? `${detail} • ${tgResult.detail}` : tgResult.detail;
+        } else {
+          detail = detail ? `${detail} • ${tgResult.detail}` : tgResult.detail;
         }
       }
 

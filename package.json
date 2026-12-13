@@ -20,6 +20,7 @@
     "firebase": "^13.4.0",
     "lucide-react": "^0.546.0",
     "pino": "^10.4.0",
+    "playwright": "^1.66.0",
     "qrcode": "^1.5.4",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",

@@ -45,6 +45,14 @@ import {
   scoreTitleMatch,
   verifyDealProductExistsOnStore,
 } from './storeScrapers.ts';
+import {
+  sanitizeBotConfigForClient,
+  sanitizeTelegramChatId,
+  sanitizeTelegramToken,
+  sendTelegramMessage,
+  sendToConfiguredTelegramGroup,
+  validateTelegramChatId,
+} from './telegramGroupSender.ts';
 import {parseTelegramMigrationPayload} from './telegramParser.ts';
 import {
   canAutoHealWhatsappDirect,
@@ -215,9 +223,57 @@ export function registerBotWhatsappAdminRoutes(
 
   // --- Bot Config, Diagnostics & Health ---
 
-  app.patch('/api/bot/config', (req, res) => {
+  app.patch('/api/bot/config', async (req, res) => {
     const state = getState();
     const body = req.body || {};
+
+    const touchesTelegramSettings =
+      body.telegramGroupEnabled !== undefined ||
+      body.telegramBotToken !== undefined ||
+      body.clearTelegramBotToken !== undefined ||
+      body.telegramChatId !== undefined ||
+      body.telegramGroupName !== undefined;
+
+    if (touchesTelegramSettings && !(await verifyAdminRequest(req))) {
+      res.status(401).json({error: 'Acesso restrito ao administrador autenticado.'});
+      return;
+    }
+
+    const existingTelegramToken = sanitizeTelegramToken(state.botConfig.telegramBotToken);
+    let nextTelegramBotToken = existingTelegramToken;
+    if (body.clearTelegramBotToken === true) {
+      nextTelegramBotToken = '';
+    } else if (typeof body.telegramBotToken === 'string') {
+      const incomingToken = sanitizeTelegramToken(body.telegramBotToken);
+      if (incomingToken.length > 0) {
+        nextTelegramBotToken = incomingToken;
+      }
+      // If incomingToken is empty, preserve existingTelegramToken instead of wiping it
+    }
+
+    let nextTelegramChatId = sanitizeTelegramChatId(state.botConfig.telegramChatId);
+    if (body.telegramChatId !== undefined) {
+      const incomingChatId = sanitizeTelegramChatId(body.telegramChatId);
+      if (incomingChatId) {
+        const chatValidation = validateTelegramChatId(incomingChatId);
+        if (!chatValidation.valid) {
+          res.status(400).json({error: chatValidation.error});
+          return;
+        }
+      }
+      nextTelegramChatId = incomingChatId;
+    }
+
+    const nextTelegramGroupName =
+      typeof body.telegramGroupName === 'string'
+        ? body.telegramGroupName.trim().slice(0, 100)
+        : String(state.botConfig.telegramGroupName || '').trim().slice(0, 100);
+
+    const nextTelegramGroupEnabled =
+      typeof body.telegramGroupEnabled === 'boolean'
+        ? body.telegramGroupEnabled
+        : Boolean(state.botConfig.telegramGroupEnabled);
+
     state.botConfig = {
       ...state.botConfig,
       enabled: typeof body.enabled === 'boolean' ? body.enabled : state.botConfig.enabled,
@@ -379,6 +435,11 @@ export function registerBotWhatsappAdminRoutes(
         typeof body.autoDispatchWhatsApp === 'boolean'
           ? body.autoDispatchWhatsApp
           : state.botConfig.autoDispatchWhatsApp,
+      telegramGroupEnabled: nextTelegramGroupEnabled,
+      telegramBotToken: nextTelegramBotToken,
+      telegramBotTokenConfigured: nextTelegramBotToken.length > 0,
+      telegramChatId: nextTelegramChatId,
+      telegramGroupName: nextTelegramGroupName,
     };
 
     if (body.diagnosticLogRetentionHours !== undefined) {
@@ -407,7 +468,92 @@ export function registerBotWhatsappAdminRoutes(
         whatsappEngine.requeuePendingGroupDealsOnReady({forceResetRetries: true});
       }
     }
-    res.json(state.botConfig);
+    res.json(sanitizeBotConfigForClient(state.botConfig));
+  });
+
+  app.post('/api/admin/telegram-group/test', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(401).json({
+        ok: false,
+        error: 'Acesso restrito ao administrador autenticado.',
+        detail: 'Acesso restrito ao administrador autenticado.',
+      });
+      return;
+    }
+
+    const state = getState();
+    const body = req.body || {};
+    const typedToken = sanitizeTelegramToken(body.botToken);
+    const savedToken = sanitizeTelegramToken(state.botConfig.telegramBotToken);
+    const effectiveToken = typedToken || savedToken;
+
+    const typedChatId = sanitizeTelegramChatId(body.chatId);
+    const savedChatId = sanitizeTelegramChatId(state.botConfig.telegramChatId);
+    const effectiveChatId = typedChatId || savedChatId;
+
+    const effectiveGroupName =
+      String(body.groupName || state.botConfig.telegramGroupName || 'Mega Achados 027')
+        .trim()
+        .slice(0, 100) || 'Mega Achados 027';
+
+    if (!effectiveToken) {
+      const msg =
+        'Token não informado. Cole o token do @BotFather no campo ou salve um token antes de testar.';
+      res.status(400).json({
+        ok: false,
+        errorCode: 400,
+        description: 'Token não informado',
+        error: msg,
+        detail: msg,
+      });
+      return;
+    }
+
+    const chatCheck = validateTelegramChatId(effectiveChatId);
+    if (!chatCheck.valid) {
+      const msg = chatCheck.error || 'chat_id inválido.';
+      res.status(400).json({
+        ok: false,
+        errorCode: 400,
+        description: msg,
+        error: msg,
+        detail: msg,
+      });
+      return;
+    }
+
+    const testMessage = [
+      'Teste de envio do Mega Achados 027 no Telegram!',
+      `Destino: ${effectiveGroupName} (${effectiveChatId})`,
+      `Horario (Brasilia): ${formatBrasiliaTimestamp()}`,
+      'Integracao ativa: as ofertas aprovadas serao enviadas automaticamente aqui.',
+    ].join('\n');
+
+    const tgResult = await sendTelegramMessage({
+      botToken: effectiveToken,
+      chatId: effectiveChatId,
+      text: testMessage,
+      contextLabel: 'admin-test',
+    });
+
+    if (!tgResult.ok) {
+      const httpStatus = tgResult.errorCode === 0 ? 502 : 400;
+      res.status(httpStatus).json({
+        ok: false,
+        errorCode: tgResult.errorCode,
+        description: tgResult.description,
+        error: tgResult.detail,
+        detail: tgResult.detail,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      messageId: tgResult.messageId,
+      chatTitle: tgResult.chatTitle,
+      detail: `Teste enviado com sucesso no Telegram! ${tgResult.detail}`,
+    });
   });
 
   app.post('/api/bot/cleanup-logs', (req, res) => {
@@ -1512,6 +1658,27 @@ export function registerBotWhatsappAdminRoutes(
       } catch (err) {
         lastAttemptDetail =
           err instanceof Error ? `Erro no Webhook: ${err.message}` : 'Erro ao conectar no Webhook';
+      }
+    }
+
+    const tgResult = await sendToConfiguredTelegramGroup(state.botConfig, {
+      text: messageWithGreeting,
+      imageUrl: effectiveImageUrl || undefined,
+      imageBuffer: verifiedImg?.buffer,
+      imageMimetype: verifiedImg?.mimetype,
+      contextLabel: 'manual-deal',
+    });
+    if (tgResult) {
+      if (tgResult.ok) {
+        if (status === 'webhook_sent') {
+          lastAttemptDetail = `${lastAttemptDetail} • ${tgResult.detail}`;
+        } else {
+          status = 'webhook_sent';
+          lastAttemptDetail = tgResult.detail;
+          commitPeriodGreetingSent(periodKeyToCommit);
+        }
+      } else {
+        lastAttemptDetail = `${lastAttemptDetail} • ${tgResult.detail}`;
       }
     }
 

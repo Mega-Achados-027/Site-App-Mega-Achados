@@ -81,6 +81,20 @@ export const DIRTY_DOZEN_PAYLOADS: DirtyDozenCase[] = [
     blockingRuleClause: 'isVerified() && request.auth.token.email_verified == true',
   },
   {
+    id: 17,
+    name: 'Email Spoofing (Unverified Secondary Admin Email)',
+    operation: 'create',
+    path: '/admins/attacker2',
+    actor: {uid: 'attacker2', email: 'paulogabrielcm26@gmail.com', emailVerified: false},
+    payload: {
+      uid: 'attacker2',
+      email: 'paulogabrielcm26@gmail.com',
+      createdAt: 'SERVER_TIMESTAMP',
+    },
+    expectedOutcome: 'PERMISSION_DENIED',
+    blockingRuleClause: 'isVerified() && request.auth.token.email_verified == true',
+  },
+  {
     id: 5,
     name: 'Cross-User PII Read',
     operation: 'get',
