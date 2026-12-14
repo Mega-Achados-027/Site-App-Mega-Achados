@@ -495,6 +495,83 @@ export const DEFAULT_WHATSAPP_TEMPLATE = [
 const WHATSAPP_TEMPLATE_PLACEHOLDER_RE =
   /\{(loja|produto|preco_anterior|preco|desconto|pagamento|cupom|link|grupo)\}/i;
 
+export const MIN_WHATSAPP_TEMPLATE_LENGTH = 20;
+
+export interface WhatsAppTemplateValidationResult {
+  valid: boolean;
+  error?: string;
+  missingVariables: string[];
+}
+
+/**
+ * Strict validation used when saving "Modelo da Mensagem WhatsApp" (frontend + backend).
+ * Requires at least `{produto}`, `{link}`, and more than 20 characters to prevent
+ * accidental password autofill or truncated strings from overwriting the template.
+ */
+export function validateWhatsAppTemplateForSave(
+  template: unknown,
+): WhatsAppTemplateValidationResult {
+  const trimmed = typeof template === 'string' ? template.trim() : '';
+  const missingVariables: string[] = [];
+
+  if (!trimmed.includes('{produto}')) {
+    missingVariables.push('{produto}');
+  }
+  if (!trimmed.includes('{link}')) {
+    missingVariables.push('{link}');
+  }
+
+  if (missingVariables.length > 0) {
+    return {
+      valid: false,
+      missingVariables,
+      error: `O Modelo da Mensagem WhatsApp precisa conter obrigatoriamente as variáveis {produto} e {link} (faltando: ${missingVariables.join(', ')}).`,
+    };
+  }
+
+  if (trimmed.length <= MIN_WHATSAPP_TEMPLATE_LENGTH) {
+    return {
+      valid: false,
+      missingVariables: [],
+      error: `O Modelo da Mensagem WhatsApp está muito curto (${trimmed.length} caracteres). Ele precisa ter mais de ${MIN_WHATSAPP_TEMPLATE_LENGTH} caracteres e conter {produto} e {link}.`,
+    };
+  }
+
+  return {valid: true, missingVariables: []};
+}
+
+/**
+ * Runtime dispatch validation guard: ensures a saved template is structurally valid
+ * (contains `{link}` and has more than 20 characters) before formatting or sending any message.
+ */
+export function isValidWhatsAppTemplateForDispatch(template: unknown): template is string {
+  if (typeof template !== 'string') return false;
+  const trimmed = template.trim();
+  return trimmed.length > MIN_WHATSAPP_TEMPLATE_LENGTH && trimmed.includes('{link}');
+}
+
+/**
+ * Returns the given template only if it passes runtime dispatch validation;
+ * otherwise logs a sanitized warning (never logging the corrupted content itself)
+ * and falls back automatically to DEFAULT_WHATSAPP_TEMPLATE.
+ */
+export function resolveSafeWhatsAppTemplate(
+  template: unknown,
+  contextLabel?: string,
+): string {
+  if (isValidWhatsAppTemplateForDispatch(template)) {
+    return template;
+  }
+  const rawLen = typeof template === 'string' ? template.trim().length : 0;
+  if (rawLen > 0) {
+    const hasLink = typeof template === 'string' && template.includes('{link}');
+    console.warn(
+      `[WhatsApp Template Guard] Modelo salvo inválido/corrompido detectado${contextLabel ? ` (${contextLabel})` : ''} (len=${rawLen}, hasLink=${hasLink}) — aplicando fallback automático para o modelo padrão.`,
+    );
+  }
+  return DEFAULT_WHATSAPP_TEMPLATE;
+}
+
 /**
  * Extracts the footer block from the end of the configured WhatsApp message template
  * (everything after the last line containing a deal placeholder such as {link}),
@@ -504,8 +581,7 @@ export function extractFooterFromWhatsAppTemplate(
   template?: string | null,
   groupName?: string | null,
 ): string {
-  const source =
-    typeof template === 'string' && template.trim() ? template : DEFAULT_WHATSAPP_TEMPLATE;
+  const source = resolveSafeWhatsAppTemplate(template, 'extractFooter');
   const lines = source.split(/\r?\n/);
 
   let lastPlaceholderIdx = -1;
@@ -653,10 +729,10 @@ export function formatWhatsAppPromoMessage(params: {
   const fmtBRL = (val: number) =>
     val.toLocaleString('pt-BR', {style: 'currency', currency: 'BRL'});
 
-  const rawTemplate =
-    typeof params.template === 'string' && params.template.trim()
-      ? params.template
-      : DEFAULT_WHATSAPP_TEMPLATE;
+  const rawTemplate = resolveSafeWhatsAppTemplate(
+    params.template,
+    'formatWhatsAppPromoMessage',
+  );
 
   const oldPriceNum = typeof params.oldPrice === 'number' ? params.oldPrice : 0;
   const newPriceNum = Number.isFinite(params.newPrice) ? params.newPrice : 0;

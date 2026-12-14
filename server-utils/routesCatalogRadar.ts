@@ -9,7 +9,10 @@ import type {
   StoreConfig,
   StoreOffer,
 } from '../src/types.ts';
-import {DEFAULT_WHATSAPP_TEMPLATE, formatWhatsAppPromoMessage} from '../src/utils/affiliate.ts';
+import {
+  formatWhatsAppPromoMessage,
+  resolveSafeWhatsAppTemplate,
+} from '../src/utils/affiliate.ts';
 import {normalizePhoneE164} from '../src/utils/phone.ts';
 import {
   evaluateExactProductMatch,
@@ -1858,9 +1861,10 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
       sampleImageUrl = product.imageUrl || '';
     }
 
-    const activeTemplate = state.botConfig.whatsappTemplate?.trim()
-      ? state.botConfig.whatsappTemplate
-      : DEFAULT_WHATSAPP_TEMPLATE;
+    const activeTemplate = resolveSafeWhatsAppTemplate(
+      state.botConfig.whatsappTemplate,
+      'alerts/test-whatsapp',
+    );
     const whatsappMessage = formatWhatsAppPromoMessage({
       template: activeTemplate,
       productName,

@@ -1,5 +1,6 @@
 import React, {useCallback, useEffect, useState} from 'react';
 import {
+  AlertTriangle,
   Bell,
   Bot,
   Check,
@@ -24,6 +25,7 @@ import type {BotConfig, ParsedTelegramRule, SoundAlertTone, WhatsappQueueStatus}
 import {
   DEFAULT_WHATSAPP_TEMPLATE,
   extractFooterFromWhatsAppTemplate,
+  validateWhatsAppTemplateForSave,
 } from '../utils/affiliate.ts';
 import {exportDiagnosticLogsAsTxt} from '../utils/diagnosticReport.ts';
 import {formatBRL} from '../utils/format.ts';
@@ -159,6 +161,7 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   const [webhookUrl, setWebhookUrl] = useState(botConfig.whatsappWebhookUrl);
   const [template, setTemplate] = useState(botConfig.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE);
   const [templateDirty, setTemplateDirty] = useState(false);
+  const [templateValidationError, setTemplateValidationError] = useState<string | null>(null);
   const [savingWaSection, setSavingWaSection] = useState(false);
   const [waSaveFeedback, setWaSaveFeedback] = useState<{ok: boolean; text: string} | null>(null);
   const [waTestFeedback, setWaTestFeedback] = useState<{
@@ -419,7 +422,24 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   const [tgResultMsg, setTgResultMsg] = useState<string | null>(null);
   const [tgErrorMsg, setTgErrorMsg] = useState<string | null>(null);
 
+  const validateTemplateBeforeSave = (): boolean => {
+    const check = validateWhatsAppTemplateForSave(template);
+    if (!check.valid) {
+      const msg =
+        check.error ||
+        'O Modelo da Mensagem WhatsApp precisa conter {produto}, {link} e mais de 20 caracteres.';
+      setTemplateValidationError(msg);
+      setWaSaveFeedback({ok: false, text: msg});
+      return false;
+    }
+    setTemplateValidationError(null);
+    return true;
+  };
+
   const handleSaveWhatsAppIntegration = async () => {
+    if (!validateTemplateBeforeSave()) {
+      return;
+    }
     setSavingWaSection(true);
     setWaSaveFeedback(null);
     try {
@@ -432,17 +452,20 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
         autoDispatchWhatsApp: autoDispatchWA,
       });
       setTemplateDirty(false);
+      setTemplateValidationError(null);
       setWaSaveFeedback({
         ok: true,
         text: 'Modelo salvo no servidor! Novas ofertas, fila pendente e o rodapé dos espelhos foram atualizados.',
       });
     } catch (err) {
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível salvar o modelo da mensagem no servidor.';
+      setTemplateValidationError(errMsg);
       setWaSaveFeedback({
         ok: false,
-        text:
-          err instanceof Error
-            ? err.message
-            : 'Não foi possível salvar o modelo da mensagem no servidor.',
+        text: errMsg,
       });
     } finally {
       setSavingWaSection(false);
@@ -450,10 +473,13 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   };
 
   const handleDispararTesteWhatsApp = async () => {
+    const savedServerTemplate = botConfig.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE;
+    if ((templateDirty || template !== savedServerTemplate) && !validateTemplateBeforeSave()) {
+      return;
+    }
     setTestingWA(true);
     setWaTestFeedback(null);
     try {
-      const savedServerTemplate = botConfig.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE;
       if (templateDirty || template !== savedServerTemplate) {
         await onUpdateBotConfig({
           whatsappPhone: phone.trim(),
@@ -464,6 +490,7 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
           autoDispatchWhatsApp: autoDispatchWA,
         });
         setTemplateDirty(false);
+        setTemplateValidationError(null);
       }
       const result = await onTestWhatsApp();
       if (result) {
@@ -489,6 +516,9 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   };
 
   const handleRefreshQueueTemplate = async () => {
+    if (templateDirty && !validateTemplateBeforeSave()) {
+      return;
+    }
     setQueueActionBusy('refresh');
     setQueueFeedback(null);
     try {
@@ -498,6 +528,7 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
           whatsappGroupName: groupName.trim(),
         });
         setTemplateDirty(false);
+        setTemplateValidationError(null);
       }
       const headers = await getAdminAuthHeaders();
       const resp = await fetch('/api/admin/whatsapp-queue/refresh-template', {
@@ -573,6 +604,9 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!validateTemplateBeforeSave()) {
+      return;
+    }
     setSavingConfig(true);
     setWaSaveFeedback(null);
     try {
@@ -612,6 +646,7 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
         botScheduleDays: scheduleDays.length > 0 ? scheduleDays : [0, 1, 2, 3, 4, 5, 6],
       });
       setTemplateDirty(false);
+      setTemplateValidationError(null);
       setSavedBanner(true);
       setWaSaveFeedback({
         ok: true,
@@ -619,10 +654,12 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
       });
       window.setTimeout(() => setSavedBanner(false), 2400);
     } catch (err) {
+      const errMsg =
+        err instanceof Error ? err.message : 'Falha ao salvar configurações no servidor.';
+      setTemplateValidationError(errMsg);
       setWaSaveFeedback({
         ok: false,
-        text:
-          err instanceof Error ? err.message : 'Falha ao salvar configurações no servidor.',
+        text: errMsg,
       });
     } finally {
       setSavingConfig(false);
@@ -900,6 +937,7 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   const insertVariable = (variable: string) => {
     setTemplate((prev) => `${prev} ${variable}`);
     setTemplateDirty(true);
+    setTemplateValidationError(null);
   };
 
   const syncedMirrorFooterPreview = extractFooterFromWhatsAppTemplate(template, groupName);
@@ -1075,7 +1113,11 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
         onApplyWebhook={(url) => setWebhookUrl(url)}
       />
 
-      <form onSubmit={handleSaveSettings} className="grid grid-cols-1 xl:grid-cols-12 gap-6">
+      <form
+        onSubmit={handleSaveSettings}
+        autoComplete="off"
+        className="grid grid-cols-1 xl:grid-cols-12 gap-6"
+      >
         {/* WhatsApp Dispatch Config */}
         <section className="xl:col-span-7 rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 p-5 sm:p-6 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
@@ -1162,6 +1204,12 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
               </label>
               <input
                 type="text"
+                name="whatsapp_phone_config"
+                autoComplete="off"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-bwignore="true"
+                data-form-type="other"
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
                 placeholder="+55 27 99999-9999"
@@ -1174,6 +1222,12 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
               </label>
               <input
                 type="text"
+                name="whatsapp_group_label_config"
+                autoComplete="off"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-bwignore="true"
+                data-form-type="other"
                 value={groupName}
                 onChange={(e) => setGroupName(e.target.value)}
                 placeholder="Ex: Grupo VIP Mega Achados 027"
@@ -1189,6 +1243,12 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
               </label>
               <input
                 type="url"
+                name="whatsapp_webhook_endpoint_config"
+                autoComplete="off"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-bwignore="true"
+                data-form-type="other"
                 value={webhookUrl}
                 onChange={(e) => setWebhookUrl(e.target.value)}
                 placeholder="https://api.seusistema.com/whatsapp/send"
@@ -1200,6 +1260,9 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                 Intervalo de Varredura
               </label>
               <select
+                name="scan_interval_seconds_config"
+                autoComplete="off"
+                data-lpignore="true"
                 value={scanInterval}
                 onChange={(e) => setScanInterval(e.target.value)}
                 className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-sm text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
@@ -1222,6 +1285,7 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                 onClick={() => {
                   setTemplate(DEFAULT_WHATSAPP_TEMPLATE);
                   setTemplateDirty(true);
+                  setTemplateValidationError(null);
                 }}
                 className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 inline-flex items-center gap-1"
               >
@@ -1252,15 +1316,36 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
             </div>
             <textarea
               rows={11}
+              name="whatsapp_template_custom"
+              autoComplete="off"
+              data-lpignore="true"
+              data-1p-ignore="true"
+              data-bwignore="true"
+              data-form-type="other"
+              spellCheck={false}
               value={template}
               onChange={(e) => {
                 setTemplate(e.target.value);
                 setTemplateDirty(true);
+                setTemplateValidationError(null);
               }}
-              className="w-full p-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs font-mono text-zinc-900 dark:text-white leading-relaxed focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
+              className={`w-full p-3 rounded-xl border bg-zinc-50 dark:bg-[#0B0C10] text-xs font-mono text-zinc-900 dark:text-white leading-relaxed focus:outline-none focus:ring-2 ${
+                templateValidationError
+                  ? 'border-red-500 dark:border-red-500 focus:ring-red-600'
+                  : 'border-zinc-200 dark:border-zinc-700 focus:ring-red-600 dark:focus:ring-yellow-400'
+              }`}
             />
+            {templateValidationError && (
+              <div
+                role="alert"
+                className="mt-2 rounded-xl border border-red-500/40 bg-red-500/10 px-3 py-2.5 text-xs font-medium text-red-700 dark:text-red-300 flex items-start gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                <span>{templateValidationError}</span>
+              </div>
+            )}
             <p className="mt-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
-              Linhas com {'{pagamento}'} ou {'{cupom}'} são ocultadas automaticamente quando a oferta não tiver esses dados. O bloco final após {'{link}'} também sincroniza o rodapé do Espelho de Canais e Grupos.
+              Obrigatório conter {'{produto}'} e {'{link}'} (mínimo de 21 caracteres). Linhas com {'{pagamento}'} ou {'{cupom}'} são ocultadas automaticamente quando a oferta não tiver esses dados. O bloco final após {'{link}'} também sincroniza o rodapé do Espelho de Canais e Grupos.
             </p>
             {syncedMirrorFooterPreview && (
               <div className="mt-2 p-2.5 rounded-lg border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/70 dark:bg-[#0B0C10]/80">
@@ -1274,18 +1359,16 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
             )}
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
               <div className="text-xs">
-                {templateDirty ? (
+                {waSaveFeedback && !waSaveFeedback.ok ? (
+                  <span className="font-medium text-red-600 dark:text-red-400">
+                    {waSaveFeedback.text}
+                  </span>
+                ) : templateDirty ? (
                   <span className="font-medium text-amber-700 dark:text-yellow-400">
                     Alterações no modelo ainda não salvas no servidor
                   </span>
                 ) : waSaveFeedback ? (
-                  <span
-                    className={`font-medium ${
-                      waSaveFeedback.ok
-                        ? 'text-emerald-700 dark:text-emerald-400'
-                        : 'text-red-600 dark:text-red-400'
-                    }`}
-                  >
+                  <span className="font-medium text-emerald-700 dark:text-emerald-400">
                     {waSaveFeedback.text}
                   </span>
                 ) : (
@@ -1438,6 +1521,9 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                       </label>
                       <input
                         type="time"
+                        name="bot_schedule_start_config"
+                        autoComplete="off"
+                        data-lpignore="true"
                         value={scheduleStart}
                         onChange={(e) => setScheduleStart(e.target.value)}
                         className="w-full min-h-[38px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#13141A] text-sm font-mono-num text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
@@ -1449,6 +1535,9 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                       </label>
                       <input
                         type="time"
+                        name="bot_schedule_end_config"
+                        autoComplete="off"
+                        data-lpignore="true"
                         value={scheduleEnd}
                         onChange={(e) => setScheduleEnd(e.target.value)}
                         className="w-full min-h-[38px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#13141A] text-sm font-mono-num text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
@@ -1589,6 +1678,9 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
               </label>
               <input
                 type="number"
+                name="push_min_discount_config"
+                autoComplete="off"
+                data-lpignore="true"
                 min={1}
                 max={90}
                 value={pushMinDiscount}
@@ -1604,6 +1696,9 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                 </label>
                 <input
                   type="time"
+                  name="quiet_hours_start_config"
+                  autoComplete="off"
+                  data-lpignore="true"
                   value={quietStart}
                   onChange={(e) => setQuietStart(e.target.value)}
                   className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-sm font-mono-num text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
@@ -1615,6 +1710,9 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                 </label>
                 <input
                   type="time"
+                  name="quiet_hours_end_config"
+                  autoComplete="off"
+                  data-lpignore="true"
                   value={quietEnd}
                   onChange={(e) => setQuietEnd(e.target.value)}
                   className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-sm font-mono-num text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
@@ -1810,6 +1908,9 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                       </label>
                       <input
                         type="number"
+                        name="sound_alert_min_discount_config"
+                        autoComplete="off"
+                        data-lpignore="true"
                         min={1}
                         max={90}
                         value={soundAlertMinDiscount}
@@ -1884,6 +1985,11 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                       </label>
                       <input
                         type="email"
+                        name="alert_recipient_email_config"
+                        autoComplete="off"
+                        data-lpignore="true"
+                        data-1p-ignore="true"
+                        data-bwignore="true"
                         placeholder="seuemail@exemplo.com"
                         value={emailRecipient}
                         onChange={(e) => setEmailRecipient(e.target.value)}
@@ -1897,6 +2003,11 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                       </label>
                       <input
                         type="url"
+                        name="alert_email_webhook_config"
+                        autoComplete="off"
+                        data-lpignore="true"
+                        data-1p-ignore="true"
+                        data-bwignore="true"
                         placeholder="https://hook.us1.make.com/..."
                         value={emailWebhookUrl}
                         onChange={(e) => setEmailWebhookUrl(e.target.value)}
@@ -2092,6 +2203,9 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                     <div className="flex-1 flex items-center gap-2">
                       <input
                         type="number"
+                        name="performance_alert_threshold_config"
+                        autoComplete="off"
+                        data-lpignore="true"
                         min={100}
                         max={30000}
                         step={50}
@@ -2176,6 +2290,9 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                     <div className="flex-1 flex items-center gap-2">
                       <input
                         id="bot-config-max-acceptable-ping-input"
+                        name="max_acceptable_ping_config"
+                        autoComplete="off"
+                        data-lpignore="true"
                         type="number"
                         min={20}
                         max={15000}
@@ -2303,7 +2420,15 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
           </div>
 
           <div className="pt-4 border-t border-zinc-100 dark:border-zinc-800 flex items-center justify-between gap-3">
-            {savedBanner ? (
+            {templateValidationError ? (
+              <span
+                role="alert"
+                className="text-xs font-medium text-red-600 dark:text-red-400 inline-flex items-center gap-1.5"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{templateValidationError}</span>
+              </span>
+            ) : savedBanner ? (
               <span className="text-xs font-medium text-amber-700 dark:text-yellow-400 inline-flex items-center gap-1">
                 <Check className="w-4 h-4" />
                 Configurações salvas
@@ -2392,7 +2517,12 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
             </div>
             <input
               type="password"
+              name="telegram_bot_api_key_custom"
               autoComplete="off"
+              data-lpignore="true"
+              data-1p-ignore="true"
+              data-bwignore="true"
+              data-form-type="other"
               value={tgBotTokenInput}
               onChange={(e) => setTgBotTokenInput(e.target.value)}
               placeholder={
@@ -2415,6 +2545,12 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
             </label>
             <input
               type="text"
+              name="telegram_channel_id_custom"
+              autoComplete="off"
+              data-lpignore="true"
+              data-1p-ignore="true"
+              data-bwignore="true"
+              data-form-type="other"
               value={tgChatId}
               onChange={(e) => setTgChatId(e.target.value)}
               placeholder="Ex: -1004466946331 ou @megaachados027"
@@ -2428,6 +2564,12 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
             </label>
             <input
               type="text"
+              name="telegram_channel_label_custom"
+              autoComplete="off"
+              data-lpignore="true"
+              data-1p-ignore="true"
+              data-bwignore="true"
+              data-form-type="other"
               value={tgGroupName}
               onChange={(e) => setTgGroupName(e.target.value)}
               placeholder="Ex: Mega Achados 027 Telegram"
@@ -2493,6 +2635,12 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
           <div className="lg:col-span-6 space-y-3">
             <textarea
               rows={8}
+              name="telegram_import_rules_custom"
+              autoComplete="off"
+              data-lpignore="true"
+              data-1p-ignore="true"
+              data-bwignore="true"
+              data-form-type="other"
               value={telegramPayload}
               onChange={(e) => setTelegramPayload(e.target.value)}
               placeholder={`Cole JSON do bot Telegram ou comandos:\n/monitorar Placa RTX 4060 Ti | 2100-2550 | kabum,amazon\n/add Notebook Dell Inspiron 2800-3400 amazon,magalu`}

@@ -15,8 +15,8 @@ import type {
 import {
   buildAffiliateUrl as buildBaseAffiliateUrl,
   buildSafeStoreInstallments,
-  DEFAULT_WHATSAPP_TEMPLATE,
   formatWhatsAppPromoMessage,
+  resolveSafeWhatsAppTemplate,
   sanitizeCoherentInstallments,
 } from '../src/utils/affiliate.ts';
 import {getCachedMlShortUrl} from './mlLinkBuilder.ts';
@@ -532,7 +532,7 @@ export function buildGroupDealMessage(
         : '';
 
   return formatWhatsAppPromoMessage({
-    template: botConfig.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE,
+    template: resolveSafeWhatsAppTemplate(botConfig.whatsappTemplate, 'buildGroupDealMessage'),
     productName: deal.productName,
     storeName: deal.storeName,
     oldPrice: deal.referencePrice,

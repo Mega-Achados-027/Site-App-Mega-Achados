@@ -6,6 +6,7 @@ import type {
   WhatsappGroupMirrorConfig,
   WhatsappGroupMirrorSource,
 } from '../src/types.ts';
+import {isValidWhatsAppTemplateForDispatch} from '../src/utils/affiliate.ts';
 
 export const DEFAULT_MIRROR_TARGET_GROUP_NAME = 'Mega Achados 📢';
 export const PENDING_MIRROR_JID_PREFIX = 'pending-match:';
@@ -367,10 +368,9 @@ function sanitizePersistentMirrorPayload(
       }
     : defaultCfg.channelMirror;
 
-  const rawTemplate =
-    typeof obj.whatsappTemplate === 'string' && obj.whatsappTemplate.trim()
-      ? obj.whatsappTemplate.slice(0, 4000)
-      : undefined;
+  const rawTemplate = isValidWhatsAppTemplateForDispatch(obj.whatsappTemplate)
+    ? obj.whatsappTemplate.slice(0, 4000)
+    : undefined;
 
   return {
     targetGroupJid,
@@ -437,10 +437,9 @@ export function saveMirrorConfigToDisk(
     if (!fs.existsSync(parentDir)) {
       fs.mkdirSync(parentDir, {recursive: true});
     }
-    const cleanTemplate =
-      typeof config.whatsappTemplate === 'string' && config.whatsappTemplate.trim()
-        ? config.whatsappTemplate.slice(0, 4000)
-        : undefined;
+    const cleanTemplate = isValidWhatsAppTemplateForDispatch(config.whatsappTemplate)
+      ? config.whatsappTemplate.slice(0, 4000)
+      : undefined;
     const payload: PersistentWhatsappMirrorConfig = {
       targetGroupJid: String(config.targetGroupJid || '').trim().slice(0, 120),
       targetGroupName:
@@ -564,7 +563,7 @@ export function resolveInitialMirrorConfig(
   ) {
     fallback.targetGroupName = existingDbValues.targetGroupName.trim().slice(0, 120);
   }
-  if (existingDbValues?.whatsappTemplate?.trim() && !fallback.whatsappTemplate) {
+  if (isValidWhatsAppTemplateForDispatch(existingDbValues?.whatsappTemplate) && !fallback.whatsappTemplate) {
     fallback.whatsappTemplate = existingDbValues.whatsappTemplate.slice(0, 4000);
   }
   saveMirrorConfigToDisk(dataDir, fallback);

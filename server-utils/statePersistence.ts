@@ -11,7 +11,12 @@ import type {
   MonthlySavingsEntry,
   WhatsappMirrorLogEntry,
 } from '../src/types.ts';
-import {DEFAULT_WHATSAPP_TEMPLATE, formatWhatsAppPromoMessage} from '../src/utils/affiliate.ts';
+import {
+  DEFAULT_WHATSAPP_TEMPLATE,
+  formatWhatsAppPromoMessage,
+  isValidWhatsAppTemplateForDispatch,
+  resolveSafeWhatsAppTemplate,
+} from '../src/utils/affiliate.ts';
 import {
   buildAffiliateUrl,
   buildCouponMeta,
@@ -330,7 +335,7 @@ export function createStatePersistence(dataDir: string) {
             parsed.botConfig.whatsappGroupName = DEFAULT_MIRROR_TARGET_GROUP_NAME;
           }
           if (
-            !parsed.botConfig?.whatsappTemplate?.trim() ||
+            !isValidWhatsAppTemplateForDispatch(parsed.botConfig?.whatsappTemplate) ||
             parsed.botConfig.whatsappTemplate.includes('OfertaRadar') ||
             parsed.botConfig.whatsappTemplate.startsWith('⚡ *MEGA ACHADOS 027 — OFERTA ENCONTRADA*')
           ) {
@@ -466,9 +471,9 @@ export function createStatePersistence(dataDir: string) {
             resolvedMirror.config.targetGroupName ||
             rawBotConfig.whatsappGroupName ||
             DEFAULT_MIRROR_TARGET_GROUP_NAME;
-          const resolvedTemplate = rawBotConfig.whatsappTemplate?.trim()
+          const resolvedTemplate = isValidWhatsAppTemplateForDispatch(rawBotConfig.whatsappTemplate)
             ? rawBotConfig.whatsappTemplate
-            : resolvedMirror.config.whatsappTemplate?.trim()
+            : isValidWhatsAppTemplateForDispatch(resolvedMirror.config.whatsappTemplate)
               ? resolvedMirror.config.whatsappTemplate
               : DEFAULT_WHATSAPP_TEMPLATE;
           const botConfig: BotConfig = {
@@ -631,7 +636,7 @@ export function createStatePersistence(dataDir: string) {
       ...initial.botConfig,
       whatsappGroupJid: resolvedMirror.config.targetGroupJid,
       whatsappGroupName: resolvedMirror.config.targetGroupName,
-      whatsappTemplate: resolvedMirror.config.whatsappTemplate?.trim()
+      whatsappTemplate: isValidWhatsAppTemplateForDispatch(resolvedMirror.config.whatsappTemplate)
         ? resolvedMirror.config.whatsappTemplate
         : initial.botConfig.whatsappTemplate,
       whatsappGroupMirror: sanitizeWhatsappGroupMirrorConfig(
@@ -661,7 +666,10 @@ export function createStatePersistence(dataDir: string) {
       saveMirrorConfigToDisk(dataDir, {
         targetGroupJid: snapshot.botConfig.whatsappGroupJid || '',
         targetGroupName: snapshot.botConfig.whatsappGroupName || DEFAULT_MIRROR_TARGET_GROUP_NAME,
-        whatsappTemplate: snapshot.botConfig.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE,
+        whatsappTemplate: resolveSafeWhatsAppTemplate(
+          snapshot.botConfig.whatsappTemplate,
+          'writeStateAtomically',
+        ),
         groupMirror: snapshot.botConfig.whatsappGroupMirror,
         channelMirror: snapshot.botConfig.whatsappChannelMirror,
       });

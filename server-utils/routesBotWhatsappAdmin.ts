@@ -10,9 +10,10 @@ import type {
 } from '../src/types.ts';
 import {
   buildSafeStoreInstallments,
-  DEFAULT_WHATSAPP_TEMPLATE,
   formatWhatsAppPromoMessage,
+  resolveSafeWhatsAppTemplate,
   sanitizeCoherentInstallments,
+  validateWhatsAppTemplateForSave,
 } from '../src/utils/affiliate.ts';
 import {buildSignedAndroidApkForUrl} from './apkSigner.ts';
 import {extractProductMetadataFromAnyUrl} from './customerLinkCompare.ts';
@@ -173,7 +174,10 @@ export function registerBotWhatsappAdminRoutes(
     saveMirrorConfigToDisk(dataDir, {
       targetGroupJid: snap.targetGroupJid,
       targetGroupName: snap.targetGroupName,
-      whatsappTemplate: getState().botConfig.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE,
+      whatsappTemplate: resolveSafeWhatsAppTemplate(
+        getState().botConfig.whatsappTemplate,
+        'whatsapp-direct/status',
+      ),
       groupMirror: snap.groupMirror,
       channelMirror: snap.channelMirror,
     });
@@ -319,6 +323,26 @@ export function registerBotWhatsappAdminRoutes(
     const previousTemplate = state.botConfig.whatsappTemplate;
     const previousGroupName = state.botConfig.whatsappGroupName;
 
+    let validatedIncomingTemplate: string | undefined;
+    if (body.whatsappTemplate !== undefined) {
+      const templateCheck = validateWhatsAppTemplateForSave(body.whatsappTemplate);
+      if (!templateCheck.valid) {
+        const rawLen =
+          typeof body.whatsappTemplate === 'string' ? body.whatsappTemplate.trim().length : 0;
+        console.warn(
+          `[BotConfig] Rejeitando tentativa de salvar whatsappTemplate inválido (len=${rawLen}, missing=${templateCheck.missingVariables.join(',') || 'min_length'}).`,
+        );
+        res.status(400).json({
+          error:
+            templateCheck.error ||
+            'Modelo da Mensagem WhatsApp inválido. Ele precisa conter {produto}, {link} e mais de 20 caracteres.',
+          errorCode: 'INVALID_WHATSAPP_TEMPLATE',
+        });
+        return;
+      }
+      validatedIncomingTemplate = String(body.whatsappTemplate).slice(0, 4000);
+    }
+
     state.botConfig = {
       ...state.botConfig,
       enabled: typeof body.enabled === 'boolean' ? body.enabled : state.botConfig.enabled,
@@ -359,9 +383,9 @@ export function registerBotWhatsappAdminRoutes(
           ? body.whatsappWebhookUrl
           : state.botConfig.whatsappWebhookUrl,
       whatsappTemplate:
-        typeof body.whatsappTemplate === 'string' && body.whatsappTemplate.trim()
-          ? body.whatsappTemplate.slice(0, 4000)
-          : state.botConfig.whatsappTemplate,
+        validatedIncomingTemplate !== undefined
+          ? validatedIncomingTemplate
+          : resolveSafeWhatsAppTemplate(state.botConfig.whatsappTemplate, 'botConfig.patch'),
       whatsappGroupMirror:
         body.whatsappGroupMirror !== undefined
           ? sanitizeWhatsappGroupMirrorConfig(
@@ -1501,7 +1525,10 @@ export function registerBotWhatsappAdminRoutes(
         usedMlOfficialShortlink,
         mlSessionConnected: isMlSessionConnected(),
         mlWarning,
-        template: state.botConfig.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE,
+        template: resolveSafeWhatsAppTemplate(
+          state.botConfig.whatsappTemplate,
+          'manual-deal/analyze',
+        ),
         groupName: state.botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027',
       });
     } catch (err) {
@@ -1942,7 +1969,10 @@ export function registerBotWhatsappAdminRoutes(
       const templateTestMessage = sampleDeal
         ? buildGroupDealMessage(sampleDeal, groupName, state.botConfig)
         : formatWhatsAppPromoMessage({
-            template: state.botConfig.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE,
+            template: resolveSafeWhatsAppTemplate(
+              state.botConfig.whatsappTemplate,
+              'whatsapp-direct/test',
+            ),
             productName: 'Produto de Teste · Mega Achados 027',
             storeName: 'Amazon BR',
             oldPrice: 299.9,

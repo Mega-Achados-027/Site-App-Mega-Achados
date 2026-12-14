@@ -622,6 +622,7 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
         {/* Left: Official Group + Sender Phone Setup */}
         <form
           onSubmit={handleSaveSenderAndGroupConfig}
+          autoComplete="off"
           className="lg:col-span-5 rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 p-5 sm:p-6 space-y-4"
         >
           <div>
@@ -641,6 +642,11 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
               </label>
               <input
                 type="text"
+                name="forwarder_group_label_config"
+                autoComplete="off"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-bwignore="true"
                 maxLength={100}
                 required
                 value={groupName}
@@ -657,6 +663,11 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
               </label>
               <input
                 type="url"
+                name="forwarder_group_invite_config"
+                autoComplete="off"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-bwignore="true"
                 maxLength={300}
                 value={groupInviteUrl}
                 onChange={(e) => setGroupInviteUrl(e.target.value)}
@@ -701,6 +712,11 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
                 </label>
                 <input
                   type="tel"
+                  name="forwarder_sender_phone_config"
+                  autoComplete="off"
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                  data-bwignore="true"
                   required
                   value={senderPhone}
                   onChange={(e) => setSenderPhone(e.target.value)}
@@ -715,6 +731,11 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
                 </label>
                 <input
                   type="text"
+                  name="forwarder_sender_label_config"
+                  autoComplete="off"
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                  data-bwignore="true"
                   maxLength={80}
                   required
                   value={senderDisplayName}
@@ -730,6 +751,11 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
                 </label>
                 <textarea
                   rows={2}
+                  name="forwarder_welcome_text_config"
+                  autoComplete="off"
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                  data-bwignore="true"
                   maxLength={400}
                   value={welcomeMessage}
                   onChange={(e) => setWelcomeMessage(e.target.value)}
@@ -773,6 +799,11 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
               </label>
               <input
                 type="url"
+                name="forwarder_webhook_endpoint_config"
+                autoComplete="off"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-bwignore="true"
                 value={webhookUrl}
                 onChange={(e) => setWebhookUrl(e.target.value)}
                 placeholder="https://sua-api-whatsapp.com/webhook (Evolution, Z-API, n8n...)"
@@ -780,6 +811,11 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
               />
               <input
                 type="text"
+                name="forwarder_group_jid_config"
+                autoComplete="off"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-bwignore="true"
                 maxLength={120}
                 value={groupJid}
                 onChange={(e) => setGroupJid(e.target.value)}
