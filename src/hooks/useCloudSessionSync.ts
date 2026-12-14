@@ -7,6 +7,7 @@ import type {
 } from '../types.ts';
 import {
   computeMirrorConfigSignature,
+  countResolvedMirrorJids,
   isMirrorConfigDefault,
   readWhatsappMirrorFromCloud,
   readWhatsappSessionFromCloud,
@@ -260,7 +261,7 @@ export function useCloudSessionSync() {
           // Non-fatal ML sync check
         }
 
-        // 3. WhatsApp Group & Channel Mirror Configs (once per serverBootId to keep Firestore quota minimal)
+        // 3. WhatsApp Group & Channel Mirror Configs (once per serverBootId, or again if real JIDs were reconciled)
         if (!cancelled && syncedMirrorBootIdRef.current !== currentBootId) {
           try {
             const mirrorStateRes = await fetch('/api/admin/whatsapp-mirror/cloud-state', {headers});
@@ -268,6 +269,7 @@ export function useCloudSessionSync() {
               const serverState = (await mirrorStateRes.json()) as {
                 serverBootId?: string;
                 mirrorUpdatedOnServer?: boolean;
+                hasPendingMatches?: boolean;
                 groupMirror?: WhatsappGroupMirrorConfig;
                 channelMirror?: WhatsappChannelMirrorConfig;
                 targetGroupJid?: string;
@@ -287,6 +289,10 @@ export function useCloudSessionSync() {
                   serverSnapshot.groupMirror,
                   serverSnapshot.channelMirror,
                 );
+                const serverResolvedCount = countResolvedMirrorJids(
+                  serverSnapshot.groupMirror,
+                  serverSnapshot.channelMirror,
+                );
                 const serverSig = computeMirrorConfigSignature(serverSnapshot);
 
                 const cloudRecord = await readWhatsappMirrorFromCloud();
@@ -296,14 +302,23 @@ export function useCloudSessionSync() {
                       cloudRecord.groupMirror,
                       cloudRecord.channelMirror,
                     );
+                    const cloudResolvedCount = countResolvedMirrorJids(
+                      cloudRecord.groupMirror,
+                      cloudRecord.channelMirror,
+                    );
                     const cloudSig = computeMirrorConfigSignature(cloudRecord);
 
                     const missingServerTargetGroup =
                       !serverSnapshot.targetGroupJid && Boolean(cloudRecord.targetGroupJid);
+                    const cloudHasMoreResolvedJids =
+                      !serverState.mirrorUpdatedOnServer &&
+                      cloudResolvedCount > serverResolvedCount;
 
                     if (
                       !serverState.mirrorUpdatedOnServer &&
-                      ((serverIsDefault && !cloudIsDefault) || missingServerTargetGroup)
+                      ((serverIsDefault && !cloudIsDefault) ||
+                        cloudHasMoreResolvedJids ||
+                        missingServerTargetGroup)
                     ) {
                       const restored = await restoreWhatsappMirrorFromCloud(headers, cloudRecord);
                       if (!cancelled && restored.restored) {
@@ -324,7 +339,9 @@ export function useCloudSessionSync() {
                         lastMirrorSignatureRef.current = restored.signature || cloudSig;
                       }
                     } else if (
-                      serverState.mirrorUpdatedOnServer &&
+                      (serverState.mirrorUpdatedOnServer ||
+                        serverResolvedCount > cloudResolvedCount ||
+                        (Boolean(serverSnapshot.targetGroupJid) && !cloudRecord.targetGroupJid)) &&
                       cloudSig !== serverSig &&
                       lastMirrorSignatureRef.current !== serverSig
                     ) {
@@ -337,7 +354,11 @@ export function useCloudSessionSync() {
                       syncedMirrorBootIdRef.current = effectiveBootId;
                       lastMirrorSignatureRef.current = cloudSig;
                     }
-                  } else if (!serverIsDefault || Boolean(serverSnapshot.targetGroupJid)) {
+                  } else if (
+                    !serverIsDefault ||
+                    serverResolvedCount > 0 ||
+                    Boolean(serverSnapshot.targetGroupJid)
+                  ) {
                     const saved = await saveWhatsappMirrorToCloud(headers, serverSnapshot);
                     if (!cancelled && saved.ok) {
                       syncedMirrorBootIdRef.current = effectiveBootId;

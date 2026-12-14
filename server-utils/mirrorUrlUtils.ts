@@ -702,10 +702,10 @@ export function stripCompetitorBrandingLines(text: string, sourceName?: string):
     }
 
     if (
-      /^(?:👉|👇|📲|🔥|🚨|💬|📢|⚡|✅)?\s*(?:entre|acesse|participe|link|nosso\s+grupo|nosso\s+canal|grupo\s+vip|canal\s+vip|instagram|telegram|tiktok|youtube)\b[^a-z0-9]*$/i.test(
+      /^(?:👉|👇|📲|🔥|🚨|💬|📢|⚡|✅)?\s*(?:entre|acesse|participe|link|nosso\s+grupo|nosso\s+canal|grupo\s+vip|canal\s+vip|grupo\s+de\s+promos?|canal\s+de\s+promos?|instagram|telegram|tiktok|youtube)\b[^a-z0-9]*$/i.test(
         norm,
       ) ||
-      /^(?:👉|👇|📲|🔥|🚨)?\s*(?:entre|acesse|participe|link)\s+(?:no|do|nosso)\s+(?:grupo|canal)\b/i.test(
+      /^(?:👉|👇|📲|🔥|🚨|⚡)?\s*(?:entre|acesse|participe|link)\s+(?:no|do|nosso)\s+(?:grupo|canal)\b/i.test(
         norm,
       )
     ) {
@@ -767,4 +767,162 @@ export function extractHintTitleFromPromoMessage(rawText: string): string {
       return /[a-zA-ZÀ-ÿ]{3,}/.test(line);
     });
   return candidateLines.slice(0, 2).join(' ').slice(0, 180);
+}
+
+const OFFER_URL_RE = /https?:\/\/[^\s<>"'\])]+/gi;
+const OFFER_PRICE_LINE_RE =
+  /(?:^|\s)(?:valor\s*:|por\s*:|de\s*r\$|apenas\s*r\$|💵|💰|🏷️)\s*r?\$?\s*\d|r\$\s*\d+[.,]\d{2}/i;
+const OFFER_FOOTER_SEPARATOR_RE =
+  /^(?:⚡|🔥|🚨|📢|👉|👇|📲|✅)?\s*(?:grupo\s+de\s+promos?|canal\s+de\s+promos?|mega\s*achados\s*027|━{4,}|─{4,}|-{5,})/i;
+const OFFER_START_MARKER_RE = /^(?:💥|🔥|🚨|⚡|🛒|🎁|🏷️|✅)\s*[A-Za-zÀ-ÿ0-9]/;
+
+function extractDistinctStoreProductUrls(text: string): string[] {
+  const matches = text.match(OFFER_URL_RE) || [];
+  const seen = new Set<string>();
+  const productUrls: string[] = [];
+  for (const m of matches) {
+    const clean = m.replace(/[.,;!?)]+$/, '');
+    if (!clean || seen.has(clean)) continue;
+    // Ignore own site footer and generic invite links when counting distinct product offers
+    if (
+      /megaachados027\.onrender\.com|chat\.whatsapp\.com|whatsapp\.com\/channel|t\.me\/|instagram\.com/i.test(
+        clean,
+      )
+    ) {
+      continue;
+    }
+    seen.add(clean);
+    productUrls.push(clean);
+  }
+  return productUrls;
+}
+
+/**
+ * Splits a multi-offer digest/concatenated message (e.g. 2-3 offers separated by repeated footers
+ * like "⚡ GRUPO de PROMOS!" or repeated "💥 Product ... URL" blocks) into strictly isolated
+ * single-offer text blocks so each offer is processed, validated, and dispatched individually.
+ */
+export function splitMultiOfferPromoMessage(rawText: string): {
+  blocks: string[];
+  wasSplit: boolean;
+} {
+  const normalized = String(rawText || '').replace(/\r\n?/g, '\n').trim();
+  if (!normalized) return {blocks: [], wasSplit: false};
+
+  const productUrls = extractDistinctStoreProductUrls(normalized);
+  if (productUrls.length <= 1) {
+    return {blocks: [normalized], wasSplit: false};
+  }
+
+  const lines = normalized.split('\n');
+  const blocks: string[] = [];
+  let currentLines: string[] = [];
+  let currentHasUrl = false;
+  let currentHasPrice = false;
+
+  const flushCurrent = () => {
+    const joined = currentLines.join('\n').trim();
+    if (joined) blocks.push(joined);
+    currentLines = [];
+    currentHasUrl = false;
+    currentHasPrice = false;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    const lineUrls = extractDistinctStoreProductUrls(trimmed);
+    const lineHasPrice = OFFER_PRICE_LINE_RE.test(trimmed);
+
+    // Explicit repeated footer separator right after a completed offer block
+    if (currentHasUrl && OFFER_FOOTER_SEPARATOR_RE.test(trimmed)) {
+      flushCurrent();
+      continue;
+    }
+
+    // New offer title marker (e.g. "💥PHILIPS..." / "💥 Machenike...") after an offer already had a URL
+    if (
+      currentHasUrl &&
+      trimmed.length >= 8 &&
+      lineUrls.length === 0 &&
+      (OFFER_START_MARKER_RE.test(trimmed) || (currentHasPrice && !trimmed.startsWith('http')))
+    ) {
+      // Only start a new block if remaining text contains another product URL
+      const remainingText = lines.slice(i).join('\n');
+      if (extractDistinctStoreProductUrls(remainingText).length >= 1) {
+        flushCurrent();
+      }
+    }
+
+    // If a second distinct product URL appears after the first offer already had price + URL
+    if (currentHasUrl && currentHasPrice && lineUrls.length > 0 && currentLines.length >= 2) {
+      flushCurrent();
+    }
+
+    currentLines.push(line);
+    if (lineUrls.length > 0) currentHasUrl = true;
+    if (lineHasPrice) currentHasPrice = true;
+  }
+
+  flushCurrent();
+
+  const validBlocks = blocks.filter((b) => extractDistinctStoreProductUrls(b).length > 0);
+  if (validBlocks.length >= 2) {
+    return {blocks: validBlocks, wasSplit: true};
+  }
+
+  return {blocks: [normalized], wasSplit: false};
+}
+
+/**
+ * Pre-send safety check verifying that a mirrored message contains at most 1 product offer
+ * and no duplicated footers or stacked promo blocks.
+ */
+export function validateSingleOfferMirroredMessage(message: string): {
+  valid: boolean;
+  reason?: string;
+} {
+  const clean = String(message || '').trim();
+  if (!clean) {
+    return {valid: false, reason: 'Mensagem espelhada vazia.'};
+  }
+
+  const footerMatches = clean.match(/megaachados027\.onrender\.com/gi) || [];
+  if (footerMatches.length > 1) {
+    return {
+      valid: false,
+      reason: `Rodapé duplicado detectado (${footerMatches.length} ocorrências) — bloqueado para evitar encavalamento.`,
+    };
+  }
+
+  const grupoPromosMatches = clean.match(/grupo\s+de\s+promos/gi) || [];
+  if (grupoPromosMatches.length >= 2) {
+    return {
+      valid: false,
+      reason: 'Múltiplos blocos de promoção concatenados detectados antes do envio.',
+    };
+  }
+
+  const distinctProductUrls = extractDistinctStoreProductUrls(clean);
+  if (distinctProductUrls.length > 2) {
+    return {
+      valid: false,
+      reason: `Mais de 1 oferta detectada na mesma legenda (${distinctProductUrls.length} links de produto distintos).`,
+    };
+  }
+
+  if (distinctProductUrls.length === 2) {
+    // Allow 2 URLs only if they belong to the same offer (no multiple price blocks / repeated offer headers)
+    const priceBlockLines = clean
+      .split('\n')
+      .filter((line) => /(?:valor\s*:|por\s*:|💵|💰)/i.test(line.trim()));
+    if (priceBlockLines.length >= 2) {
+      return {
+        valid: false,
+        reason: 'Duas ofertas distintas detectadas na mesma legenda (2 preços + 2 links).',
+      };
+    }
+  }
+
+  return {valid: true};
 }

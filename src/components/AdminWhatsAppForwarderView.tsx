@@ -108,7 +108,7 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
     forwarderSettings?.senderDisplayName || 'Mega Achados 027',
   );
   const [groupName, setGroupName] = useState<string>(
-    forwarderSettings?.groupName || botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027',
+    botConfig.whatsappGroupName || forwarderSettings?.groupName || 'Mega Achados 📢',
   );
   const [groupInviteUrl, setGroupInviteUrl] = useState<string>(
     forwarderSettings?.groupInviteUrl || botConfig.whatsappGroupInviteUrl || '',
@@ -172,7 +172,10 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
   useEffect(() => {
     setWebhookUrl(botConfig.whatsappWebhookUrl || '');
     setGroupJid(botConfig.whatsappGroupJid || '');
-  }, [botConfig.whatsappWebhookUrl, botConfig.whatsappGroupJid]);
+    if (botConfig.whatsappGroupName?.trim()) {
+      setGroupName(botConfig.whatsappGroupName.trim());
+    }
+  }, [botConfig.whatsappWebhookUrl, botConfig.whatsappGroupJid, botConfig.whatsappGroupName]);
 
   useEffect(() => {
     if (!whatsappQueueStatus?.nextSendAt && !whatsappQueueStatus?.nextDelaySec) {
@@ -279,7 +282,7 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
 
     setSavingSettings(true);
     try {
-      const cleanGroupName = groupName.trim() || 'Grupo VIP Mega Achados 027';
+      const cleanGroupName = groupName.trim() || 'Mega Achados 📢';
       await saveForwarderSettings({
         senderPhone: normalizedPhone,
         senderDisplayName: senderDisplayName.trim() || 'Mega Achados 027',
@@ -473,7 +476,7 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
 
   const hasWebhookConfigured = Boolean(botConfig.whatsappWebhookUrl?.trim());
   const currentGroupName =
-    forwarderSettings?.groupName || botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027';
+    botConfig.whatsappGroupName || forwarderSettings?.groupName || 'Mega Achados 📢';
 
   return (
     <div className="space-y-6">

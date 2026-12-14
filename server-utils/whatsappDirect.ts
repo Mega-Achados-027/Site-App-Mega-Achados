@@ -24,6 +24,7 @@ import {
   type NewsletterMetadata,
   type WASocket,
 } from '@whiskeysockets/baileys';
+import {isRealWhatsappChannelJid} from './whatsappMirrorConfigStore.ts';
 
 export type WhatsappDirectStatus =
   | 'disconnected'
@@ -103,6 +104,12 @@ export interface WhatsappSendMediaOptions {
   imageMimetype?: string | null;
 }
 
+export interface IncomingWhatsappMediaBuffer {
+  buffer: Buffer;
+  mimetype: string;
+  ownerMessageId: string;
+}
+
 export interface IncomingWhatsappGroupMessage {
   messageId: string;
   groupJid: string;
@@ -110,7 +117,7 @@ export interface IncomingWhatsappGroupMessage {
   text: string;
   timestampMs: number;
   hasImage: boolean;
-  downloadImage: () => Promise<{buffer: Buffer; mimetype: string} | null>;
+  downloadImage: () => Promise<IncomingWhatsappMediaBuffer | null>;
 }
 
 export interface IncomingWhatsappChannelMessage {
@@ -120,7 +127,7 @@ export interface IncomingWhatsappChannelMessage {
   text: string;
   timestampMs: number;
   hasImage: boolean;
-  downloadImage: () => Promise<{buffer: Buffer; mimetype: string} | null>;
+  downloadImage: () => Promise<IncomingWhatsappMediaBuffer | null>;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -231,6 +238,7 @@ let onIncomingGroupMessageCallback:
 let onIncomingChannelMessageCallback:
   | ((msg: IncomingWhatsappChannelMessage) => void | Promise<void>)
   | null = null;
+let onChannelDiscoveredCallback: ((channel: WhatsappDirectChannel) => void) | null = null;
 
 const BRASILIA_LOG_FORMATTER = new Intl.DateTimeFormat('pt-BR', {
   timeZone: 'America/Sao_Paulo',
@@ -554,15 +562,32 @@ export function setWhatsappDirectIncomingChannelMessageListener(
   onIncomingChannelMessageCallback = cb;
 }
 
+export function setWhatsappDirectChannelDiscoveredListener(
+  cb: (channel: WhatsappDirectChannel) => void,
+) {
+  onChannelDiscoveredCallback = cb;
+}
+
+export function getWhatsappGroupSubjectFromCache(jid: string): string | null {
+  const clean = String(jid || '').trim();
+  if (!clean) return null;
+  const cachedMeta = groupMetadataCache.get(clean)?.data;
+  if (cachedMeta?.subject && cachedMeta.subject.trim()) {
+    return cachedMeta.subject.trim();
+  }
+  const fromList = cachedGroups.find((g) => g.id === clean);
+  return fromList?.subject?.trim() || null;
+}
+
 function recordDiscoveredChannel(candidate: Partial<WhatsappDirectChannel> & {id: string}) {
   const jid = String(candidate.id || '').trim();
-  if (!jid || !jid.endsWith('@newsletter')) return;
+  if (!isRealWhatsappChannelJid(jid)) return;
   const existing = discoveredChannelsMap.get(jid);
   const nextName =
     (typeof candidate.name === 'string' && candidate.name.trim() && candidate.name.trim() !== jid
       ? candidate.name.trim()
       : existing?.name) || jid;
-  discoveredChannelsMap.set(jid, {
+  const nextEntry: WhatsappDirectChannel = {
     id: jid,
     name: nextName.slice(0, 120),
     inviteCode: candidate.inviteCode || existing?.inviteCode,
@@ -572,7 +597,17 @@ function recordDiscoveredChannel(candidate: Partial<WhatsappDirectChannel> & {id
         : existing?.subscribers,
     verified:
       typeof candidate.verified === 'boolean' ? candidate.verified : existing?.verified,
-  });
+  };
+  discoveredChannelsMap.set(jid, nextEntry);
+  const nameNewlyResolved =
+    nextEntry.name !== jid && (!existing || existing.name === jid || existing.name !== nextEntry.name);
+  if (nameNewlyResolved && onChannelDiscoveredCallback) {
+    try {
+      onChannelDiscoveredCallback(nextEntry);
+    } catch {
+      // Non-fatal listener error
+    }
+  }
 }
 
 function normalizeNewsletterMetadata(
@@ -2104,17 +2139,22 @@ export async function startWhatsappDirectConnection(options?: {
           const text = extractTextFromIncomingMessage(unwrapped);
           if (!text) continue;
 
+          const capturedMessageId = messageId;
+          const capturedWebMsg = webMsg;
+          const capturedUnwrapped = unwrapped;
           const hasImage = Boolean(
-            unwrapped?.imageMessage ||
-              (unwrapped?.extendedTextMessage?.jpegThumbnail &&
-                Buffer.from(unwrapped.extendedTextMessage.jpegThumbnail as Uint8Array).length >= 300),
+            capturedUnwrapped?.imageMessage ||
+              (capturedUnwrapped?.extendedTextMessage?.jpegThumbnail &&
+                Buffer.from(capturedUnwrapped.extendedTextMessage.jpegThumbnail as Uint8Array)
+                  .length >= 300),
           );
-          const downloadImage = async (): Promise<{buffer: Buffer; mimetype: string} | null> => {
+          const downloadImage = async (): Promise<IncomingWhatsappMediaBuffer | null> => {
             if (!hasImage) return null;
             return downloadIncomingWhatsappImage(
-              webMsg,
-              unwrapped,
+              capturedWebMsg,
+              capturedUnwrapped,
               sock,
+              capturedMessageId,
               isChannelMsg
                 ? 'Timeout ao baixar imagem da mensagem do canal.'
                 : 'Timeout ao baixar imagem da mensagem do grupo.',
@@ -2137,17 +2177,33 @@ export async function startWhatsappDirectConnection(options?: {
           } else if (isChannelMsg) {
             const channelListener = onIncomingChannelMessageCallback;
             if (!channelListener) continue;
-            const knownChannel = discoveredChannelsMap.get(remoteJid);
-            const payload: IncomingWhatsappChannelMessage = {
-              messageId,
-              channelJid: remoteJid,
-              channelName: knownChannel?.name,
-              text,
-              timestampMs,
-              hasImage,
-              downloadImage,
+            const emitChannelMessage = async () => {
+              let knownChannel = discoveredChannelsMap.get(remoteJid);
+              if (!knownChannel || !knownChannel.name || knownChannel.name === remoteJid) {
+                try {
+                  const meta = await withTimeout(
+                    sock.newsletterMetadata('jid', remoteJid),
+                    3_500,
+                    'Channel metadata timeout',
+                  );
+                  const normalized = normalizeNewsletterMetadata(meta, remoteJid);
+                  if (normalized) knownChannel = normalized;
+                } catch {
+                  // Keep fallback
+                }
+              }
+              const payload: IncomingWhatsappChannelMessage = {
+                messageId,
+                channelJid: remoteJid,
+                channelName: knownChannel?.name,
+                text,
+                timestampMs,
+                hasImage,
+                downloadImage,
+              };
+              await Promise.resolve(channelListener(payload));
             };
-            void Promise.resolve(channelListener(payload)).catch(() => {});
+            void emitChannelMessage().catch(() => {});
           }
         } catch {
           // Ignore malformed individual incoming message
@@ -2723,7 +2779,7 @@ export async function listWhatsappDirectChannels(
   }> = [],
 ): Promise<WhatsappDirectChannel[]> {
   for (const item of knownChannels) {
-    if (item?.jid && item.jid.endsWith('@newsletter')) {
+    if (item?.jid && isRealWhatsappChannelJid(item.jid)) {
       recordDiscoveredChannel({
         id: item.jid,
         name: item.name,
@@ -2766,7 +2822,7 @@ export async function subscribeWhatsappDirectChannels(jids: string[]): Promise<n
   if (!isWhatsappDirectConnected() || !sock) return 0;
 
   const uniqueJids = Array.from(
-    new Set(jids.map((j) => String(j || '').trim()).filter((j) => j.endsWith('@newsletter'))),
+    new Set(jids.map((j) => String(j || '').trim()).filter((j) => isRealWhatsappChannelJid(j))),
   ).slice(0, 15);
 
   let subscribedCount = 0;
@@ -2802,7 +2858,7 @@ export async function pollWhatsappDirectChannels(
   }
 
   const uniqueJids = Array.from(
-    new Set(jids.map((j) => String(j || '').trim()).filter((j) => j.endsWith('@newsletter'))),
+    new Set(jids.map((j) => String(j || '').trim()).filter((j) => isRealWhatsappChannelJid(j))),
   ).slice(0, 15);
 
   let checked = 0;
@@ -2855,8 +2911,11 @@ export async function pollWhatsappDirectChannels(
             messageTimestamp: Math.floor(timestampMs / 1000),
           });
 
+          const capturedChannelMessageId = messageId;
+          const capturedSyntheticWebMsg = syntheticWebMsg;
+          const capturedChannelUnwrapped = unwrapped;
           const payload: IncomingWhatsappChannelMessage = {
-            messageId,
+            messageId: capturedChannelMessageId,
             channelJid: jid,
             channelName: knownChannel?.name,
             text,
@@ -2865,9 +2924,10 @@ export async function pollWhatsappDirectChannels(
             downloadImage: async () => {
               if (!hasImage) return null;
               return downloadIncomingWhatsappImage(
-                syntheticWebMsg,
-                unwrapped,
+                capturedSyntheticWebMsg,
+                capturedChannelUnwrapped,
                 sock,
+                capturedChannelMessageId,
                 'Timeout ao baixar imagem do post do canal.',
               );
             },
@@ -2950,11 +3010,12 @@ async function downloadIncomingWhatsappImage(
   webMsg: proto.IWebMessageInfo,
   unwrapped: proto.IMessage | null | undefined,
   sock: ReturnType<typeof makeWASocket>,
+  ownerMessageId: string,
   timeoutLabel: string,
-): Promise<{buffer: Buffer; mimetype: string} | null> {
+): Promise<IncomingWhatsappMediaBuffer | null> {
   const imgMsg = unwrapped?.imageMessage;
 
-  // 1. Standard Baileys decrypted media download (works for encrypted group images & encrypted channels)
+  // 1. Standard Baileys decrypted media download in memory (never uses a shared temp file on disk)
   if (imgMsg) {
     try {
       const rawBuf = (await withTimeout(
@@ -2973,7 +3034,11 @@ async function downloadIncomingWhatsappImage(
       if (Buffer.isBuffer(rawBuf) && rawBuf.length >= 300 && rawBuf.length <= MAX_IMAGE_BYTES) {
         const declaredMime = String(imgMsg.mimetype || '');
         const detectedMime = detectImageMimeFromBuffer(rawBuf, declaredMime) || 'image/jpeg';
-        return {buffer: rawBuf, mimetype: detectedMime};
+        return {
+          buffer: Buffer.from(rawBuf),
+          mimetype: detectedMime,
+          ownerMessageId,
+        };
       }
     } catch {
       // Fall through to plaintext newsletter directPath / URL fallback
@@ -2989,7 +3054,13 @@ async function downloadIncomingWhatsappImage(
     }
     for (const candidateUrl of directCandidates) {
       const fetched = await fetchSafeWhatsappImage(candidateUrl);
-      if (fetched) return fetched;
+      if (fetched) {
+        return {
+          buffer: Buffer.from(fetched.buffer),
+          mimetype: fetched.mimetype,
+          ownerMessageId,
+        };
+      }
     }
 
     // 3. Fallback to embedded jpegThumbnail on imageMessage if substantial enough
@@ -2997,7 +3068,7 @@ async function downloadIncomingWhatsappImage(
       const thumbBuf = Buffer.from(imgMsg.jpegThumbnail as Uint8Array);
       if (thumbBuf.length >= 1_500 && thumbBuf.length <= MAX_IMAGE_BYTES) {
         const mime = detectImageMimeFromBuffer(thumbBuf, 'image/jpeg') || 'image/jpeg';
-        return {buffer: thumbBuf, mimetype: mime};
+        return {buffer: thumbBuf, mimetype: mime, ownerMessageId};
       }
     }
   }
@@ -3008,7 +3079,7 @@ async function downloadIncomingWhatsappImage(
     const thumbBuf = Buffer.from(extThumb as Uint8Array);
     if (thumbBuf.length >= 2_000 && thumbBuf.length <= MAX_IMAGE_BYTES) {
       const mime = detectImageMimeFromBuffer(thumbBuf, 'image/jpeg') || 'image/jpeg';
-      return {buffer: thumbBuf, mimetype: mime};
+      return {buffer: thumbBuf, mimetype: mime, ownerMessageId};
     }
   }
 

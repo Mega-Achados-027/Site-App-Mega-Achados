@@ -48,13 +48,39 @@ interface AdminWhatsAppChannelMirrorPanelProps {
 }
 
 const DEFAULT_CONFIG: WhatsappChannelMirrorConfig = {
-  enabled: false,
-  sourceChannels: [],
+  enabled: true,
+  sourceChannels: [
+    {
+      jid: 'pending-match:channel-1@newsletter',
+      name: 'Garimpos do Math 😱 Ofertas & Cupons Exclusivos',
+    },
+    {
+      jid: 'pending-match:channel-2@newsletter',
+      name: 'Mariu (Promoções e Indicações)',
+    },
+    {
+      jid: 'pending-match:channel-3@newsletter',
+      name: 'PromoNation - Ofertas',
+    },
+  ],
   onlyWithConvertedAffiliateLink: true,
   replaceCompetitorInvites: true,
   appendFooter: true,
   preserveImage: true,
 };
+
+function normalizeMirrorName(raw: string): string {
+  return String(raw || '')
+    .normalize('NFC')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLocaleLowerCase('pt-BR');
+}
+
+function isPendingJid(jid: string): boolean {
+  return String(jid || '').trim().toLowerCase().startsWith('pending-match:');
+}
 
 function formatSubscribersCount(count?: number): string {
   if (typeof count !== 'number' || !Number.isFinite(count) || count < 0) return '';
@@ -80,7 +106,9 @@ export const AdminWhatsAppChannelMirrorPanel: React.FC<AdminWhatsAppChannelMirro
     () => ({
       ...DEFAULT_CONFIG,
       ...(config || {}),
-      sourceChannels: Array.isArray(config?.sourceChannels) ? config.sourceChannels : [],
+      sourceChannels: Array.isArray(config?.sourceChannels)
+        ? config.sourceChannels
+        : DEFAULT_CONFIG.sourceChannels,
     }),
     [config],
   );
@@ -138,6 +166,39 @@ export const AdminWhatsAppChannelMirrorPanel: React.FC<AdminWhatsAppChannelMirro
     setPreserveImage(effectiveInitial.preserveImage);
   }, [effectiveInitial]);
 
+  // Ensure freshest persisted channel mirror config is loaded directly from backend when page opens
+  useEffect(() => {
+    if (!isAdmin) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const headers = await getAdminAuthHeaders();
+        if (cancelled || !headers.Authorization) return;
+        const res = await fetch('/api/admin/whatsapp-channel-mirror/status', {
+          headers,
+          cache: 'no-store',
+        });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as {config?: WhatsappChannelMirrorConfig};
+        if (data.config && !cancelled) {
+          setEnabled(data.config.enabled);
+          setSourceChannels(
+            Array.isArray(data.config.sourceChannels) ? data.config.sourceChannels : [],
+          );
+          setOnlyWithConvertedAffiliateLink(data.config.onlyWithConvertedAffiliateLink);
+          setReplaceCompetitorInvites(data.config.replaceCompetitorInvites);
+          setAppendFooter(data.config.appendFooter);
+          setPreserveImage(data.config.preserveImage);
+        }
+      } catch {
+        // Non-fatal; WebSocket snapshot already keeps state synced
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, getAdminAuthHeaders]);
+
   const loadChannels = useCallback(async () => {
     if (!isAdmin) return;
     setLoadingChannels(true);
@@ -162,14 +223,27 @@ export const AdminWhatsAppChannelMirrorPanel: React.FC<AdminWhatsAppChannelMirro
   }, [whatsappConnected, loadChannels]);
 
   const selectedJids = useMemo(() => new Set(sourceChannels.map((c) => c.jid)), [sourceChannels]);
+  const selectedNormNames = useMemo(
+    () => new Set(sourceChannels.map((c) => normalizeMirrorName(c.name)).filter(Boolean)),
+    [sourceChannels],
+  );
 
   // Merge discovered channels + already selected channels so saved ones always appear even before discovery
   const mergedChannels = useMemo<WhatsappDirectChannel[]>(() => {
     const byId = new Map<string, WhatsappDirectChannel>();
+    const liveNormNames = new Set<string>();
     for (const ch of availableChannels) {
       byId.set(ch.id, ch);
+      if (ch.name && ch.name !== ch.id) {
+        const norm = normalizeMirrorName(ch.name);
+        if (norm) liveNormNames.add(norm);
+      }
     }
     for (const src of sourceChannels) {
+      const norm = normalizeMirrorName(src.name);
+      if (isPendingJid(src.jid) && norm && liveNormNames.has(norm)) {
+        continue;
+      }
       const existing = byId.get(src.jid);
       if (!existing) {
         byId.set(src.jid, {
@@ -203,10 +277,19 @@ export const AdminWhatsAppChannelMirrorPanel: React.FC<AdminWhatsAppChannelMirro
 
   const toggleSourceChannel = (channel: WhatsappDirectChannel) => {
     setSaveFeedback(null);
+    const channelNorm = normalizeMirrorName(channel.name);
     setSourceChannels((prev) => {
-      const exists = prev.some((item) => item.jid === channel.id);
+      const exists = prev.some(
+        (item) =>
+          item.jid === channel.id ||
+          (channelNorm && normalizeMirrorName(item.name) === channelNorm),
+      );
       if (exists) {
-        return prev.filter((item) => item.jid !== channel.id);
+        return prev.filter(
+          (item) =>
+            item.jid !== channel.id &&
+            (!channelNorm || normalizeMirrorName(item.name) !== channelNorm),
+        );
       }
       if (prev.length >= 15) return prev;
       return [
@@ -548,7 +631,7 @@ export const AdminWhatsAppChannelMirrorPanel: React.FC<AdminWhatsAppChannelMirro
             <span>
               Destino:{' '}
               <strong className="text-zinc-950 dark:text-white">
-                {targetGroupName || 'Grupo Oficial'}
+                {targetGroupName || 'Mega Achados 📢'}
               </strong>
               {' · '}
               <span>Fila anti-banimento 30s–100s</span>
@@ -571,7 +654,8 @@ export const AdminWhatsAppChannelMirrorPanel: React.FC<AdminWhatsAppChannelMirro
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>
                 Selecione primeiro o seu <strong>Grupo Oficial de destino</strong> no painel do QR
-                Code acima para receber as promoções convertidas dos canais.
+                Code acima (ou reconecte o WhatsApp para vincular automaticamente{' '}
+                <strong>{targetGroupName || 'Mega Achados 📢'}</strong>).
               </span>
             </div>
           )}
@@ -624,17 +708,25 @@ export const AdminWhatsAppChannelMirrorPanel: React.FC<AdminWhatsAppChannelMirro
 
           {/* Channel Selection Area */}
           {!whatsappConnected ? (
-            <div className="p-5 rounded-xl border border-dashed border-zinc-300 dark:border-zinc-700 bg-zinc-50/60 dark:bg-[#0B0C10] text-center space-y-1.5">
-              <Radio className="w-7 h-7 text-zinc-400 mx-auto" />
-              <p className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-                Conecte seu WhatsApp pelo QR Code acima para adicionar e espelhar canais
-              </p>
-              <p className="text-[11px] text-zinc-500 dark:text-zinc-400 max-w-md mx-auto">
-                Com o WhatsApp conectado, cole o link de qualquer Canal do WhatsApp (
-                <span className="font-mono-num">whatsapp.com/channel/...</span>) ou selecione os
-                canais detectados na sua conta. Você já pode testar o conversor manual ao lado mesmo
-                desconectado.
-              </p>
+            <div className="space-y-2.5">
+              <div className="p-5 rounded-xl border border-dashed border-zinc-300 dark:border-zinc-700 bg-zinc-50/60 dark:bg-[#0B0C10] text-center space-y-1.5">
+                <Radio className="w-7 h-7 text-zinc-400 mx-auto" />
+                <p className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                  Conecte seu WhatsApp pelo QR Code acima para adicionar e espelhar canais
+                </p>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400 max-w-md mx-auto">
+                  Assim que o WhatsApp reconectar, os canais salvos abaixo serão vinculados
+                  automaticamente pelo ID ou nome exato e voltarão a ser monitorados.
+                </p>
+              </div>
+              {sourceChannels.length > 0 && (
+                <p className="text-[11px] text-zinc-600 dark:text-zinc-400">
+                  Canais salvos ({sourceChannels.length}):{' '}
+                  <span className="font-medium text-zinc-900 dark:text-zinc-200">
+                    {sourceChannels.map((c) => c.name).join(' · ')}
+                  </span>
+                </p>
+              )}
             </div>
           ) : (
             <div className="space-y-2.5">
@@ -663,7 +755,9 @@ export const AdminWhatsAppChannelMirrorPanel: React.FC<AdminWhatsAppChannelMirro
                   </div>
                 ) : (
                   selectableChannels.map((ch) => {
-                    const checked = selectedJids.has(ch.id);
+                    const checked =
+                      selectedJids.has(ch.id) ||
+                      selectedNormNames.has(normalizeMirrorName(ch.name));
                     const subsLabel = formatSubscribersCount(ch.subscribers);
                     return (
                       <label
@@ -692,7 +786,9 @@ export const AdminWhatsAppChannelMirrorPanel: React.FC<AdminWhatsAppChannelMirro
                               )}
                             </p>
                             <p className="text-[11px] text-zinc-500 dark:text-zinc-400 font-mono-num truncate">
-                              {subsLabel || ch.id}
+                              {isPendingJid(ch.id)
+                                ? 'Aguardando sincronização do WhatsApp (vinculação automática por nome)'
+                                : subsLabel || ch.id}
                             </p>
                           </div>
                         </div>

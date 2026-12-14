@@ -15,9 +15,11 @@ import {
   isBlockedOrUnwrappedCompetitorUrl,
   isCompetitorInviteOrChannelUrl,
   normalizeKnownAffiliatePath,
+  splitMultiOfferPromoMessage,
   stripCompetitorAffiliateParams,
   stripCompetitorBrandingLines,
   unwrapPromoShortlinkUrl,
+  validateSingleOfferMirroredMessage,
 } from './mirrorUrlUtils.ts';
 import {
   generateMlAffiliateLinkWithSession,
@@ -33,24 +35,23 @@ import {
   isWithinBotSchedule,
 } from './radarStateUtils.ts';
 import {matchConfiguredStore} from './storeCatalogData.ts';
-import {
-  normalizeSearchTokens,
-  scoreTitleMatch,
-  verifyDealProductExistsOnStore,
-} from './storeScrapers.ts';
+import {verifyDealProductExistsOnStore} from './storeScrapers.ts';
 import {isTelegramGroupReady, sendToConfiguredTelegramGroup} from './telegramGroupSender.ts';
 import {
   canAutoHealWhatsappDirect,
   ensureWhatsappDirectConnected,
   fetchSafeWhatsappImage,
   formatBrasiliaTimestamp,
+  getWhatsappGroupSubjectFromCache,
   isWhatsappDirectConnected,
   recoverWhatsappDirectAfterSocketError,
   runWhatsappDirectHealthCheck,
   sendWhatsappDirectToGroup,
   type IncomingWhatsappChannelMessage,
   type IncomingWhatsappGroupMessage,
+  type IncomingWhatsappMediaBuffer,
 } from './whatsappDirect.ts';
+import {isPendingMirrorJid, mirrorNamesMatch} from './whatsappMirrorConfigStore.ts';
 
 export interface WhatsappDispatchEngineDeps {
   getState: () => AppStateSnapshot;
@@ -81,10 +82,12 @@ type WhatsappQueuedGroupItem =
       kind: 'mirror';
       queueKey: string;
       mirrorEntryId: string;
+      sourceMessageId: string;
       title: string;
       message: string;
       imageBuffer?: Buffer | null;
       imageMimetype?: string | null;
+      mediaOwnerMessageId?: string | null;
     };
 
 const WHATSAPP_QUEUE_MIN_DELAY_SEC = 30;
@@ -107,7 +110,6 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     applyFirstPeriodGreeting,
     commitPeriodGreetingSent,
     resolveVerifiedImageForDeal,
-    searchProductAcrossConfiguredStores,
     refreshStoreCoupons,
   } = deps;
 
@@ -116,7 +118,26 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
   const whatsappDealAutoRetryCount = new Map<string, number>();
   const mirroredPromoDedupeMap = new Map<string, number>();
 
+  // Strict FIFO sequential ingress queue for incoming mirrored messages (1 message processed at a time)
+  type IncomingMirrorJob = {
+    sourceType: 'group' | 'channel';
+    sourceJid: string;
+    sourceName: string;
+    messageId: string;
+    text: string;
+    hasImage: boolean;
+    downloadImage: () => Promise<IncomingWhatsappMediaBuffer | null>;
+    onlyWithConvertedAffiliateLink: boolean;
+    replaceCompetitorInvites: boolean;
+    appendFooter: boolean;
+    preserveImage: boolean;
+  };
+  const mirrorIngressQueue: IncomingMirrorJob[] = [];
+  const mirrorIngressQueuedIds = new Set<string>();
+  let isMirrorIngressRunning = false;
+
   let isWhatsappQueueWorkerRunning = false;
+  let activeQueueWorkerToken = 0;
   let whatsappQueueWorkerStartedAtMs = 0;
   let whatsappQueueItemStartedAtMs = 0;
   let lastWhatsappQueueDispatchMs = 0;
@@ -498,8 +519,9 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         Date.now() - whatsappQueueWorkerStartedAtMs > 240_000
       ) {
         console.warn(
-          `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Lock antigo detectado (>4min); reiniciando worker da fila e verificando saúde do socket.`,
+          `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Lock antigo detectado (>4min); invalidando worker anterior e reiniciando fila.`,
         );
+        activeQueueWorkerToken += 1;
         isWhatsappQueueWorkerRunning = false;
         whatsappQueueWorkerStartedAtMs = 0;
         whatsappQueueItemStartedAtMs = 0;
@@ -512,6 +534,7 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     const initialBotConfig = getState().botConfig;
     if (!initialBotConfig.enabled || !isWithinBotSchedule(initialBotConfig)) return;
 
+    const myWorkerToken = ++activeQueueWorkerToken;
     isWhatsappQueueWorkerRunning = true;
     whatsappQueueWorkerStartedAtMs = Date.now();
     whatsappQueueStatus = {
@@ -523,6 +546,7 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
 
     try {
       while (whatsappGroupQueue.length > 0) {
+        if (myWorkerToken !== activeQueueWorkerToken) return;
         whatsappQueueWorkerStartedAtMs = Date.now();
         const botConfig = getState().botConfig;
         if (!botConfig.enabled || !isWithinBotSchedule(botConfig)) {
@@ -542,6 +566,8 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
           };
           broadcastWhatsappQueueStatus();
           await new Promise((resolve) => setTimeout(resolve, cooldownSec * 1000));
+          if (myWorkerToken !== activeQueueWorkerToken) return;
+          whatsappQueueWorkerStartedAtMs = Date.now();
           if (whatsappGroupQueue.length === 0) break;
         }
 
@@ -550,11 +576,13 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         const hasWebhookForQueue = Boolean(
           parseSafePublicWebhookUrl(latestBotConfig.whatsappWebhookUrl || ''),
         );
+        const hasTelegramForQueue = isTelegramGroupReady(latestBotConfig);
         if (groupJidForQueue && !isWhatsappDirectConnected()) {
           if (canAutoHealWhatsappDirect()) {
             await ensureWhatsappDirectConnected(15_000);
+            if (myWorkerToken !== activeQueueWorkerToken) return;
           }
-          if (!isWhatsappDirectConnected() && !hasWebhookForQueue) {
+          if (!isWhatsappDirectConnected() && !hasWebhookForQueue && !hasTelegramForQueue) {
             break;
           }
         }
@@ -583,9 +611,11 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
               ? dispatchSingleDealToWhatsappGroup(item.deal, item.entryId)
               : dispatchMirroredPromoToWhatsappGroup({
                   mirrorEntryId: item.mirrorEntryId,
+                  sourceMessageId: item.sourceMessageId,
                   message: item.message,
                   imageBuffer: item.imageBuffer,
                   imageMimetype: item.imageMimetype,
+                  mediaOwnerMessageId: item.mediaOwnerMessageId,
                 });
           const sent = await Promise.race<boolean>([
             dispatchPromise,
@@ -596,6 +626,7 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
               ),
             ),
           ]);
+          if (myWorkerToken !== activeQueueWorkerToken) return;
           if (sent) {
             consecutiveWhatsappQueueFailures = 0;
             if (item.kind === 'deal') {
@@ -633,9 +664,12 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
             await runWhatsappDirectHealthCheck({autoHeal: true, source: 'watchdog'});
           }
         } finally {
-          whatsappQueueItemStartedAtMs = 0;
+          if (myWorkerToken === activeQueueWorkerToken) {
+            whatsappQueueItemStartedAtMs = 0;
+          }
         }
 
+        if (myWorkerToken !== activeQueueWorkerToken) return;
         if (whatsappGroupQueue.length > 0) {
           const delaySec = rollWhatsappQueueDelaySec();
           whatsappQueueStatus = {
@@ -648,21 +682,25 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
           };
           broadcastWhatsappQueueStatus();
           await new Promise((resolve) => setTimeout(resolve, delaySec * 1000));
+          if (myWorkerToken !== activeQueueWorkerToken) return;
+          whatsappQueueWorkerStartedAtMs = Date.now();
         }
       }
     } finally {
-      isWhatsappQueueWorkerRunning = false;
-      whatsappQueueWorkerStartedAtMs = 0;
-      whatsappQueueItemStartedAtMs = 0;
-      whatsappQueueStatus = {
-        ...whatsappQueueStatus,
-        isProcessing: false,
-        currentDealTitle: null,
-        nextDelaySec: null,
-        nextSendAt: null,
-        pendingCount: whatsappGroupQueue.length,
-      };
-      broadcastWhatsappQueueStatus();
+      if (myWorkerToken === activeQueueWorkerToken) {
+        isWhatsappQueueWorkerRunning = false;
+        whatsappQueueWorkerStartedAtMs = 0;
+        whatsappQueueItemStartedAtMs = 0;
+        whatsappQueueStatus = {
+          ...whatsappQueueStatus,
+          isProcessing: false,
+          currentDealTitle: null,
+          nextDelaySec: null,
+          nextSendAt: null,
+          pendingCount: whatsappGroupQueue.length,
+        };
+        broadcastWhatsappQueueStatus();
+      }
     }
   }
 
@@ -924,80 +962,32 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     };
   }
 
+  /**
+   * Resolves a fallback product image strictly from the exact converted product URL's own page metadata.
+   * Never searches unrelated catalog/announcedDeals by generic keywords so a mismatched photo
+   * (e.g. a Ryzen CPU photo on a gamepad offer) can never be attached to a mirrored message.
+   */
   async function resolveFallbackProductImageForMirror(
     convertedLinks: WhatsappMirrorConvertedLink[],
-    cleanedMessage: string,
-  ): Promise<{buffer: Buffer; mimetype: string} | null> {
+    ownerMessageId: string,
+  ): Promise<IncomingWhatsappMediaBuffer | null> {
     const primaryLink = convertedLinks[0];
-    let productQuery = '';
-
-    if (primaryLink?.resolvedUrl) {
-      try {
-        const meta = await extractProductMetadataFromAnyUrl(primaryLink.resolvedUrl);
-        if (meta.imageUrl) {
-          const directImg = await fetchSafeWhatsappImage(meta.imageUrl);
-          if (directImg) return directImg;
-        }
-        if (
-          meta.searchQuery &&
-          meta.searchQuery.length >= 4 &&
-          !/^produto de /i.test(meta.searchQuery)
-        ) {
-          productQuery = meta.searchQuery;
-        }
-      } catch {
-        // Fall through to message-title lookup
-      }
-    }
-
-    if (!productQuery) {
-      const titleLine = cleanedMessage
-        .split('\n')
-        .map((l) => l.replace(/[*_~`]/g, '').trim())
-        .find(
-          (l) =>
-            l.length >= 8 &&
-            !/https?:\/\//i.test(l) &&
-            !/^(?:de:|por:|cupom|use o cupom|compre aqui|garanta|aproveite|r\$)/i.test(l) &&
-            !/megaachados027/i.test(l),
-        );
-      if (titleLine) {
-        productQuery = titleLine
-          .replace(/[^\p{L}\p{N}\s\-./]+/gu, ' ')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .slice(0, 90);
-      }
-    }
-
-    if (!productQuery || productQuery.length < 4) return null;
-
-    const qTokens = normalizeSearchTokens(productQuery);
-    if (qTokens.length >= 2) {
-      const dealMatch = getState().announcedDeals.find(
-        (d) => d.imageUrl && scoreTitleMatch(qTokens, d.productName) >= 0.65,
-      );
-      if (dealMatch?.imageUrl) {
-        const img = await fetchSafeWhatsappImage(dealMatch.imageUrl);
-        if (img) return img;
-      }
-    }
+    if (!primaryLink?.resolvedUrl) return null;
 
     try {
-      const searchRes = await searchProductAcrossConfiguredStores(productQuery);
-      const candidateImageUrls: string[] = [];
-      if (searchRes.productImageUrl) candidateImageUrls.push(searchRes.productImageUrl);
-      for (const offer of searchRes.results) {
-        if (offer.imageUrl && !candidateImageUrls.includes(offer.imageUrl)) {
-          candidateImageUrls.push(offer.imageUrl);
+      const meta = await extractProductMetadataFromAnyUrl(primaryLink.resolvedUrl);
+      if (meta.imageUrl) {
+        const directImg = await fetchSafeWhatsappImage(meta.imageUrl);
+        if (directImg) {
+          return {
+            buffer: Buffer.from(directImg.buffer),
+            mimetype: directImg.mimetype,
+            ownerMessageId,
+          };
         }
       }
-      for (const imgUrl of candidateImageUrls.slice(0, 4)) {
-        const fetched = await fetchSafeWhatsappImage(imgUrl);
-        if (fetched) return fetched;
-      }
     } catch {
-      // Non-fatal: send text-only if all image sources fail
+      // Non-fatal: prefer text-only over attaching a potentially mismatched product photo
     }
 
     return null;
@@ -1067,14 +1057,44 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
 
   async function dispatchMirroredPromoToWhatsappGroup(opts: {
     mirrorEntryId: string;
+    sourceMessageId: string;
     message: string;
     imageBuffer?: Buffer | null;
     imageMimetype?: string | null;
+    mediaOwnerMessageId?: string | null;
   }): Promise<boolean> {
     const state = getState();
     const groupJid = String(state.botConfig.whatsappGroupJid || '').trim();
     const groupName = (state.botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027').trim();
     const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
+
+    // Pre-send validation #1: guarantee strictly 1 offer per dispatched message (no stacked captions)
+    const preSendCheck = validateSingleOfferMirroredMessage(opts.message);
+    if (!preSendCheck.valid) {
+      const reason = preSendCheck.reason || 'Validação pré-envio reprovada (múltiplas ofertas).';
+      console.warn(
+        `[${formatBrasiliaTimestamp()}] [Mirror Pre-Send Guard] Bloqueado (${opts.sourceMessageId}): ${reason}`,
+      );
+      updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
+        status: 'failed',
+        detail: `Bloqueado antes do envio: ${reason}`,
+      });
+      return false;
+    }
+
+    // Pre-send validation #2: verify attached media strictly belongs to the exact same messageId
+    let verifiedImageBuffer: Buffer | null = null;
+    let verifiedImageMimetype: string | null = null;
+    if (opts.imageBuffer && Buffer.isBuffer(opts.imageBuffer) && opts.imageBuffer.length >= 300) {
+      if (opts.mediaOwnerMessageId && opts.mediaOwnerMessageId === opts.sourceMessageId) {
+        verifiedImageBuffer = Buffer.from(opts.imageBuffer);
+        verifiedImageMimetype = opts.imageMimetype || 'image/jpeg';
+      } else {
+        console.warn(
+          `[${formatBrasiliaTimestamp()}] [Mirror Pre-Send Guard] Imagem descartada por divergência de ownerMessageId (${opts.mediaOwnerMessageId || 'none'} !== ${opts.sourceMessageId}).`,
+        );
+      }
+    }
 
     const upgraded = await upgradeMlUrlsInTextToOfficialShortlinks(opts.message);
     if (upgraded.hasUnconvertedMlUrl) {
@@ -1093,8 +1113,8 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
 
     if (canAutoHealWhatsappDirect() && groupJid) {
       const directRes = await sendWhatsappDirectToGroup(groupJid, messageToSend, {
-        imageBuffer: opts.imageBuffer,
-        imageMimetype: opts.imageMimetype,
+        imageBuffer: verifiedImageBuffer,
+        imageMimetype: verifiedImageMimetype,
       });
       waSentOk = directRes.ok;
       waDetail = directRes.ok
@@ -1113,6 +1133,7 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
             targetType: 'group',
             groupName,
             groupJid,
+            sourceMessageId: opts.sourceMessageId,
             message: messageToSend,
             timestamp: new Date().toISOString(),
           }),
@@ -1128,8 +1149,8 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
 
     const tgResult = await sendToConfiguredTelegramGroup(state.botConfig, {
       text: messageToSend,
-      imageBuffer: opts.imageBuffer,
-      imageMimetype: opts.imageMimetype,
+      imageBuffer: verifiedImageBuffer,
+      imageMimetype: verifiedImageMimetype,
       contextLabel: 'mirror',
     });
 
@@ -1159,20 +1180,32 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     sourceType?: 'group' | 'channel' | 'manual';
     sourceGroupJid: string;
     sourceGroupName: string;
+    sourceMessageId?: string;
     originalSnippet: string;
     convertedMessage: string;
     convertedLinks: WhatsappMirrorConvertedLink[];
     imageBuffer?: Buffer | null;
     imageMimetype?: string | null;
+    mediaOwnerMessageId?: string | null;
   }): WhatsappMirrorLogEntry {
     const targetGroupName = (
       getState().botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027'
     ).trim();
     const entryId = `mir-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const effectiveSourceMsgId = String(opts.sourceMessageId || entryId).trim();
     const storesLabel =
       Array.from(new Set(opts.convertedLinks.map((l) => l.storeName))).join(', ') || 'Promoção';
     const sourcePrefix = opts.sourceType === 'channel' ? 'Canal' : 'Espelho';
     const title = `[${sourcePrefix} · ${storesLabel}] ${opts.originalSnippet.slice(0, 65)}`;
+
+    // Defensive Buffer copy & ownership binding so queued media is 100% immutable and tied to this item
+    const isolatedImageBuffer =
+      opts.imageBuffer && Buffer.isBuffer(opts.imageBuffer) && opts.imageBuffer.length >= 300
+        ? Buffer.from(opts.imageBuffer)
+        : null;
+    const isolatedMediaOwnerId = isolatedImageBuffer
+      ? opts.mediaOwnerMessageId || effectiveSourceMsgId
+      : null;
 
     const entry: WhatsappMirrorLogEntry = {
       id: entryId,
@@ -1183,7 +1216,7 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       originalSnippet: opts.originalSnippet.slice(0, 140),
       convertedMessage: opts.convertedMessage,
       convertedLinks: opts.convertedLinks,
-      hasImage: Boolean(opts.imageBuffer),
+      hasImage: Boolean(isolatedImageBuffer),
       status: 'queued',
       detail: `Na fila anti-banimento (${WHATSAPP_QUEUE_MIN_DELAY_SEC}s–${WHATSAPP_QUEUE_MAX_DELAY_SEC}s)`,
       createdAt: new Date().toISOString(),
@@ -1197,10 +1230,12 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         kind: 'mirror',
         queueKey: entryId,
         mirrorEntryId: entryId,
+        sourceMessageId: effectiveSourceMsgId,
         title,
         message: opts.convertedMessage,
-        imageBuffer: opts.imageBuffer,
-        imageMimetype: opts.imageMimetype,
+        imageBuffer: isolatedImageBuffer,
+        imageMimetype: isolatedImageBuffer ? opts.imageMimetype || 'image/jpeg' : null,
+        mediaOwnerMessageId: isolatedMediaOwnerId,
       });
       whatsappQueueStatus = {
         ...whatsappQueueStatus,
@@ -1226,19 +1261,7 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     }
   }
 
-  async function processIncomingMirrorSource(opts: {
-    sourceType: 'group' | 'channel';
-    sourceJid: string;
-    sourceName: string;
-    messageId: string;
-    text: string;
-    hasImage: boolean;
-    downloadImage: () => Promise<{buffer: Buffer; mimetype: string} | null>;
-    onlyWithConvertedAffiliateLink: boolean;
-    replaceCompetitorInvites: boolean;
-    appendFooter: boolean;
-    preserveImage: boolean;
-  }): Promise<void> {
+  async function processIncomingMirrorSource(opts: IncomingMirrorJob): Promise<void> {
     const now = Date.now();
     pruneMirrorDedupeMap(now);
 
@@ -1246,61 +1269,152 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     if (mirroredPromoDedupeMap.has(msgDedupeKey)) return;
     mirroredPromoDedupeMap.set(msgDedupeKey, now);
 
-    if (opts.onlyWithConvertedAffiliateLink && !/https?:\/\//i.test(opts.text)) {
+    const rawIncomingText = String(opts.text || '').trim();
+    if (!rawIncomingText) return;
+    if (opts.onlyWithConvertedAffiliateLink && !/https?:\/\//i.test(rawIncomingText)) {
       return;
     }
 
-    const conversion = await convertGroupPromoMessageWithAffiliates(opts.text, {
-      replaceCompetitorInvites: opts.replaceCompetitorInvites,
-      appendFooter: opts.appendFooter,
-      sourceName: opts.sourceName,
-    });
+    // Split multi-offer digest messages into isolated single-offer blocks before processing
+    const {blocks: offerBlocks, wasSplit} = splitMultiOfferPromoMessage(rawIncomingText);
+    if (offerBlocks.length === 0) return;
 
-    if (opts.onlyWithConvertedAffiliateLink && conversion.convertedLinks.length === 0) {
-      return;
-    }
-
-    const promoFingerprint =
-      conversion.convertedLinks.length > 0
-        ? `urls:${conversion.convertedLinks
-            .map((l) => l.resolvedUrl.toLowerCase())
-            .sort()
-            .join('|')}`
-        : `txt:${conversion.convertedMessage.slice(0, 120).toLowerCase()}`;
-    if (mirroredPromoDedupeMap.has(promoFingerprint)) {
-      return;
-    }
-    mirroredPromoDedupeMap.set(promoFingerprint, now);
-
-    let downloadedMedia: {buffer: Buffer; mimetype: string} | null = null;
-    if (opts.preserveImage !== false) {
-      if (opts.hasImage) {
-        downloadedMedia = await opts.downloadImage();
+    // Download the incoming WhatsApp media immediately (strictly in-memory Buffer bound to opts.messageId)
+    // ONLY when the message represents a single offer — if the source message bundled multiple offers,
+    // we never copy a single ambiguous image onto multiple unrelated products.
+    let nativeIncomingMedia: IncomingWhatsappMediaBuffer | null = null;
+    if (opts.preserveImage !== false && opts.hasImage && !wasSplit) {
+      const downloaded = await opts.downloadImage();
+      if (downloaded && downloaded.ownerMessageId === opts.messageId) {
+        nativeIncomingMedia = {
+          buffer: Buffer.from(downloaded.buffer),
+          mimetype: downloaded.mimetype,
+          ownerMessageId: opts.messageId,
+        };
       }
-      if (!downloadedMedia && conversion.convertedLinks.length > 0) {
-        downloadedMedia = await resolveFallbackProductImageForMirror(
-          conversion.convertedLinks,
-          conversion.convertedMessage,
+    }
+
+    if (wasSplit) {
+      console.log(
+        `[${formatBrasiliaTimestamp()}] [Mirror] Mensagem ${opts.messageId} continha ${offerBlocks.length} ofertas agrupadas — separando em envios individuais isolados.`,
+      );
+    }
+
+    for (let blockIdx = 0; blockIdx < offerBlocks.length; blockIdx++) {
+      const isolatedBlockText = offerBlocks[blockIdx];
+      const isolatedOfferId = wasSplit ? `${opts.messageId}#offer-${blockIdx + 1}` : opts.messageId;
+
+      if (opts.onlyWithConvertedAffiliateLink && !/https?:\/\//i.test(isolatedBlockText)) {
+        continue;
+      }
+
+      const conversion = await convertGroupPromoMessageWithAffiliates(isolatedBlockText, {
+        replaceCompetitorInvites: opts.replaceCompetitorInvites,
+        appendFooter: opts.appendFooter,
+        sourceName: opts.sourceName,
+      });
+
+      if (opts.onlyWithConvertedAffiliateLink && conversion.convertedLinks.length === 0) {
+        continue;
+      }
+
+      const validation = validateSingleOfferMirroredMessage(conversion.convertedMessage);
+      if (!validation.valid) {
+        console.warn(
+          `[${formatBrasiliaTimestamp()}] [Mirror] Bloco ${isolatedOfferId} descartado na validação: ${validation.reason}`,
         );
+        continue;
+      }
+
+      const promoFingerprint =
+        conversion.convertedLinks.length > 0
+          ? `urls:${conversion.convertedLinks
+              .map((l) => l.resolvedUrl.toLowerCase())
+              .sort()
+              .join('|')}`
+          : `txt:${conversion.convertedMessage.slice(0, 120).toLowerCase()}`;
+      if (mirroredPromoDedupeMap.has(promoFingerprint)) {
+        continue;
+      }
+      mirroredPromoDedupeMap.set(promoFingerprint, Date.now());
+
+      let offerMedia: IncomingWhatsappMediaBuffer | null = null;
+      if (opts.preserveImage !== false) {
+        if (!wasSplit && nativeIncomingMedia && nativeIncomingMedia.ownerMessageId === opts.messageId) {
+          offerMedia = {
+            buffer: Buffer.from(nativeIncomingMedia.buffer),
+            mimetype: nativeIncomingMedia.mimetype,
+            ownerMessageId: isolatedOfferId,
+          };
+        } else if (conversion.convertedLinks.length > 0) {
+          offerMedia = await resolveFallbackProductImageForMirror(
+            conversion.convertedLinks,
+            isolatedOfferId,
+          );
+        }
+      }
+
+      const firstLine =
+        conversion.convertedMessage
+          .split('\n')
+          .map((l) => l.trim())
+          .find((l) => l.length > 3) || isolatedBlockText.trim();
+
+      enqueueMirroredPromoMessage({
+        sourceType: opts.sourceType,
+        sourceGroupJid: opts.sourceJid,
+        sourceGroupName: opts.sourceName,
+        sourceMessageId: isolatedOfferId,
+        originalSnippet: firstLine,
+        convertedMessage: conversion.convertedMessage,
+        convertedLinks: conversion.convertedLinks,
+        imageBuffer: offerMedia?.buffer || null,
+        imageMimetype: offerMedia?.mimetype || null,
+        mediaOwnerMessageId: offerMedia?.ownerMessageId || null,
+      });
+    }
+  }
+
+  async function drainMirrorIngressQueue(): Promise<void> {
+    if (isMirrorIngressRunning) return;
+    isMirrorIngressRunning = true;
+    try {
+      while (mirrorIngressQueue.length > 0) {
+        const nextJob = mirrorIngressQueue.shift();
+        if (!nextJob) break;
+        const ingressKey = `${nextJob.sourceJid}:${nextJob.messageId}`;
+        mirrorIngressQueuedIds.delete(ingressKey);
+        try {
+          await processIncomingMirrorSource(nextJob);
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          console.warn(
+            `[${formatBrasiliaTimestamp()}] [Mirror Ingress] Falha ao processar mensagem ${nextJob.messageId}: ${errMsg}`,
+          );
+        }
+      }
+    } finally {
+      isMirrorIngressRunning = false;
+      if (mirrorIngressQueue.length > 0) {
+        void drainMirrorIngressQueue();
       }
     }
+  }
 
-    const firstLine =
-      conversion.convertedMessage
-        .split('\n')
-        .map((l) => l.trim())
-        .find((l) => l.length > 3) || opts.text.trim();
-
-    enqueueMirroredPromoMessage({
-      sourceType: opts.sourceType,
-      sourceGroupJid: opts.sourceJid,
-      sourceGroupName: opts.sourceName,
-      originalSnippet: firstLine,
-      convertedMessage: conversion.convertedMessage,
-      convertedLinks: conversion.convertedLinks,
-      imageBuffer: downloadedMedia?.buffer || null,
-      imageMimetype: downloadedMedia?.mimetype || null,
-    });
+  function enqueueMirrorIngressJob(job: IncomingMirrorJob): void {
+    const ingressKey = `${job.sourceJid}:${job.messageId}`;
+    if (mirrorIngressQueuedIds.has(ingressKey)) return;
+    if (mirroredPromoDedupeMap.has(`msgid:${ingressKey}`)) return;
+    // Cap backlog to prevent unbounded memory growth during massive reconnect history bursts
+    if (mirrorIngressQueue.length >= 60) {
+      const dropped = mirrorIngressQueue.shift();
+      if (dropped) {
+        mirrorIngressQueuedIds.delete(`${dropped.sourceJid}:${dropped.messageId}`);
+      }
+    }
+    mirrorIngressQueuedIds.add(ingressKey);
+    mirrorIngressQueue.push(job);
+    void drainMirrorIngressQueue();
   }
 
   async function handleIncomingGroupMessageForMirror(
@@ -1318,10 +1432,36 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     const targetGroupJid = String(state.botConfig.whatsappGroupJid || '').trim();
     if (targetGroupJid && msg.groupJid === targetGroupJid) return;
 
-    const sourceMatch = cfg.sourceGroups.find((g) => g.jid === msg.groupJid);
+    let sourceMatch = cfg.sourceGroups.find((g) => g.jid === msg.groupJid);
+    if (!sourceMatch && cfg.sourceGroups.some((g) => isPendingMirrorJid(g.jid))) {
+      const incomingSubject = getWhatsappGroupSubjectFromCache(msg.groupJid);
+      if (incomingSubject) {
+        const pendingIdx = cfg.sourceGroups.findIndex(
+          (g) => isPendingMirrorJid(g.jid) && mirrorNamesMatch(g.subject, incomingSubject),
+        );
+        if (pendingIdx >= 0) {
+          const updatedSourceGroups = cfg.sourceGroups.map((g, idx) =>
+            idx === pendingIdx ? {jid: msg.groupJid, subject: incomingSubject.slice(0, 120)} : g,
+          );
+          state.botConfig = {
+            ...state.botConfig,
+            whatsappGroupMirror: {
+              ...cfg,
+              sourceGroups: updatedSourceGroups,
+            },
+          };
+          saveState(state);
+          broadcast('bot:updated', state.botConfig);
+          sourceMatch = updatedSourceGroups[pendingIdx];
+          console.log(
+            `[${formatBrasiliaTimestamp()}] [MirrorSync] Grupo vinculado por nome exato ao receber mensagem: "${sourceMatch.subject}" -> ${sourceMatch.jid}`,
+          );
+        }
+      }
+    }
     if (!sourceMatch) return;
 
-    await processIncomingMirrorSource({
+    enqueueMirrorIngressJob({
       sourceType: 'group',
       sourceJid: sourceMatch.jid,
       sourceName: sourceMatch.subject || sourceMatch.jid,
@@ -1348,10 +1488,40 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       return;
     }
 
-    const sourceMatch = cfg.sourceChannels.find((ch) => ch.jid === msg.channelJid);
+    let sourceMatch = cfg.sourceChannels.find((ch) => ch.jid === msg.channelJid);
+    if (
+      !sourceMatch &&
+      msg.channelName &&
+      msg.channelName !== msg.channelJid &&
+      cfg.sourceChannels.some((ch) => isPendingMirrorJid(ch.jid))
+    ) {
+      const pendingIdx = cfg.sourceChannels.findIndex(
+        (ch) => isPendingMirrorJid(ch.jid) && mirrorNamesMatch(ch.name, msg.channelName),
+      );
+      if (pendingIdx >= 0) {
+        const updatedSourceChannels = cfg.sourceChannels.map((ch, idx) =>
+          idx === pendingIdx
+            ? {...ch, jid: msg.channelJid, name: msg.channelName!.slice(0, 120)}
+            : ch,
+        );
+        state.botConfig = {
+          ...state.botConfig,
+          whatsappChannelMirror: {
+            ...cfg,
+            sourceChannels: updatedSourceChannels,
+          },
+        };
+        saveState(state);
+        broadcast('bot:updated', state.botConfig);
+        sourceMatch = updatedSourceChannels[pendingIdx];
+        console.log(
+          `[${formatBrasiliaTimestamp()}] [MirrorSync] Canal vinculado por nome exato ao receber post: "${sourceMatch.name}" -> ${sourceMatch.jid}`,
+        );
+      }
+    }
     if (!sourceMatch) return;
 
-    await processIncomingMirrorSource({
+    enqueueMirrorIngressJob({
       sourceType: 'channel',
       sourceJid: sourceMatch.jid,
       sourceName: sourceMatch.name || msg.channelName || sourceMatch.jid,

@@ -25,6 +25,12 @@ import {
   normalizeDealCategory,
 } from './storeCatalogData.ts';
 import {stripAccentsLower} from './textJsonUtils.ts';
+import {
+  buildDefaultChannelMirrorConfig,
+  buildDefaultGroupMirrorConfig,
+  sanitizeChannelMirrorSources,
+  sanitizeGroupMirrorSources,
+} from './whatsappMirrorConfigStore.ts';
 
 export const DEAL_TTL_MS = 3 * 60 * 60 * 1000;
 export const DEAL_PUBLISH_INTERVAL_MS = 5 * 60 * 1000;
@@ -537,41 +543,23 @@ export function buildGroupDealMessage(
   });
 }
 
-export const DEFAULT_WHATSAPP_GROUP_MIRROR_CONFIG: WhatsappGroupMirrorConfig = {
-  enabled: false,
-  sourceGroups: [],
-  onlyWithConvertedAffiliateLink: true,
-  replaceCompetitorInvites: true,
-  appendFooter: true,
-  preserveImage: true,
-};
+export const DEFAULT_WHATSAPP_GROUP_MIRROR_CONFIG: WhatsappGroupMirrorConfig =
+  buildDefaultGroupMirrorConfig();
 
 export function sanitizeWhatsappGroupMirrorConfig(
   raw: unknown,
   targetGroupJid?: string,
+  targetGroupName?: string,
 ): WhatsappGroupMirrorConfig {
   const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
-  const targetClean = String(targetGroupJid || '').trim();
-  const seen = new Set<string>();
-  const sourceGroups: WhatsappGroupMirrorSource[] = [];
-
-  if (Array.isArray(obj.sourceGroups)) {
-    for (const item of obj.sourceGroups) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as Record<string, unknown>;
-      const jid = String(rec.jid || '').trim().slice(0, 120);
-      const subject = String(rec.subject || jid).trim().slice(0, 120);
-      if (!jid || !jid.endsWith('@g.us')) continue;
-      if (targetClean && jid === targetClean) continue;
-      if (seen.has(jid)) continue;
-      seen.add(jid);
-      sourceGroups.push({jid, subject: subject || jid});
-      if (sourceGroups.length >= 15) break;
-    }
-  }
+  const sourceGroups: WhatsappGroupMirrorSource[] = sanitizeGroupMirrorSources(
+    obj.sourceGroups,
+    targetGroupJid,
+    targetGroupName,
+  );
 
   return {
-    enabled: Boolean(obj.enabled),
+    enabled: typeof obj.enabled === 'boolean' ? obj.enabled : false,
     sourceGroups,
     onlyWithConvertedAffiliateLink:
       typeof obj.onlyWithConvertedAffiliateLink === 'boolean'
@@ -584,51 +572,17 @@ export function sanitizeWhatsappGroupMirrorConfig(
   };
 }
 
-export const DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG: WhatsappChannelMirrorConfig = {
-  enabled: false,
-  sourceChannels: [],
-  onlyWithConvertedAffiliateLink: true,
-  replaceCompetitorInvites: true,
-  appendFooter: true,
-  preserveImage: true,
-};
+export const DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG: WhatsappChannelMirrorConfig =
+  buildDefaultChannelMirrorConfig();
 
 export function sanitizeWhatsappChannelMirrorConfig(raw: unknown): WhatsappChannelMirrorConfig {
   const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
-  const seen = new Set<string>();
-  const sourceChannels: WhatsappChannelMirrorSource[] = [];
-
-  if (Array.isArray(obj.sourceChannels)) {
-    for (const item of obj.sourceChannels) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as Record<string, unknown>;
-      const jid = String(rec.jid || '').trim().slice(0, 120);
-      const name = String(rec.name || jid).trim().slice(0, 120);
-      if (!jid || !jid.endsWith('@newsletter')) continue;
-      if (seen.has(jid)) continue;
-      seen.add(jid);
-      const inviteCode =
-        typeof rec.inviteCode === 'string' && rec.inviteCode.trim()
-          ? rec.inviteCode.trim().slice(0, 80)
-          : undefined;
-      const subscribers =
-        typeof rec.subscribers === 'number' && Number.isFinite(rec.subscribers) && rec.subscribers >= 0
-          ? Math.floor(rec.subscribers)
-          : undefined;
-      const verified = typeof rec.verified === 'boolean' ? rec.verified : undefined;
-      sourceChannels.push({
-        jid,
-        name: name || jid,
-        ...(inviteCode ? {inviteCode} : {}),
-        ...(subscribers !== undefined ? {subscribers} : {}),
-        ...(verified !== undefined ? {verified} : {}),
-      });
-      if (sourceChannels.length >= 15) break;
-    }
-  }
+  const sourceChannels: WhatsappChannelMirrorSource[] = sanitizeChannelMirrorSources(
+    obj.sourceChannels,
+  );
 
   return {
-    enabled: Boolean(obj.enabled),
+    enabled: typeof obj.enabled === 'boolean' ? obj.enabled : false,
     sourceChannels,
     onlyWithConvertedAffiliateLink:
       typeof obj.onlyWithConvertedAffiliateLink === 'boolean'

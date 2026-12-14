@@ -46,13 +46,31 @@ interface AdminWhatsAppGroupMirrorPanelProps {
 }
 
 const DEFAULT_CONFIG: WhatsappGroupMirrorConfig = {
-  enabled: false,
-  sourceGroups: [],
+  enabled: true,
+  sourceGroups: [
+    {jid: 'pending-match:group-1@g.us', subject: '🎮 #1 OFERTAS GAMER DO BRANQUINHO 🛒🤍'},
+    {jid: 'pending-match:group-2@g.us', subject: '🧊 #8 OFERTAS DO BRANQUINHO 🛒🤍'},
+    {jid: 'pending-match:group-3@g.us', subject: 'BICZEIRA PROMOS 🔥🎮 #23'},
+    {jid: 'pending-match:group-4@g.us', subject: 'Garimpos do Math - #12'},
+  ],
   onlyWithConvertedAffiliateLink: true,
   replaceCompetitorInvites: true,
   appendFooter: true,
   preserveImage: true,
 };
+
+function normalizeMirrorName(raw: string): string {
+  return String(raw || '')
+    .normalize('NFC')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLocaleLowerCase('pt-BR');
+}
+
+function isPendingJid(jid: string): boolean {
+  return String(jid || '').trim().toLowerCase().startsWith('pending-match:');
+}
 
 export const AdminWhatsAppGroupMirrorPanel: React.FC<AdminWhatsAppGroupMirrorPanelProps> = ({
   config,
@@ -67,7 +85,9 @@ export const AdminWhatsAppGroupMirrorPanel: React.FC<AdminWhatsAppGroupMirrorPan
     () => ({
       ...DEFAULT_CONFIG,
       ...(config || {}),
-      sourceGroups: Array.isArray(config?.sourceGroups) ? config.sourceGroups : [],
+      sourceGroups: Array.isArray(config?.sourceGroups)
+        ? config.sourceGroups
+        : DEFAULT_CONFIG.sourceGroups,
     }),
     [config],
   );
@@ -116,6 +136,34 @@ export const AdminWhatsAppGroupMirrorPanel: React.FC<AdminWhatsAppGroupMirrorPan
     setPreserveImage(effectiveInitial.preserveImage);
   }, [effectiveInitial]);
 
+  // Ensure freshest persisted mirror config is loaded directly from backend when page opens
+  useEffect(() => {
+    if (!isAdmin) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const headers = await getAdminAuthHeaders();
+        if (cancelled || !headers.Authorization) return;
+        const res = await fetch('/api/admin/whatsapp-mirror/status', {headers, cache: 'no-store'});
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as {config?: WhatsappGroupMirrorConfig};
+        if (data.config && !cancelled) {
+          setEnabled(data.config.enabled);
+          setSourceGroups(Array.isArray(data.config.sourceGroups) ? data.config.sourceGroups : []);
+          setOnlyWithConvertedAffiliateLink(data.config.onlyWithConvertedAffiliateLink);
+          setReplaceCompetitorInvites(data.config.replaceCompetitorInvites);
+          setAppendFooter(data.config.appendFooter);
+          setPreserveImage(data.config.preserveImage);
+        }
+      } catch {
+        // Non-fatal; WebSocket snapshot already keeps state synced
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, getAdminAuthHeaders]);
+
   const loadGroups = useCallback(async () => {
     if (!isAdmin || !whatsappConnected) return;
     setLoadingGroups(true);
@@ -140,13 +188,24 @@ export const AdminWhatsAppGroupMirrorPanel: React.FC<AdminWhatsAppGroupMirrorPan
   }, [whatsappConnected, availableGroups.length, loadGroups]);
 
   const selectedJids = useMemo(() => new Set(sourceGroups.map((g) => g.jid)), [sourceGroups]);
+  const selectedNormNames = useMemo(
+    () => new Set(sourceGroups.map((g) => normalizeMirrorName(g.subject)).filter(Boolean)),
+    [sourceGroups],
+  );
 
   const mergedGroups = useMemo<WhatsappDirectGroup[]>(() => {
     const byId = new Map<string, WhatsappDirectGroup>();
+    const liveNormNames = new Set<string>();
     for (const g of availableGroups) {
       byId.set(g.id, g);
+      const norm = normalizeMirrorName(g.subject);
+      if (norm) liveNormNames.add(norm);
     }
     for (const src of sourceGroups) {
+      const norm = normalizeMirrorName(src.subject);
+      if (isPendingJid(src.jid) && norm && liveNormNames.has(norm)) {
+        continue;
+      }
       if (!byId.has(src.jid)) {
         byId.set(src.jid, {
           id: src.jid,
@@ -178,10 +237,19 @@ export const AdminWhatsAppGroupMirrorPanel: React.FC<AdminWhatsAppGroupMirrorPan
 
   const toggleSourceGroup = (group: {id: string; subject: string}) => {
     setSaveFeedback(null);
+    const groupNorm = normalizeMirrorName(group.subject);
     setSourceGroups((prev) => {
-      const exists = prev.some((item) => item.jid === group.id);
+      const exists = prev.some(
+        (item) =>
+          item.jid === group.id ||
+          (groupNorm && normalizeMirrorName(item.subject) === groupNorm),
+      );
       if (exists) {
-        return prev.filter((item) => item.jid !== group.id);
+        return prev.filter(
+          (item) =>
+            item.jid !== group.id &&
+            (!groupNorm || normalizeMirrorName(item.subject) !== groupNorm),
+        );
       }
       if (prev.length >= 15) return prev;
       return [...prev, {jid: group.id, subject: group.subject}];
@@ -384,7 +452,7 @@ export const AdminWhatsAppGroupMirrorPanel: React.FC<AdminWhatsAppGroupMirrorPan
             <span>
               Destino:{' '}
               <strong className="text-zinc-950 dark:text-white">
-                {targetGroupName || 'Grupo Oficial'}
+                {targetGroupName || 'Mega Achados 📢'}
               </strong>
               {' · '}
               <span>Fila anti-banimento 30s–100s</span>
@@ -407,23 +475,33 @@ export const AdminWhatsAppGroupMirrorPanel: React.FC<AdminWhatsAppGroupMirrorPan
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>
                 Selecione primeiro o seu <strong>Grupo Oficial de destino</strong> no painel do QR
-                Code acima para receber as promoções convertidas.
+                Code acima (ou reconecte o WhatsApp para vincular automaticamente{' '}
+                <strong>{targetGroupName || 'Mega Achados 📢'}</strong>).
               </span>
             </div>
           )}
 
           {/* Group Selection Area */}
           {!whatsappConnected ? (
-            <div className="p-5 rounded-xl border border-dashed border-zinc-300 dark:border-zinc-700 bg-zinc-50/60 dark:bg-[#0B0C10] text-center space-y-1.5">
-              <Users className="w-7 h-7 text-zinc-400 mx-auto" />
-              <p className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-                Conecte seu WhatsApp pelo QR Code acima para listar seus grupos
-              </p>
-              <p className="text-[11px] text-zinc-500 dark:text-zinc-400 max-w-md mx-auto">
-                Assim que o WhatsApp estiver conectado, todos os grupos de promoções que você
-                participa aparecerão aqui para seleção em 1 clique. Você já pode testar o conversor
-                manual ao lado mesmo desconectado.
-              </p>
+            <div className="space-y-2.5">
+              <div className="p-5 rounded-xl border border-dashed border-zinc-300 dark:border-zinc-700 bg-zinc-50/60 dark:bg-[#0B0C10] text-center space-y-1.5">
+                <Users className="w-7 h-7 text-zinc-400 mx-auto" />
+                <p className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                  Conecte seu WhatsApp pelo QR Code acima para listar seus grupos
+                </p>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400 max-w-md mx-auto">
+                  Assim que o WhatsApp reconectar, os grupos salvos abaixo serão vinculados
+                  automaticamente pelo ID ou nome exato e voltarão a ser monitorados.
+                </p>
+              </div>
+              {sourceGroups.length > 0 && (
+                <p className="text-[11px] text-zinc-600 dark:text-zinc-400">
+                  Grupos salvos ({sourceGroups.length}):{' '}
+                  <span className="font-medium text-zinc-900 dark:text-zinc-200">
+                    {sourceGroups.map((g) => g.subject).join(' · ')}
+                  </span>
+                </p>
+              )}
             </div>
           ) : (
             <div className="space-y-2.5">
@@ -452,7 +530,9 @@ export const AdminWhatsAppGroupMirrorPanel: React.FC<AdminWhatsAppGroupMirrorPan
                   </div>
                 ) : (
                   selectableGroups.map((g) => {
-                    const checked = selectedJids.has(g.id);
+                    const checked =
+                      selectedJids.has(g.id) ||
+                      selectedNormNames.has(normalizeMirrorName(g.subject));
                     return (
                       <label
                         key={g.id}
@@ -474,7 +554,9 @@ export const AdminWhatsAppGroupMirrorPanel: React.FC<AdminWhatsAppGroupMirrorPan
                               {g.subject}
                             </p>
                             <p className="text-[11px] text-zinc-500 dark:text-zinc-400 font-mono-num">
-                              {g.size} participantes
+                              {isPendingJid(g.id)
+                                ? 'Aguardando sincronização do WhatsApp (vinculação automática por nome)'
+                                : `${g.size} participantes`}
                             </p>
                           </div>
                         </div>

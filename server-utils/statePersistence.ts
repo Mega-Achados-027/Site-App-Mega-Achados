@@ -34,6 +34,12 @@ import {
   normalizeDealCategory,
 } from './storeCatalogData.ts';
 import {sanitizeTelegramChatId, sanitizeTelegramToken} from './telegramGroupSender.ts';
+import {
+  DEFAULT_MIRROR_TARGET_GROUP_NAME,
+  buildDefaultPersistentMirrorConfig,
+  resolveInitialMirrorConfig,
+  saveMirrorConfigToDisk,
+} from './whatsappMirrorConfigStore.ts';
 
 const ALL_WEEK_DAYS = [0, 1, 2, 3, 4, 5, 6];
 
@@ -243,13 +249,14 @@ export function createInitialState(): AppStateSnapshot {
     {monthKey: '2026-12', label: 'Dez', savedTotal: 2980, dealsPurchased: 11, alertsTriggered: 82, avgDiscount: 25.4, topStore: 'Mercado Livre'},
   ];
 
+  const defaultMirror = buildDefaultPersistentMirrorConfig();
   const botConfig: BotConfig = {
     enabled: true,
     scanIntervalSec: 20,
     whatsappPhone: '+55 27 99842-7710',
-    whatsappGroupName: 'Grupo VIP Mega Achados 027',
+    whatsappGroupName: defaultMirror.targetGroupName || DEFAULT_MIRROR_TARGET_GROUP_NAME,
     whatsappGroupInviteUrl: '',
-    whatsappGroupJid: '',
+    whatsappGroupJid: defaultMirror.targetGroupJid || '',
     autoForwardAllDealsToGroup: true,
     autoForwardCouponsToGroup: true,
     couponGroupIntervalHours: 2,
@@ -257,22 +264,8 @@ export function createInitialState(): AppStateSnapshot {
     nextCouponGroupSendAt: '',
     whatsappWebhookUrl: '',
     whatsappTemplate: DEFAULT_WHATSAPP_TEMPLATE,
-    whatsappGroupMirror: {
-      enabled: false,
-      sourceGroups: [],
-      onlyWithConvertedAffiliateLink: true,
-      replaceCompetitorInvites: true,
-      appendFooter: true,
-      preserveImage: true,
-    },
-    whatsappChannelMirror: {
-      enabled: false,
-      sourceChannels: [],
-      onlyWithConvertedAffiliateLink: true,
-      replaceCompetitorInvites: true,
-      appendFooter: true,
-      preserveImage: true,
-    },
+    whatsappGroupMirror: defaultMirror.groupMirror,
+    whatsappChannelMirror: defaultMirror.channelMirror,
     pushEnabled: true,
     pushMinDiscount: 8,
     globalSilentMode: false,
@@ -334,7 +327,7 @@ export function createStatePersistence(dataDir: string) {
         const parsed = JSON.parse(fs.readFileSync(dbFile, 'utf-8')) as Partial<AppStateSnapshot>;
         if (parsed && Array.isArray(parsed.products) && Array.isArray(parsed.stores)) {
           if (parsed.botConfig?.whatsappGroupName?.includes('OfertaRadar')) {
-            parsed.botConfig.whatsappGroupName = 'Grupo VIP Mega Achados 027';
+            parsed.botConfig.whatsappGroupName = DEFAULT_MIRROR_TARGET_GROUP_NAME;
           }
           if (
             !parsed.botConfig?.whatsappTemplate?.trim() ||
@@ -457,23 +450,40 @@ export function createStatePersistence(dataDir: string) {
           const publishedProductHistory = Array.from(historySet).slice(-3000);
 
           const rawBotConfig = (parsed.botConfig || {}) as BotConfig;
+          const resolvedMirror = resolveInitialMirrorConfig(dataDir, {
+            targetGroupJid: rawBotConfig.whatsappGroupJid || '',
+            targetGroupName: rawBotConfig.whatsappGroupName || '',
+            groupMirror: rawBotConfig.whatsappGroupMirror,
+            channelMirror: rawBotConfig.whatsappChannelMirror,
+          });
+          console.log(
+            `[MirrorConfig] Configuração carregada (${resolvedMirror.source}): destino="${resolvedMirror.config.targetGroupName}" · grupos=${resolvedMirror.config.groupMirror.sourceGroups.length} (${resolvedMirror.config.groupMirror.enabled ? 'ATIVO' : 'pausado'}) · canais=${resolvedMirror.config.channelMirror.sourceChannels.length} (${resolvedMirror.config.channelMirror.enabled ? 'ATIVO' : 'pausado'})`,
+          );
+          const resolvedTargetJid =
+            rawBotConfig.whatsappGroupJid || resolvedMirror.config.targetGroupJid || '';
+          const resolvedTargetName =
+            resolvedMirror.config.targetGroupName ||
+            rawBotConfig.whatsappGroupName ||
+            DEFAULT_MIRROR_TARGET_GROUP_NAME;
           const botConfig: BotConfig = {
             ...rawBotConfig,
             whatsappTemplate: rawBotConfig.whatsappTemplate?.trim()
               ? rawBotConfig.whatsappTemplate
               : DEFAULT_WHATSAPP_TEMPLATE,
             whatsappGroupInviteUrl: rawBotConfig.whatsappGroupInviteUrl || '',
-            whatsappGroupJid: rawBotConfig.whatsappGroupJid || '',
+            whatsappGroupJid: resolvedTargetJid,
+            whatsappGroupName: resolvedTargetName,
             autoForwardAllDealsToGroup:
               typeof rawBotConfig.autoForwardAllDealsToGroup === 'boolean'
                 ? rawBotConfig.autoForwardAllDealsToGroup
                 : true,
             whatsappGroupMirror: sanitizeWhatsappGroupMirrorConfig(
-              rawBotConfig.whatsappGroupMirror,
-              rawBotConfig.whatsappGroupJid || '',
+              resolvedMirror.config.groupMirror,
+              resolvedTargetJid,
+              resolvedTargetName,
             ),
             whatsappChannelMirror: sanitizeWhatsappChannelMirrorConfig(
-              rawBotConfig.whatsappChannelMirror,
+              resolvedMirror.config.channelMirror,
             ),
             botScheduleMode: rawBotConfig.botScheduleMode === 'custom' ? 'custom' : '24h',
             botScheduleStart: sanitizeBotScheduleTime(rawBotConfig.botScheduleStart, '08:00'),
@@ -603,7 +613,30 @@ export function createStatePersistence(dataDir: string) {
     } catch (err) {
       console.warn('Could not read existing DB file, initializing defaults:', err);
     }
-    return createInitialState();
+    const initial = createInitialState();
+    const resolvedMirror = resolveInitialMirrorConfig(dataDir, {
+      targetGroupJid: initial.botConfig.whatsappGroupJid,
+      targetGroupName: initial.botConfig.whatsappGroupName,
+      groupMirror: initial.botConfig.whatsappGroupMirror,
+      channelMirror: initial.botConfig.whatsappChannelMirror,
+    });
+    console.log(
+      `[MirrorConfig] Estado inicial carregado (${resolvedMirror.source}): destino="${resolvedMirror.config.targetGroupName}" · grupos=${resolvedMirror.config.groupMirror.sourceGroups.length} (${resolvedMirror.config.groupMirror.enabled ? 'ATIVO' : 'pausado'}) · canais=${resolvedMirror.config.channelMirror.sourceChannels.length} (${resolvedMirror.config.channelMirror.enabled ? 'ATIVO' : 'pausado'})`,
+    );
+    initial.botConfig = {
+      ...initial.botConfig,
+      whatsappGroupJid: resolvedMirror.config.targetGroupJid,
+      whatsappGroupName: resolvedMirror.config.targetGroupName,
+      whatsappGroupMirror: sanitizeWhatsappGroupMirrorConfig(
+        resolvedMirror.config.groupMirror,
+        resolvedMirror.config.targetGroupJid,
+        resolvedMirror.config.targetGroupName,
+      ),
+      whatsappChannelMirror: sanitizeWhatsappChannelMirrorConfig(
+        resolvedMirror.config.channelMirror,
+      ),
+    };
+    return initial;
   }
 
   let pendingStateToPersist: AppStateSnapshot | null = null;
@@ -617,6 +650,14 @@ export function createStatePersistence(dataDir: string) {
     await fs.promises.mkdir(dataDir, {recursive: true});
     await fs.promises.writeFile(tmpFile, payload, 'utf-8');
     await fs.promises.rename(tmpFile, dbFile);
+    if (snapshot.botConfig?.whatsappGroupMirror && snapshot.botConfig?.whatsappChannelMirror) {
+      saveMirrorConfigToDisk(dataDir, {
+        targetGroupJid: snapshot.botConfig.whatsappGroupJid || '',
+        targetGroupName: snapshot.botConfig.whatsappGroupName || DEFAULT_MIRROR_TARGET_GROUP_NAME,
+        groupMirror: snapshot.botConfig.whatsappGroupMirror,
+        channelMirror: snapshot.botConfig.whatsappChannelMirror,
+      });
+    }
   }
 
   async function drainPendingStatePersist() {

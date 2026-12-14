@@ -15,6 +15,7 @@ import {isMlSessionConnected} from './server-utils/mlLinkBuilder.ts';
 import {createRadarDealsEngine} from './server-utils/radarDealsEngine.ts';
 import {
   DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG,
+  DEFAULT_WHATSAPP_GROUP_MIRROR_CONFIG,
   buildAffiliateUrl,
   getBrasiliaGreetingWindow,
   isWithinBotSchedule,
@@ -29,8 +30,11 @@ import {
   formatBrasiliaTimestamp,
   gracefulShutdownWhatsappDirect,
   isWhatsappDirectConnected,
+  listWhatsappDirectChannels,
+  listWhatsappDirectGroups,
   pollWhatsappDirectChannels,
   recoverWhatsappDirectAfterSocketError,
+  setWhatsappDirectChannelDiscoveredListener,
   setWhatsappDirectIncomingChannelMessageListener,
   setWhatsappDirectIncomingGroupMessageListener,
   setWhatsappDirectStatusListener,
@@ -42,6 +46,14 @@ import {
   type WhatsappDispatchEngine,
 } from './server-utils/whatsappDispatchEngine.ts';
 import {
+  DEFAULT_MIRROR_TARGET_GROUP_NAME,
+  isRealWhatsappChannelJid,
+  reconcileMirrorConfigWithWhatsapp,
+  saveMirrorConfigToDisk,
+  type WhatsappDiscoveredChannelLike,
+  type WhatsappDiscoveredGroupLike,
+} from './server-utils/whatsappMirrorConfigStore.ts';
+import {
   isTelegramGroupReady,
   sanitizeBotConfigForClient,
 } from './server-utils/telegramGroupSender.ts';
@@ -51,7 +63,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const SERVER_BOOT_ID = crypto.randomUUID();
-const DATA_DIR = path.resolve(__dirname, 'data');
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.resolve(__dirname, 'data');
 
 const customerWatchesDb = loadCustomerWatchesDb();
 const {loadState, saveState, flushStateSync} = createStatePersistence(DATA_DIR);
@@ -206,8 +220,93 @@ async function startServer() {
     dispatchTargetPriceEmailAlert,
   });
 
+  let isReconcilingMirrors = false;
+  async function reconcileMirrorSourcesWithWhatsapp(opts?: {
+    liveGroups?: WhatsappDiscoveredGroupLike[];
+    liveChannels?: WhatsappDiscoveredChannelLike[];
+  }): Promise<void> {
+    if (!opts?.liveGroups && !opts?.liveChannels && !isWhatsappDirectConnected()) return;
+    if (isReconcilingMirrors && !opts?.liveGroups && !opts?.liveChannels) return;
+
+    const shouldFetchMissing = !opts?.liveGroups && !opts?.liveChannels;
+    if (shouldFetchMissing) isReconcilingMirrors = true;
+    try {
+      const currentGroupMirror =
+        state.botConfig.whatsappGroupMirror || DEFAULT_WHATSAPP_GROUP_MIRROR_CONFIG;
+      const currentChannelMirror =
+        state.botConfig.whatsappChannelMirror || DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG;
+
+      const liveGroups =
+        opts?.liveGroups !== undefined
+          ? opts.liveGroups
+          : isWhatsappDirectConnected()
+            ? await listWhatsappDirectGroups().catch(() => [])
+            : [];
+      const liveChannels =
+        opts?.liveChannels !== undefined
+          ? opts.liveChannels
+          : isWhatsappDirectConnected()
+            ? await listWhatsappDirectChannels(currentChannelMirror.sourceChannels).catch(() => [])
+            : [];
+
+      const result = reconcileMirrorConfigWithWhatsapp({
+        targetGroupJid: state.botConfig.whatsappGroupJid || '',
+        targetGroupName: state.botConfig.whatsappGroupName || DEFAULT_MIRROR_TARGET_GROUP_NAME,
+        groupMirror: currentGroupMirror,
+        channelMirror: currentChannelMirror,
+        liveGroups,
+        liveChannels,
+      });
+
+      if (result.changed) {
+        state.botConfig = {
+          ...state.botConfig,
+          whatsappGroupJid: result.targetGroupJid,
+          whatsappGroupName: result.targetGroupName,
+          whatsappGroupMirror: result.groupMirror,
+          whatsappChannelMirror: result.channelMirror,
+        };
+        saveState(state);
+        saveMirrorConfigToDisk(DATA_DIR, {
+          targetGroupJid: result.targetGroupJid,
+          targetGroupName: result.targetGroupName,
+          groupMirror: result.groupMirror,
+          channelMirror: result.channelMirror,
+        });
+        broadcast('bot:updated', state.botConfig);
+        console.log(
+          `[${formatBrasiliaTimestamp()}] [MirrorSync] Auto-reconciliação concluída: destino="${result.targetGroupName}" (${result.targetGroupJid ? 'OK' : 'aguardando'}) · grupos vinculados=+${result.matchedGroupCount} · canais vinculados=+${result.matchedChannelCount}`,
+        );
+        if (result.matchedTarget && result.targetGroupJid) {
+          whatsappEngine.requeuePendingGroupDealsOnReady({forceResetRetries: true});
+        }
+      }
+
+      const activeChannelJids = (
+        state.botConfig.whatsappChannelMirror?.sourceChannels || []
+      )
+        .map((c) => c.jid)
+        .filter((jid) => isRealWhatsappChannelJid(jid));
+      if (
+        state.botConfig.whatsappChannelMirror?.enabled &&
+        activeChannelJids.length > 0 &&
+        isWhatsappDirectConnected()
+      ) {
+        void subscribeWhatsappDirectChannels(activeChannelJids);
+      }
+    } catch (err) {
+      console.warn(
+        `[${formatBrasiliaTimestamp()}] [MirrorSync] Falha ao reconciliar grupos/canais no WhatsApp:`,
+        err instanceof Error ? err.message : err,
+      );
+    } finally {
+      if (shouldFetchMissing) isReconcilingMirrors = false;
+    }
+  }
+
   const {runAutomaticDiagnosticLogCleanup} = registerBotWhatsappAdminRoutes(app, {
     rootDir: __dirname,
+    dataDir: DATA_DIR,
     serverBootId: SERVER_BOOT_ID,
     getState: () => state,
     saveState,
@@ -218,6 +317,7 @@ async function startServer() {
     verifyAdminRequest,
     radarEngine,
     whatsappEngine,
+    reconcileMirrorSourcesWithWhatsapp,
   });
 
   registerFlightsRoutes(app, {
@@ -308,11 +408,24 @@ async function startServer() {
       whatsappEngine.requeuePendingGroupDealsOnReady({forceResetRetries: true});
     }
     if (justConnected) {
+      void reconcileMirrorSourcesWithWhatsapp();
+      setTimeout(() => {
+        if (isWhatsappDirectConnected()) {
+          void reconcileMirrorSourcesWithWhatsapp();
+        }
+      }, 8_000);
       const chCfg = state.botConfig.whatsappChannelMirror || DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG;
-      if (chCfg.enabled && chCfg.sourceChannels.length > 0) {
-        void subscribeWhatsappDirectChannels(chCfg.sourceChannels.map((c) => c.jid));
+      const realChannelJids = chCfg.sourceChannels
+        .map((c) => c.jid)
+        .filter((jid) => isRealWhatsappChannelJid(jid));
+      if (chCfg.enabled && realChannelJids.length > 0) {
+        void subscribeWhatsappDirectChannels(realChannelJids);
       }
     }
+  });
+
+  setWhatsappDirectChannelDiscoveredListener((discoveredChannel) => {
+    void reconcileMirrorSourcesWithWhatsapp({liveChannels: [discoveredChannel]});
   });
 
   setWhatsappDirectIncomingGroupMessageListener((incomingMsg) =>
@@ -387,13 +500,16 @@ async function startServer() {
     // 1c. Keep WhatsApp Channel (@newsletter) live subscriptions renewed & run periodic fallback poll
     const channelMirrorCfg =
       state.botConfig.whatsappChannelMirror || DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG;
+    const realChannelJids = channelMirrorCfg.sourceChannels
+      .map((c) => c.jid)
+      .filter((jid) => isRealWhatsappChannelJid(jid));
     if (
       botActiveNow &&
       channelMirrorCfg.enabled &&
-      channelMirrorCfg.sourceChannels.length > 0 &&
+      realChannelJids.length > 0 &&
       isWhatsappDirectConnected()
     ) {
-      const channelJids = channelMirrorCfg.sourceChannels.map((c) => c.jid);
+      const channelJids = realChannelJids;
       const nowMs = Date.now();
       if (nowMs - lastChannelSubscribeMs >= 4 * 60 * 1000) {
         lastChannelSubscribeMs = nowMs;

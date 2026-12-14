@@ -408,25 +408,67 @@ function sanitizeChannelMirrorForCloud(
   };
 }
 
+export function isPendingMirrorJid(jid: string | null | undefined): boolean {
+  return String(jid || '')
+    .trim()
+    .toLowerCase()
+    .startsWith('pending-match:');
+}
+
+export function countResolvedMirrorJids(
+  groupMirror: WhatsappGroupMirrorConfig,
+  channelMirror: WhatsappChannelMirrorConfig,
+): number {
+  const realGroups = (groupMirror.sourceGroups || []).filter(
+    (g) => g.jid.endsWith('@g.us') && !isPendingMirrorJid(g.jid),
+  ).length;
+  const realChannels = (channelMirror.sourceChannels || []).filter(
+    (c) => c.jid.endsWith('@newsletter') && !isPendingMirrorJid(c.jid),
+  ).length;
+  return realGroups + realChannels;
+}
+
 export function isMirrorConfigDefault(
   groupMirror: WhatsappGroupMirrorConfig,
   channelMirror: WhatsappChannelMirrorConfig,
 ): boolean {
-  const groupDefault =
+  const legacyGroupDefault =
     !groupMirror.enabled &&
     groupMirror.sourceGroups.length === 0 &&
     groupMirror.onlyWithConvertedAffiliateLink &&
     groupMirror.replaceCompetitorInvites &&
     groupMirror.appendFooter &&
     groupMirror.preserveImage;
-  const channelDefault =
+  const legacyChannelDefault =
     !channelMirror.enabled &&
     channelMirror.sourceChannels.length === 0 &&
     channelMirror.onlyWithConvertedAffiliateLink &&
     channelMirror.replaceCompetitorInvites &&
     channelMirror.appendFooter &&
     channelMirror.preserveImage;
-  return groupDefault && channelDefault;
+  if (legacyGroupDefault && legacyChannelDefault) return true;
+
+  // Built-in active fallback default before any real WhatsApp JIDs have been resolved
+  const allGroupsPending =
+    groupMirror.sourceGroups.length > 0 &&
+    groupMirror.sourceGroups.every((g) => isPendingMirrorJid(g.jid));
+  const allChannelsPending =
+    channelMirror.sourceChannels.length > 0 &&
+    channelMirror.sourceChannels.every((c) => isPendingMirrorJid(c.jid));
+  return (
+    groupMirror.enabled &&
+    channelMirror.enabled &&
+    allGroupsPending &&
+    allChannelsPending &&
+    groupMirror.onlyWithConvertedAffiliateLink &&
+    groupMirror.replaceCompetitorInvites &&
+    groupMirror.appendFooter &&
+    groupMirror.preserveImage &&
+    channelMirror.onlyWithConvertedAffiliateLink &&
+    channelMirror.replaceCompetitorInvites &&
+    channelMirror.appendFooter &&
+    channelMirror.preserveImage
+  );
 }
 
 export function computeMirrorConfigSignature(snapshot: CloudMirrorSnapshotInput): string {
