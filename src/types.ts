@@ -498,6 +498,11 @@ export interface FlightComparisonResult {
   googleFlightsAllUrl?: string;
   groundingSources?: FlightGroundingSource[];
   liveSearchSummary?: string;
+  providerName?: string;
+  providerWarning?: string;
+  avoidThirdParty?: boolean;
+  totalBeforeThirdPartyFilter?: number;
+  filteredOutByThirdPartyCount?: number;
 }
 
 export interface WhatsappForwarderSettings {

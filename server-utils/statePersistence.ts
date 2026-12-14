@@ -453,6 +453,7 @@ export function createStatePersistence(dataDir: string) {
           const resolvedMirror = resolveInitialMirrorConfig(dataDir, {
             targetGroupJid: rawBotConfig.whatsappGroupJid || '',
             targetGroupName: rawBotConfig.whatsappGroupName || '',
+            whatsappTemplate: rawBotConfig.whatsappTemplate || '',
             groupMirror: rawBotConfig.whatsappGroupMirror,
             channelMirror: rawBotConfig.whatsappChannelMirror,
           });
@@ -465,11 +466,14 @@ export function createStatePersistence(dataDir: string) {
             resolvedMirror.config.targetGroupName ||
             rawBotConfig.whatsappGroupName ||
             DEFAULT_MIRROR_TARGET_GROUP_NAME;
+          const resolvedTemplate = rawBotConfig.whatsappTemplate?.trim()
+            ? rawBotConfig.whatsappTemplate
+            : resolvedMirror.config.whatsappTemplate?.trim()
+              ? resolvedMirror.config.whatsappTemplate
+              : DEFAULT_WHATSAPP_TEMPLATE;
           const botConfig: BotConfig = {
             ...rawBotConfig,
-            whatsappTemplate: rawBotConfig.whatsappTemplate?.trim()
-              ? rawBotConfig.whatsappTemplate
-              : DEFAULT_WHATSAPP_TEMPLATE,
+            whatsappTemplate: resolvedTemplate,
             whatsappGroupInviteUrl: rawBotConfig.whatsappGroupInviteUrl || '',
             whatsappGroupJid: resolvedTargetJid,
             whatsappGroupName: resolvedTargetName,
@@ -627,6 +631,9 @@ export function createStatePersistence(dataDir: string) {
       ...initial.botConfig,
       whatsappGroupJid: resolvedMirror.config.targetGroupJid,
       whatsappGroupName: resolvedMirror.config.targetGroupName,
+      whatsappTemplate: resolvedMirror.config.whatsappTemplate?.trim()
+        ? resolvedMirror.config.whatsappTemplate
+        : initial.botConfig.whatsappTemplate,
       whatsappGroupMirror: sanitizeWhatsappGroupMirrorConfig(
         resolvedMirror.config.groupMirror,
         resolvedMirror.config.targetGroupJid,
@@ -654,6 +661,7 @@ export function createStatePersistence(dataDir: string) {
       saveMirrorConfigToDisk(dataDir, {
         targetGroupJid: snapshot.botConfig.whatsappGroupJid || '',
         targetGroupName: snapshot.botConfig.whatsappGroupName || DEFAULT_MIRROR_TARGET_GROUP_NAME,
+        whatsappTemplate: snapshot.botConfig.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE,
         groupMirror: snapshot.botConfig.whatsappGroupMirror,
         channelMirror: snapshot.botConfig.whatsappChannelMirror,
       });

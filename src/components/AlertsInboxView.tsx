@@ -18,7 +18,7 @@ interface AlertsInboxViewProps {
   onMarkRead: (alertId: string) => Promise<void>;
   onMarkAllRead: () => Promise<void>;
   onMarkPurchased: (alertId: string) => Promise<void>;
-  onTestWhatsApp: () => Promise<void>;
+  onTestWhatsApp: () => Promise<unknown>;
 }
 
 type AlertFilter = 'all' | 'unread' | 'whatsapp' | 'purchased';

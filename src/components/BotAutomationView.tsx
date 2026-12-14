@@ -21,7 +21,10 @@ import {
   VolumeX,
 } from 'lucide-react';
 import type {BotConfig, ParsedTelegramRule, SoundAlertTone, WhatsappQueueStatus} from '../types.ts';
-import {DEFAULT_WHATSAPP_TEMPLATE} from '../utils/affiliate.ts';
+import {
+  DEFAULT_WHATSAPP_TEMPLATE,
+  extractFooterFromWhatsAppTemplate,
+} from '../utils/affiliate.ts';
 import {exportDiagnosticLogsAsTxt} from '../utils/diagnosticReport.ts';
 import {formatBRL} from '../utils/format.ts';
 import {playCustomAlertSound, SOUND_ALERT_TONES} from '../utils/soundAlerts.ts';
@@ -33,13 +36,21 @@ import {WhatsAppWebhookTutorialPanel} from './WhatsAppWebhookTutorialPanel.tsx';
 import {useAuth} from '../contexts/AuthContext.tsx';
 import {saveWhatsappMirrorToCloud} from '../utils/cloudSessionVault.ts';
 
+export interface WhatsAppTestDispatchResult {
+  ok: boolean;
+  sentToWhatsapp: boolean;
+  deliveryChannel: string;
+  deliveryDetail: string;
+  whatsappMessage: string;
+}
+
 interface BotAutomationViewProps {
   botConfig: BotConfig;
   whatsappQueueStatus?: WhatsappQueueStatus;
   pushPermission: NotificationPermission | 'unsupported';
   onRequestPushPermission: () => Promise<NotificationPermission | 'unsupported'>;
   onUpdateBotConfig: (patch: Partial<BotConfig>) => Promise<void>;
-  onTestWhatsApp: () => Promise<void>;
+  onTestWhatsApp: () => Promise<WhatsAppTestDispatchResult | void>;
   onTestPush: () => Promise<void>;
   onImportTelegram: (payload: string) => Promise<{importedCount: number}>;
 }
@@ -147,6 +158,16 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   const [groupName, setGroupName] = useState(botConfig.whatsappGroupName);
   const [webhookUrl, setWebhookUrl] = useState(botConfig.whatsappWebhookUrl);
   const [template, setTemplate] = useState(botConfig.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE);
+  const [templateDirty, setTemplateDirty] = useState(false);
+  const [savingWaSection, setSavingWaSection] = useState(false);
+  const [waSaveFeedback, setWaSaveFeedback] = useState<{ok: boolean; text: string} | null>(null);
+  const [waTestFeedback, setWaTestFeedback] = useState<{
+    ok: boolean;
+    text: string;
+    preview?: string;
+  } | null>(null);
+  const [queueActionBusy, setQueueActionBusy] = useState<'refresh' | 'clear' | null>(null);
+  const [queueFeedback, setQueueFeedback] = useState<{ok: boolean; text: string} | null>(null);
   const [scanInterval, setScanInterval] = useState(String(botConfig.scanIntervalSec));
   const [autoDispatchWA, setAutoDispatchWA] = useState(botConfig.autoDispatchWhatsApp);
   const [queueRemainingSec, setQueueRemainingSec] = useState<number | null>(null);
@@ -212,10 +233,10 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   ]);
 
   useEffect(() => {
-    if (botConfig.whatsappTemplate) {
+    if (botConfig.whatsappTemplate && !templateDirty) {
       setTemplate(botConfig.whatsappTemplate);
     }
-  }, [botConfig.whatsappTemplate]);
+  }, [botConfig.whatsappTemplate, templateDirty]);
 
   useEffect(() => {
     if (!whatsappQueueStatus?.nextSendAt) {
@@ -398,9 +419,162 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   const [tgResultMsg, setTgResultMsg] = useState<string | null>(null);
   const [tgErrorMsg, setTgErrorMsg] = useState<string | null>(null);
 
+  const handleSaveWhatsAppIntegration = async () => {
+    setSavingWaSection(true);
+    setWaSaveFeedback(null);
+    try {
+      await onUpdateBotConfig({
+        whatsappPhone: phone.trim(),
+        whatsappGroupName: groupName.trim(),
+        whatsappWebhookUrl: webhookUrl.trim(),
+        whatsappTemplate: template,
+        scanIntervalSec: Number(scanInterval) || 20,
+        autoDispatchWhatsApp: autoDispatchWA,
+      });
+      setTemplateDirty(false);
+      setWaSaveFeedback({
+        ok: true,
+        text: 'Modelo salvo no servidor! Novas ofertas, fila pendente e o rodapé dos espelhos foram atualizados.',
+      });
+    } catch (err) {
+      setWaSaveFeedback({
+        ok: false,
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Não foi possível salvar o modelo da mensagem no servidor.',
+      });
+    } finally {
+      setSavingWaSection(false);
+    }
+  };
+
+  const handleDispararTesteWhatsApp = async () => {
+    setTestingWA(true);
+    setWaTestFeedback(null);
+    try {
+      const savedServerTemplate = botConfig.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE;
+      if (templateDirty || template !== savedServerTemplate) {
+        await onUpdateBotConfig({
+          whatsappPhone: phone.trim(),
+          whatsappGroupName: groupName.trim(),
+          whatsappWebhookUrl: webhookUrl.trim(),
+          whatsappTemplate: template,
+          scanIntervalSec: Number(scanInterval) || 20,
+          autoDispatchWhatsApp: autoDispatchWA,
+        });
+        setTemplateDirty(false);
+      }
+      const result = await onTestWhatsApp();
+      if (result) {
+        setWaTestFeedback({
+          ok: result.sentToWhatsapp || result.ok,
+          text: result.deliveryDetail,
+          preview: result.whatsappMessage,
+        });
+      } else {
+        setWaTestFeedback({
+          ok: true,
+          text: 'Disparo de teste executado com o modelo atual salvo no servidor.',
+        });
+      }
+    } catch (err) {
+      setWaTestFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Erro ao disparar teste no WhatsApp.',
+      });
+    } finally {
+      setTestingWA(false);
+    }
+  };
+
+  const handleRefreshQueueTemplate = async () => {
+    setQueueActionBusy('refresh');
+    setQueueFeedback(null);
+    try {
+      if (templateDirty) {
+        await onUpdateBotConfig({
+          whatsappTemplate: template,
+          whatsappGroupName: groupName.trim(),
+        });
+        setTemplateDirty(false);
+      }
+      const headers = await getAdminAuthHeaders();
+      const resp = await fetch('/api/admin/whatsapp-queue/refresh-template', {
+        method: 'POST',
+        headers,
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        totalUpdated?: number;
+        error?: string;
+      };
+      if (!resp.ok || !data.ok) {
+        setQueueFeedback({
+          ok: false,
+          text: data.error || 'Falha ao atualizar a fila com o novo modelo.',
+        });
+      } else {
+        setQueueFeedback({
+          ok: true,
+          text:
+            (data.totalUpdated || 0) > 0
+              ? `${data.totalUpdated} item(ns) pendente(s) re-renderizado(s) com o modelo atual.`
+              : 'Todos os itens pendentes já estão usando o modelo atual.',
+        });
+      }
+    } catch {
+      setQueueFeedback({
+        ok: false,
+        text: 'Erro de comunicação ao atualizar a fila pendente.',
+      });
+    } finally {
+      setQueueActionBusy(null);
+    }
+  };
+
+  const handleClearPendingQueue = async () => {
+    setQueueActionBusy('clear');
+    setQueueFeedback(null);
+    try {
+      const headers = await getAdminAuthHeaders();
+      const resp = await fetch('/api/admin/whatsapp-queue/clear', {
+        method: 'POST',
+        headers,
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        clearedCount?: number;
+        error?: string;
+      };
+      if (!resp.ok || !data.ok) {
+        setQueueFeedback({
+          ok: false,
+          text: data.error || 'Falha ao limpar a fila pendente.',
+        });
+      } else {
+        setQueueFeedback({
+          ok: true,
+          text:
+            (data.clearedCount || 0) > 0
+              ? `Fila limpa (${data.clearedCount} envio(s) pendente(s) removido(s)). Novas ofertas já sairão com o modelo atual.`
+              : 'A fila já está vazia.',
+        });
+      }
+    } catch {
+      setQueueFeedback({
+        ok: false,
+        text: 'Erro de comunicação ao limpar a fila pendente.',
+      });
+    } finally {
+      setQueueActionBusy(null);
+    }
+  };
+
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingConfig(true);
+    setWaSaveFeedback(null);
     try {
       await onUpdateBotConfig({
         whatsappPhone: phone.trim(),
@@ -437,8 +611,19 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
         botScheduleEnd: scheduleEnd || '22:00',
         botScheduleDays: scheduleDays.length > 0 ? scheduleDays : [0, 1, 2, 3, 4, 5, 6],
       });
+      setTemplateDirty(false);
       setSavedBanner(true);
+      setWaSaveFeedback({
+        ok: true,
+        text: 'Configurações e Modelo da Mensagem salvos no servidor!',
+      });
       window.setTimeout(() => setSavedBanner(false), 2400);
+    } catch (err) {
+      setWaSaveFeedback({
+        ok: false,
+        text:
+          err instanceof Error ? err.message : 'Falha ao salvar configurações no servidor.',
+      });
     } finally {
       setSavingConfig(false);
     }
@@ -714,7 +899,10 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
 
   const insertVariable = (variable: string) => {
     setTemplate((prev) => `${prev} ${variable}`);
+    setTemplateDirty(true);
   };
+
+  const syncedMirrorFooterPreview = extractFooterFromWhatsAppTemplate(template, groupName);
 
   const handleExportDiagnosticTxt = async () => {
     if (exportingDiagTxt) return;
@@ -942,20 +1130,30 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
             </div>
             <button
               type="button"
-              disabled={testingWA}
-              onClick={async () => {
-                setTestingWA(true);
-                try {
-                  await onTestWhatsApp();
-                } finally {
-                  setTestingWA(false);
-                }
-              }}
-              className="min-h-[36px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 whitespace-nowrap shrink-0"
+              disabled={testingWA || savingWaSection}
+              onClick={() => void handleDispararTesteWhatsApp()}
+              className="min-h-[36px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 whitespace-nowrap shrink-0 disabled:opacity-50"
             >
               {testingWA ? 'Testando...' : 'Disparar Teste'}
             </button>
           </div>
+
+          {waTestFeedback && (
+            <div
+              className={`rounded-xl border p-3 text-xs space-y-2 ${
+                waTestFeedback.ok
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+                  : 'border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300'
+              }`}
+            >
+              <p className="font-medium">{waTestFeedback.text}</p>
+              {waTestFeedback.preview && (
+                <pre className="p-2.5 rounded-lg bg-white/80 dark:bg-[#0B0C10] border border-zinc-200 dark:border-zinc-800 text-[11px] font-mono text-zinc-800 dark:text-zinc-200 whitespace-pre-wrap break-words max-h-40 overflow-y-auto">
+                  {waTestFeedback.preview}
+                </pre>
+              )}
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
@@ -1021,7 +1219,10 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
               </label>
               <button
                 type="button"
-                onClick={() => setTemplate(DEFAULT_WHATSAPP_TEMPLATE)}
+                onClick={() => {
+                  setTemplate(DEFAULT_WHATSAPP_TEMPLATE);
+                  setTemplateDirty(true);
+                }}
                 className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 inline-flex items-center gap-1"
               >
                 <RotateCcw className="w-3 h-3" />
@@ -1052,23 +1253,94 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
             <textarea
               rows={11}
               value={template}
-              onChange={(e) => setTemplate(e.target.value)}
+              onChange={(e) => {
+                setTemplate(e.target.value);
+                setTemplateDirty(true);
+              }}
               className="w-full p-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs font-mono text-zinc-900 dark:text-white leading-relaxed focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
             />
             <p className="mt-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
-              Linhas com {'{pagamento}'} ou {'{cupom}'} são ocultadas automaticamente quando a oferta não tiver esses dados. Sem preço anterior, exibe apenas o preço atual.
+              Linhas com {'{pagamento}'} ou {'{cupom}'} são ocultadas automaticamente quando a oferta não tiver esses dados. O bloco final após {'{link}'} também sincroniza o rodapé do Espelho de Canais e Grupos.
             </p>
+            {syncedMirrorFooterPreview && (
+              <div className="mt-2 p-2.5 rounded-lg border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/70 dark:bg-[#0B0C10]/80">
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400 mb-1">
+                  Rodapé sincronizado nos Espelhos de Canais e Grupos
+                </p>
+                <pre className="text-[11px] font-mono text-zinc-700 dark:text-zinc-300 whitespace-pre-wrap break-words">
+                  {syncedMirrorFooterPreview}
+                </pre>
+              </div>
+            )}
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs">
+                {templateDirty ? (
+                  <span className="font-medium text-amber-700 dark:text-yellow-400">
+                    Alterações no modelo ainda não salvas no servidor
+                  </span>
+                ) : waSaveFeedback ? (
+                  <span
+                    className={`font-medium ${
+                      waSaveFeedback.ok
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-red-600 dark:text-red-400'
+                    }`}
+                  >
+                    {waSaveFeedback.text}
+                  </span>
+                ) : (
+                  <span className="text-zinc-500 dark:text-zinc-400">
+                    Modelo sincronizado com o servidor
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={savingWaSection || savingConfig}
+                onClick={() => void handleSaveWhatsAppIntegration()}
+                className="min-h-[36px] px-4 rounded-xl bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 transition-opacity whitespace-nowrap disabled:opacity-50"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{savingWaSection ? 'Salvando...' : 'Salvar Modelo WhatsApp'}</span>
+              </button>
+            </div>
           </div>
 
-          <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#0B0C10] p-3.5 space-y-1.5">
+          <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#0B0C10] p-3.5 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs font-semibold text-zinc-950 dark:text-white flex items-center gap-1.5">
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                 <span>Fila Anti-Banimento WhatsApp ({whatsappQueueStatus?.minDelaySec ?? 30}s–{whatsappQueueStatus?.maxDelaySec ?? 100}s)</span>
               </p>
-              <span className="text-[11px] font-mono-num font-semibold text-amber-700 dark:text-yellow-400">
-                {whatsappQueueStatus?.pendingCount ?? 0} aguardando envio
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-mono-num font-semibold text-amber-700 dark:text-yellow-400">
+                  {whatsappQueueStatus?.pendingCount ?? 0} aguardando envio
+                </span>
+                {isAdmin && (whatsappQueueStatus?.pendingCount ?? 0) > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={queueActionBusy !== null}
+                      onClick={() => void handleRefreshQueueTemplate()}
+                      className="px-2 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#13141A] text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 inline-flex items-center gap-1 disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${queueActionBusy === 'refresh' ? 'animate-spin' : ''}`}
+                      />
+                      <span>Atualizar fila</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={queueActionBusy !== null}
+                      onClick={() => void handleClearPendingQueue()}
+                      className="px-2 py-1 rounded-lg border border-red-200 dark:border-red-500/40 bg-red-50 dark:bg-red-500/10 text-[11px] font-medium text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-500/20 inline-flex items-center gap-1 disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      <span>Limpar fila</span>
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
             <p className="text-[11px] text-zinc-500 dark:text-zinc-400 flex items-center gap-1.5">
               <Clock className="w-3.5 h-3.5 shrink-0 text-zinc-400" />
@@ -1080,6 +1352,17 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                     : 'Fila livre — novas ofertas da busca de 5 min entram automaticamente sem duplicar.'}
               </span>
             </p>
+            {queueFeedback && (
+              <p
+                className={`text-[11px] font-medium ${
+                  queueFeedback.ok
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-red-600 dark:text-red-400'
+                }`}
+              >
+                {queueFeedback.text}
+              </p>
+            )}
           </div>
 
           <label className="flex items-center gap-2.5 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">

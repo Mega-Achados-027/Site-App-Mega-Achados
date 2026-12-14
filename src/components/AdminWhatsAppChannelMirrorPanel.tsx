@@ -861,7 +861,9 @@ export const AdminWhatsAppChannelMirrorPanel: React.FC<AdminWhatsAppChannelMirro
                   onChange={(e) => setAppendFooter(e.target.checked)}
                   className="mt-0.5 w-4 h-4 rounded border-zinc-300 dark:border-zinc-600 shrink-0"
                 />
-                <span>Adicionar rodapé do Mega Achados 027 ao final</span>
+                <span>
+                  Adicionar rodapé do Mega Achados 027 ao final (sincronizado com o Modelo da Mensagem WhatsApp)
+                </span>
               </label>
             </div>
           </div>

@@ -45,7 +45,13 @@ import {
 } from './radarStateUtils.ts';
 import {buildValidStoreSearchUrl, matchConfiguredStore} from './storeCatalogData.ts';
 import {canonicalizeDirectStoreProductUrl, isSafePublicRetailHost} from './storeScrapers.ts';
-import {isWhatsappDirectConnected, sendWhatsappDirectToPhone} from './whatsappDirect.ts';
+import {
+  canAutoHealWhatsappDirect,
+  ensureWhatsappDirectConnected,
+  isWhatsappDirectConnected,
+  sendWhatsappDirectToGroup,
+  sendWhatsappDirectToPhone,
+} from './whatsappDirect.ts';
 import type {WhatsappDispatchEngine} from './whatsappDispatchEngine.ts';
 
 export interface CatalogRadarRoutesContext {
@@ -1794,39 +1800,91 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
     const state = getState();
     const product =
       state.products.find((p) => p.id === req.body?.productId) || state.products[0];
-    if (!product) {
-      res.status(400).json({error: 'Nenhum produto monitorado para testar.'});
-      return;
-    }
-    const bestOffer = [...product.offers].sort((a, b) => a.pixPrice - b.pixPrice)[0];
-    const store = state.stores.find((s) => s.id === bestOffer.storeId);
-    const affiliateUrl = buildAffiliateUrl(bestOffer.rawUrl, store);
-    const oldPrice = Math.max(product.avgPrice, Math.round(bestOffer.pixPrice * 1.15));
-    const discountPercent = Number((((oldPrice - bestOffer.pixPrice) / oldPrice) * 100).toFixed(1));
+    const sampleDeal =
+      (product && state.announcedDeals.find((d) => d.productId === product.id)) ||
+      state.announcedDeals[0];
 
+    let productId = 'test-product';
+    let productName = 'Produto de Teste · Mega Achados 027';
+    let storeId = 'amazon';
+    let storeName = 'Amazon BR';
+    let rawUrl = 'https://www.amazon.com.br/';
+    let affiliateUrl = 'https://www.amazon.com.br/';
+    let oldPrice = 299.9;
+    let newPrice = 199.9;
+    let discountPercent = 33.3;
+    let targetMaxPrice = 220;
+    let payment = 'em até 10x sem juros';
+    let coupon = '';
+    let sampleImageUrl = '';
+
+    if (sampleDeal) {
+      productId = sampleDeal.productId;
+      productName = sampleDeal.productName;
+      storeId = sampleDeal.storeId;
+      storeName = sampleDeal.storeName;
+      rawUrl = sampleDeal.rawUrl;
+      affiliateUrl = sampleDeal.affiliateUrl;
+      oldPrice =
+        sampleDeal.referencePrice > sampleDeal.announcedPrice
+          ? sampleDeal.referencePrice
+          : Math.round(sampleDeal.announcedPrice * 1.15);
+      newPrice = sampleDeal.announcedPrice;
+      discountPercent =
+        sampleDeal.announcedDiscountPercent > 0
+          ? sampleDeal.announcedDiscountPercent
+          : Number((((oldPrice - newPrice) / oldPrice) * 100).toFixed(1));
+      targetMaxPrice = newPrice;
+      payment = sampleDeal.installments || '';
+      coupon =
+        sampleDeal.couponCode && !sampleDeal.couponIsPageActivation
+          ? sampleDeal.couponCode.trim()
+          : '';
+      sampleImageUrl = sampleDeal.imageUrl || '';
+    } else if (product) {
+      const bestOffer = [...product.offers].sort((a, b) => a.pixPrice - b.pixPrice)[0];
+      const store = state.stores.find((s) => s.id === bestOffer.storeId);
+      productId = product.id;
+      productName = product.name;
+      storeId = bestOffer.storeId;
+      storeName = bestOffer.storeName;
+      rawUrl = bestOffer.rawUrl;
+      affiliateUrl = buildAffiliateUrl(bestOffer.rawUrl, store);
+      oldPrice = Math.max(product.avgPrice, Math.round(bestOffer.pixPrice * 1.15));
+      newPrice = bestOffer.pixPrice;
+      discountPercent = Number((((oldPrice - newPrice) / oldPrice) * 100).toFixed(1));
+      targetMaxPrice = product.targetMaxPrice;
+      payment = bestOffer.installments || '';
+      sampleImageUrl = product.imageUrl || '';
+    }
+
+    const activeTemplate = state.botConfig.whatsappTemplate?.trim()
+      ? state.botConfig.whatsappTemplate
+      : DEFAULT_WHATSAPP_TEMPLATE;
     const whatsappMessage = formatWhatsAppPromoMessage({
-      template: state.botConfig.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE,
-      productName: product.name,
-      storeName: bestOffer.storeName,
+      template: activeTemplate,
+      productName,
+      storeName,
       oldPrice,
-      newPrice: bestOffer.pixPrice,
+      newPrice,
       discountPercent,
       affiliateUrl,
-      payment: bestOffer.installments || '',
+      payment,
+      coupon,
       groupName: state.botConfig.whatsappGroupName,
     });
 
     const alert: AlertNotification = {
       id: `alert-test-${Date.now()}`,
-      productId: product.id,
-      productName: product.name,
-      storeId: bestOffer.storeId,
-      storeName: bestOffer.storeName,
+      productId,
+      productName,
+      storeId,
+      storeName,
       oldPrice,
-      newPrice: bestOffer.pixPrice,
+      newPrice,
       discountPercent,
-      targetMaxPrice: product.targetMaxPrice,
-      rawUrl: bestOffer.rawUrl,
+      targetMaxPrice,
+      rawUrl,
       affiliateUrl,
       channels: ['whatsapp', 'push', 'dashboard'],
       whatsappStatus: 'dispatched',
@@ -1837,15 +1895,66 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
       savedAmount: 0,
     };
 
-    if (state.botConfig.whatsappWebhookUrl.trim()) {
+    let sentToWhatsapp = false;
+    let deliveryChannel: 'whatsapp_direct_group' | 'whatsapp_direct_phone' | 'webhook' | 'dashboard_only' =
+      'dashboard_only';
+    let deliveryDetail =
+      'Alerta de teste gerado no painel com o modelo salvo (conecte o WhatsApp via QR Code ou Webhook para envio real).';
+
+    const groupJid = String(state.botConfig.whatsappGroupJid || '').trim();
+    const fallbackPhone = String(state.botConfig.whatsappPhone || '').trim();
+    const directReady =
+      isWhatsappDirectConnected() ||
+      (canAutoHealWhatsappDirect() && (await ensureWhatsappDirectConnected(8_000)));
+
+    if (directReady && groupJid) {
+      const directRes = await sendWhatsappDirectToGroup(groupJid, whatsappMessage, {
+        imageUrl: sampleImageUrl,
+      });
+      if (directRes.ok) {
+        sentToWhatsapp = true;
+        deliveryChannel = 'whatsapp_direct_group';
+        deliveryDetail = directRes.detail || 'Mensagem de teste enviada no grupo do WhatsApp!';
+        alert.whatsappStatus = 'webhook_sent';
+      } else {
+        deliveryDetail = directRes.detail || 'Falha ao enviar teste no grupo do WhatsApp.';
+      }
+    } else if (directReady && fallbackPhone) {
+      const directRes = await sendWhatsappDirectToPhone(fallbackPhone, whatsappMessage, {
+        imageUrl: sampleImageUrl,
+      });
+      if (directRes.ok) {
+        sentToWhatsapp = true;
+        deliveryChannel = 'whatsapp_direct_phone';
+        deliveryDetail = directRes.detail || 'Mensagem de teste enviada no WhatsApp!';
+        alert.whatsappStatus = 'webhook_sent';
+      } else {
+        deliveryDetail = directRes.detail || 'Falha ao enviar teste no WhatsApp.';
+      }
+    }
+
+    if (!sentToWhatsapp && state.botConfig.whatsappWebhookUrl.trim()) {
       const sent = await dispatchOptionalWebhook(state.botConfig.whatsappWebhookUrl, alert);
-      if (sent) alert.whatsappStatus = 'webhook_sent';
+      if (sent) {
+        sentToWhatsapp = true;
+        deliveryChannel = 'webhook';
+        deliveryDetail = 'Mensagem de teste enviada via Webhook com o modelo atual.';
+        alert.whatsappStatus = 'webhook_sent';
+      } else {
+        deliveryDetail = 'Webhook configurado não confirmou o recebimento do teste.';
+      }
     }
 
     state.alerts = [alert, ...state.alerts].slice(0, 60);
     saveState(state);
     broadcast('alert:triggered', alert);
-    res.status(201).json(alert);
+    res.status(201).json({
+      ...alert,
+      ok: true,
+      sentToWhatsapp,
+      deliveryChannel,
+      deliveryDetail,
+    });
   });
 
   app.post('/api/alerts/test-email', async (req, res) => {

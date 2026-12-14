@@ -5,10 +5,18 @@ import type {
   StoreProductCoupon,
 } from '../src/types.ts';
 import {
+  buildSafeStoreInstallments,
+  sanitizeCoherentInstallments,
+} from '../src/utils/affiliate.ts';
+import {
   evaluateExactProductMatch,
   evaluateSearchQueryMatch,
 } from '../src/utils/productMatcher.ts';
-import {extractProductMetadataFromAnyUrl} from './customerLinkCompare.ts';
+import {
+  extractAmazonBuyBoxDetails,
+  extractProductMetadataFromAnyUrl,
+  type AmazonBuyBoxDetails,
+} from './customerLinkCompare.ts';
 import {stripCompetitorAffiliateParams} from './mirrorUrlUtils.ts';
 import {
   isMlSessionConnected,
@@ -933,6 +941,229 @@ export async function fetchPromobitUrlValidation(
   }
 }
 
+const AMAZON_BUYBOX_CACHE_TTL_MS = 2 * 60 * 1000;
+const amazonBuyBoxCache = new Map<
+  string,
+  {result: AmazonBuyBoxDetails & {canonicalUrl: string}; cachedAt: number}
+>();
+
+function canonicalizeAmazonProductUrl(rawUrl: string): string {
+  const trimmed = String(rawUrl || '').trim();
+  const asinMatch = trimmed.match(
+    /\/(?:dp|gp\/product|gp\/aw\/d|product|exec\/obidos\/ASIN)\/([A-Z0-9]{10})(?:[/?#]|$)/i,
+  );
+  if (asinMatch?.[1]) {
+    return `https://www.amazon.com.br/dp/${asinMatch[1].toUpperCase()}`;
+  }
+  return trimmed;
+}
+
+export function isAmazonStoreOrUrl(storeId?: string, rawUrl?: string): boolean {
+  if (storeId === 'amazon') return true;
+  return /(?:^https?:\/\/)?(?:www\.|m\.)?(?:amazon\.com\.br|amzn\.to)\b/i.test(String(rawUrl || ''));
+}
+
+/**
+ * Fetches the live Amazon BR product page and strictly extracts ONLY the One-Time Purchase
+ * ("Compra única") BuyBox price, real strike-through reference price, coherent installments,
+ * and explicit on-page coupons.
+ */
+export async function verifyAmazonLiveBuyBoxPrice(
+  rawUrl: string,
+  options?: {bypassCache?: boolean},
+): Promise<AmazonBuyBoxDetails & {canonicalUrl: string}> {
+  const canonicalUrl = canonicalizeAmazonProductUrl(rawUrl);
+  if (!canonicalUrl || !/^https?:\/\//i.test(canonicalUrl) || isFakeProductUrl(canonicalUrl)) {
+    return {
+      canonicalUrl,
+      confirmedBuyBox: false,
+      unavailable: true,
+      isBotWall: false,
+      price: null,
+      referencePrice: null,
+      reason: 'URL da Amazon inválida ou sem ASIN direto',
+    };
+  }
+
+  if (!options?.bypassCache) {
+    const cached = amazonBuyBoxCache.get(canonicalUrl);
+    if (cached && Date.now() - cached.cachedAt < AMAZON_BUYBOX_CACHE_TTL_MS) {
+      return cached.result;
+    }
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7500);
+  try {
+    const resp = await fetch(canonicalUrl, {
+      redirect: 'follow',
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8',
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Cache-Control': 'no-cache',
+      },
+      signal: controller.signal,
+    });
+
+    if (resp.status === 404 || resp.status === 410) {
+      const deadResult = {
+        canonicalUrl,
+        confirmedBuyBox: false,
+        unavailable: true,
+        isBotWall: false,
+        price: null,
+        referencePrice: null,
+        reason: `Página da Amazon retornou HTTP ${resp.status}`,
+      };
+      amazonBuyBoxCache.set(canonicalUrl, {result: deadResult, cachedAt: Date.now()});
+      return deadResult;
+    }
+
+    if (!resp.ok) {
+      return {
+        canonicalUrl,
+        confirmedBuyBox: false,
+        unavailable: false,
+        isBotWall: false,
+        price: null,
+        referencePrice: null,
+        reason: `Falha HTTP ${resp.status} ao consultar BuyBox da Amazon`,
+      };
+    }
+
+    const html = await resp.text();
+    const parsed = extractAmazonBuyBoxDetails(html);
+    const result = {...parsed, canonicalUrl};
+
+    if (parsed.confirmedBuyBox || parsed.unavailable) {
+      amazonBuyBoxCache.set(canonicalUrl, {result, cachedAt: Date.now()});
+      if (amazonBuyBoxCache.size > 400) {
+        const oldest = amazonBuyBoxCache.keys().next().value;
+        if (oldest) amazonBuyBoxCache.delete(oldest);
+      }
+    }
+
+    return result;
+  } catch (err) {
+    return {
+      canonicalUrl,
+      confirmedBuyBox: false,
+      unavailable: false,
+      isBotWall: false,
+      price: null,
+      referencePrice: null,
+      reason: `Erro de rede/timeout ao confirmar BuyBox da Amazon: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface PreQueueDealValidationResult {
+  valid: boolean;
+  deal?: AnnouncedDeal;
+  reason?: string;
+}
+
+/**
+ * Mandatory pre-queue & pre-dispatch sanity validation:
+ * - For Amazon BR: confirms the live One-Time Purchase ("Compra única") BuyBox price, rejects
+ *   unconfirmed/unavailable/Subscribe-&-Save-only items, rejects stale price jumps without real discount,
+ *   never invents fake discounts, surfaces on-page coupons, and validates installment math.
+ * - For all other stores: verifies product existence and sanitizes installment math against {preco}.
+ */
+export async function verifyAndReconcileDealBeforeQueue(
+  deal: AnnouncedDeal,
+  options?: {bypassCache?: boolean},
+): Promise<PreQueueDealValidationResult> {
+  const rawUrl = String(deal.rawUrl || '').trim();
+  if (!rawUrl || isFakeProductUrl(rawUrl)) {
+    return {valid: false, reason: 'URL de produto inválida'};
+  }
+
+  if (isAmazonStoreOrUrl(deal.storeId, rawUrl)) {
+    const live = await verifyAmazonLiveBuyBoxPrice(rawUrl, {
+      bypassCache: options?.bypassCache,
+    });
+
+    if (!live.confirmedBuyBox || live.unavailable || live.price === null || live.price <= 0) {
+      console.warn(
+        `[Amazon BuyBox Guard] Oferta descartada (${deal.productName}): ${live.reason || 'BuyBox de Compra única não confirmada'}`,
+      );
+      return {
+        valid: false,
+        reason: live.reason || 'Preço de Compra única na BuyBox da Amazon não confirmado',
+      };
+    }
+
+    const livePrice = Math.round(live.price * 100) / 100;
+    const liveRef =
+      live.referencePrice && live.referencePrice > livePrice * 1.02
+        ? Math.round(live.referencePrice * 100) / 100
+        : null;
+    const liveDiscountPct = liveRef
+      ? Number((((liveRef - livePrice) / liveRef) * 100).toFixed(1))
+      : 0;
+    const hasLiveCoupon = Boolean(live.couponCode);
+
+    // Reject stale deals whose real BuyBox price jumped above the announced price without a real discount/coupon
+    const announced = Number(deal.announcedPrice || 0);
+    if (announced > 0 && livePrice > announced * 1.04) {
+      if (!hasLiveCoupon && liveDiscountPct < 6) {
+        const reason = `Preço real na BuyBox da Amazon (R$ ${livePrice.toFixed(2).replace('.', ',')}) está acima do anunciado (R$ ${announced.toFixed(2).replace('.', ',')}) e sem desconto/cupom ativo`;
+        console.warn(`[Amazon BuyBox Guard] Oferta descartada (${deal.productName}): ${reason}`);
+        return {valid: false, reason};
+      }
+      if (livePrice > announced * 1.15 && liveDiscountPct < 10 && !hasLiveCoupon) {
+        const reason = `Preço na BuyBox da Amazon subiu de R$ ${announced.toFixed(2).replace('.', ',')} para R$ ${livePrice.toFixed(2).replace('.', ',')}`;
+        console.warn(`[Amazon BuyBox Guard] Oferta descartada (${deal.productName}): ${reason}`);
+        return {valid: false, reason};
+      }
+    }
+
+    const coherentInstallments = sanitizeCoherentInstallments(live.installments, livePrice);
+
+    const reconciledDeal: AnnouncedDeal = {
+      ...deal,
+      rawUrl: live.canonicalUrl || deal.rawUrl,
+      announcedPrice: livePrice,
+      // Never keep an invented/stale "De:" reference price when Amazon BuyBox does not show one
+      referencePrice: liveRef ?? livePrice,
+      announcedDiscountPercent: liveRef ? liveDiscountPct : 0,
+      installments: coherentInstallments,
+      ...(live.couponCode
+        ? {
+            couponCode: live.couponCode,
+            couponLabel: live.couponLabel || deal.couponLabel,
+            couponIsPageActivation: Boolean(live.couponIsPageActivation),
+          }
+        : {}),
+      lastVerifiedAt: new Date().toISOString(),
+    };
+
+    return {valid: true, deal: reconciledDeal};
+  }
+
+  const productExists = await verifyDealProductExistsOnStore(deal);
+  if (!productExists) {
+    return {valid: false, reason: 'Produto indisponível ou removido na loja'};
+  }
+
+  const sanitizedInstallments = sanitizeCoherentInstallments(
+    deal.installments,
+    deal.announcedPrice,
+  );
+  return {
+    valid: true,
+    deal: {
+      ...deal,
+      installments: sanitizedInstallments,
+    },
+  };
+}
+
 export async function verifyDealProductExistsOnStore(deal: {
   rawUrl: string;
   storeId?: string;
@@ -940,6 +1171,11 @@ export async function verifyDealProductExistsOnStore(deal: {
 }): Promise<boolean> {
   const url = String(deal.rawUrl || '').trim();
   if (!url || isFakeProductUrl(url)) return false;
+
+  if (isAmazonStoreOrUrl(deal.storeId, url)) {
+    const live = await verifyAmazonLiveBuyBoxPrice(url);
+    return live.confirmedBuyBox && !live.unavailable && live.price !== null && live.price > 0;
+  }
 
   const isShopee =
     deal.storeId === 'shopee' || /shopee\.com\.br|shp\.ee/i.test(url);
@@ -1039,7 +1275,7 @@ export async function fetchLiveKabumDeals(opts: {
         announcedPrice: Math.round(pixPrice * 100) / 100,
         referencePrice: Math.round(regularPrice * 100) / 100,
         announcedDiscountPercent: Number(discountPct.toFixed(1)),
-        installments: `${store.installmentsInfo} de R$ ${(regularPrice / 10).toFixed(2).replace('.', ',')}`,
+        installments: buildSafeStoreInstallments(store.installmentsInfo, pixPrice),
         shipping: store.defaultShipping,
         rawUrl,
         affiliateUrl: buildAffiliateUrl(rawUrl, store),
@@ -1086,9 +1322,23 @@ export async function fetchLiveAmazonDeals(opts: {
     const html = await resp.text();
     const cards = html.split(/(?=<div[^>]+data-component-type="s-search-result")/i).slice(1, 34);
     const seenAsins = new Set<string>();
-    const results: AnnouncedDeal[] = [];
+    const rawCandidates: Array<{
+      asin: string;
+      rawTitle: string;
+      isMonsterOrBeverage: boolean;
+      cardPrice: number;
+      cardRefPrice: number | null;
+      imageUrl: string;
+      rawUrl: string;
+      brand: string;
+      category: string;
+    }> = [];
 
     for (const card of cards) {
+      if (/\b(?:AdHolder|puis-sponsored-label-text)\b/i.test(card) || />\s*Patrocinado\s*</i.test(card)) {
+        continue;
+      }
+
       const dataAsinMatch = card.match(/data-asin="([A-Z0-9]{10})"/i);
       const h2LinkAsinMatch = card.match(
         /href="[^"]*\/dp\/([A-Z0-9]{10})[^"]*"[^>]*>\s*(?:<span[^>]*>)?\s*<h2/i,
@@ -1108,78 +1358,126 @@ export async function fetchLiveAmazonDeals(opts: {
           rawTitle,
         );
 
-      const priceMatches = [
-        ...card.matchAll(/a-offscreen">(?:De:\s*)?R\$[\s\u00a0]*([0-9.]+,[0-9]{2})<\/span>/g),
-      ];
-      if (priceMatches.length < 1) continue;
-      if (!isMonsterOrBeverage && priceMatches.length < 2) continue;
+      // Strip price-per-unit & Subscribe & Save hints from the search card before reading prices
+      const sanitizedCard = card
+        .replace(
+          /<span[^>]*class=["'][^"']*(?:pricePerUnit|a-size-base\s+a-color-secondary)[^"']*["'][^>]*>[\s\S]*?<\/span>/gi,
+          ' ',
+        )
+        .replace(
+          /\(\s*R\$[\s\u00a0]*[0-9.]+,[0-9]{2}\s*\/\s*(?:unidade|unid\.?|un\.?|lata|ml|l|kg|g|pack)[^)]*\)/gi,
+          ' ',
+        );
+
+      const primaryPriceMatch = sanitizedCard.match(
+        /<span[^>]*class=["'][^"']*\ba-price\b(?![^"']*\ba-text-price\b)[^"']*["'][^>]*>[\s\S]{0,400}?a-offscreen">\s*R\$[\s\u00a0]*([0-9.]+,[0-9]{2})<\/span>/i,
+      );
+      if (!primaryPriceMatch?.[1]) continue;
 
       const parseBrl = (raw: string) => Number(raw.replace(/\./g, '').replace(',', '.'));
-      const currentPrice = parseBrl(priceMatches[0][1]);
+      const currentPrice = parseBrl(primaryPriceMatch[1]);
+      if (!Number.isFinite(currentPrice) || currentPrice <= 0) continue;
 
       if (isMonsterOrBeverage && !isMonsterMultiPackOfSixOrMore(rawTitle, currentPrice)) {
         continue;
       }
 
-      let referencePrice = 0;
-      const strikeMatch = card.match(
-        /a-text-price[^>]*>[\s\S]*?a-offscreen">(?:De:\s*)?R\$[\s\u00a0]*([0-9.]+,[0-9]{2})<\/span>/i,
+      // Only accept a REAL strike-through reference price from the card (never invent currentPrice * 1.24!)
+      let cardRefPrice: number | null = null;
+      const strikeMatch = sanitizedCard.match(
+        /a-text-price[^>]*>[\s\S]{0,400}?a-offscreen">\s*(?:De:\s*)?R\$[\s\u00a0]*([0-9.]+,[0-9]{2})<\/span>/i,
       );
       if (strikeMatch?.[1]) {
         const strikeCandidate = parseBrl(strikeMatch[1]);
         if (strikeCandidate > currentPrice * 1.05 && strikeCandidate < currentPrice * 4) {
-          referencePrice = strikeCandidate;
+          cardRefPrice = strikeCandidate;
         }
-      }
-      if (!referencePrice && !isMonsterOrBeverage) {
-        for (let i = 1; i < priceMatches.length; i++) {
-          const candidate = parseBrl(priceMatches[i][1]);
-          if (candidate > currentPrice * 1.05 && candidate < currentPrice * 4) {
-            referencePrice = candidate;
-            break;
-          }
-        }
-      }
-      if (!referencePrice && isMonsterOrBeverage && currentPrice >= 25 && currentPrice <= 180) {
-        referencePrice = Number((currentPrice * 1.24).toFixed(2));
       }
 
       const minPriceFloor = isMonsterOrBeverage ? 25 : 15;
-      if (currentPrice < minPriceFloor || referencePrice <= currentPrice) continue;
-
-      const discountPct = Number(
-        (((referencePrice - currentPrice) / referencePrice) * 100).toFixed(1),
-      );
-      if (discountPct < 6) continue;
+      if (currentPrice < minPriceFloor) continue;
+      if (!isMonsterOrBeverage && (!cardRefPrice || cardRefPrice <= currentPrice * 1.05)) continue;
 
       seenAsins.add(asin);
       const imageUrl = card.match(/https:\/\/m\.media-amazon\.com\/images\/I\/[^"]+/)?.[0] || '';
       const rawUrl = `https://www.amazon.com.br/dp/${asin}`;
       const brand = isMonsterOrBeverage ? 'Monster' : rawTitle.split(' ')[0] || 'Amazon';
       const category = mapRetailerCategory(rawTitle, fallbackCategory);
-      const installments =
-        currentPrice < 20
-          ? 'À vista no Pix ou Cartão'
-          : `${store.installmentsInfo} de R$ ${(currentPrice / 10).toFixed(2).replace('.', ',')}`;
+
+      rawCandidates.push({
+        asin,
+        rawTitle,
+        isMonsterOrBeverage,
+        cardPrice: Math.round(currentPrice * 100) / 100,
+        cardRefPrice: cardRefPrice ? Math.round(cardRefPrice * 100) / 100 : null,
+        imageUrl,
+        rawUrl,
+        brand,
+        category,
+      });
+    }
+
+    // Confirm real One-Time Purchase BuyBox price on the actual Amazon product page for top candidates
+    const results: AnnouncedDeal[] = [];
+    const candidatesToVerify = rawCandidates.slice(0, 5);
+    const verifiedBatch = await Promise.all(
+      candidatesToVerify.map(async (cand) => {
+        const live = await verifyAmazonLiveBuyBoxPrice(cand.rawUrl);
+        return {cand, live};
+      }),
+    );
+
+    for (const {cand, live} of verifiedBatch) {
+      if (!live.confirmedBuyBox || live.unavailable || live.price === null || live.price <= 0) {
+        continue;
+      }
+
+      const realPrice = Math.round(live.price * 100) / 100;
+      const minPriceFloor = cand.isMonsterOrBeverage ? 25 : 15;
+      if (realPrice < minPriceFloor) continue;
+      if (cand.isMonsterOrBeverage && !isMonsterMultiPackOfSixOrMore(cand.rawTitle, realPrice)) {
+        continue;
+      }
+
+      // Only accept a real BuyBox strike-through reference price (never fabricate a fake discount!)
+      const realRefPrice =
+        live.referencePrice && live.referencePrice > realPrice * 1.02
+          ? Math.round(live.referencePrice * 100) / 100
+          : null;
+      const discountPct = realRefPrice
+        ? Number((((realRefPrice - realPrice) / realRefPrice) * 100).toFixed(1))
+        : 0;
+
+      // Require either a real >= 6% BuyBox discount OR an explicit on-page coupon
+      if (discountPct < 6 && !live.couponCode) continue;
+
+      const installments = sanitizeCoherentInstallments(live.installments, realPrice);
 
       results.push({
-        id: `deal-live-amazon-${asin}`,
-        productId: `amazon-${asin}`,
-        productName: rawTitle.slice(0, 120),
-        category,
-        brand,
-        imageUrl,
+        id: `deal-live-amazon-${cand.asin}`,
+        productId: `amazon-${cand.asin}`,
+        productName: (live.title || cand.rawTitle).slice(0, 120),
+        category: cand.category,
+        brand: cand.brand,
+        imageUrl: live.imageUrl || cand.imageUrl,
         storeId: store.id,
         storeName: store.name,
-        announcedPrice: Math.round(currentPrice * 100) / 100,
-        referencePrice: Math.round(referencePrice * 100) / 100,
+        announcedPrice: realPrice,
+        referencePrice: realRefPrice ?? realPrice,
         announcedDiscountPercent: discountPct,
         installments,
         shipping: store.defaultShipping,
-        rawUrl,
-        affiliateUrl: buildAffiliateUrl(rawUrl, store),
+        rawUrl: live.canonicalUrl || cand.rawUrl,
+        affiliateUrl: buildAffiliateUrl(live.canonicalUrl || cand.rawUrl, store),
         verifiedByManualSearch: true,
         isLiveDiscovered: true,
+        ...(live.couponCode
+          ? {
+              couponCode: live.couponCode,
+              couponLabel: live.couponLabel,
+              couponIsPageActivation: Boolean(live.couponIsPageActivation),
+            }
+          : {}),
         announcedAt: nowIso,
         expiresAt: expiresIso,
         lastVerifiedAt: nowIso,
@@ -1347,7 +1645,7 @@ export async function fetchPromobitPageCouponOffers(opts: {
       const installments =
         price < 20
           ? 'À vista no Pix ou Cartão'
-          : `${store.installmentsInfo} de R$ ${(price / 10).toFixed(2).replace('.', ',')}`;
+          : buildSafeStoreInstallments(store.installmentsInfo, price);
 
       results.push({
         id: `deal-${validCouponCode ? 'cpn' : 'promo'}-${store.id}-${offerId}`,
@@ -1520,7 +1818,7 @@ export async function fetchLivePechinchouMercadoLivreDeals(opts: {
       const installments =
         price < 20
           ? 'À vista no Pix ou Cartão'
-          : `${store.installmentsInfo} de R$ ${(price / 10).toFixed(2).replace('.', ',')}`;
+          : buildSafeStoreInstallments(store.installmentsInfo, price);
 
       results.push({
         id: `deal-${validCouponCode ? 'cpn' : 'promo'}-${store.id}-pch-${idStr}`,
@@ -1642,7 +1940,7 @@ export async function fetchLivePechinchouStoreMonsterDeals(opts: {
             announcedPrice: Math.round(price * 100) / 100,
             referencePrice: Math.round(referencePrice * 100) / 100,
             announcedDiscountPercent: discountPercent,
-            installments: `${store.installmentsInfo} de R$ ${(price / 6).toFixed(2).replace('.', ',')}`,
+            installments: buildSafeStoreInstallments(store.installmentsInfo, price),
             shipping: store.defaultShipping,
             rawUrl: directUrl,
             affiliateUrl: buildAffiliateUrl(directUrl, store),
@@ -1695,33 +1993,56 @@ export async function fetchLivePechinchouStoreMonsterDeals(opts: {
       const imageUrl = String(item.image || '').trim();
       if (!imageUrl) continue;
 
-      const rawOldPrice = Number(item.old_price || 0);
-      const referencePrice =
-        rawOldPrice > price * 1.05 ? rawOldPrice : Number((price * 1.24).toFixed(2));
-      const discountPercent = Math.max(
-        8,
-        Number((((referencePrice - price) / referencePrice) * 100).toFixed(1)),
-      );
-      const installments = `${store.installmentsInfo} de R$ ${(price / 6).toFixed(2).replace('.', ',')}`;
+      // Confirm live Amazon One-Time Purchase BuyBox price instead of trusting stale aggregator prices
+      const liveBuyBox = await verifyAmazonLiveBuyBoxPrice(cleanUrl);
+      if (
+        !liveBuyBox.confirmedBuyBox ||
+        liveBuyBox.unavailable ||
+        liveBuyBox.price === null ||
+        liveBuyBox.price < 25
+      ) {
+        continue;
+      }
+
+      const realPrice = Math.round(liveBuyBox.price * 100) / 100;
+      const realRefPrice =
+        liveBuyBox.referencePrice && liveBuyBox.referencePrice > realPrice * 1.02
+          ? Math.round(liveBuyBox.referencePrice * 100) / 100
+          : null;
+      const discountPercent = realRefPrice
+        ? Number((((realRefPrice - realPrice) / realRefPrice) * 100).toFixed(1))
+        : 0;
+      if (realPrice > price * 1.05 && discountPercent < 6 && !liveBuyBox.couponCode) {
+        continue;
+      }
+
+      const installments = sanitizeCoherentInstallments(liveBuyBox.installments, realPrice);
 
       results.push({
         id: `deal-monster-pch-${store.id}-${idStr}`,
         productId: `pechinchou-${store.id}-${idStr}`,
-        productName: rawTitle.slice(0, 120),
+        productName: (liveBuyBox.title || rawTitle).slice(0, 120),
         category: 'Bebidas & Mercado',
         brand: 'Monster',
-        imageUrl,
+        imageUrl: liveBuyBox.imageUrl || imageUrl,
         storeId: store.id,
         storeName: store.name,
-        announcedPrice: Math.round(price * 100) / 100,
-        referencePrice: Math.round(referencePrice * 100) / 100,
+        announcedPrice: realPrice,
+        referencePrice: realRefPrice ?? realPrice,
         announcedDiscountPercent: discountPercent,
         installments,
         shipping: store.defaultShipping,
-        rawUrl: cleanUrl,
-        affiliateUrl: buildAffiliateUrl(cleanUrl, store),
+        rawUrl: liveBuyBox.canonicalUrl || cleanUrl,
+        affiliateUrl: buildAffiliateUrl(liveBuyBox.canonicalUrl || cleanUrl, store),
         verifiedByManualSearch: true,
         isLiveDiscovered: true,
+        ...(liveBuyBox.couponCode
+          ? {
+              couponCode: liveBuyBox.couponCode,
+              couponLabel: liveBuyBox.couponLabel,
+              couponIsPageActivation: Boolean(liveBuyBox.couponIsPageActivation),
+            }
+          : {}),
         announcedAt: nowIso,
         expiresAt: expiresIso,
         lastVerifiedAt: nowIso,
@@ -1830,6 +2151,7 @@ export async function fetchLiveMonsterEnergyDealsForAmazonAndShopee(opts: {
     .replace(/[\u0300-\u036f]/g, '')
     .trim();
 
+  let amazonCatalogChecks = 0;
   for (let offset = 0; offset < catalogLen && collected.length < maxResults; offset++) {
     const idx = (monsterFlavorRotationCursor + offset) % catalogLen;
     const entry = VERIFIED_MONSTER_FLAVOR_CATALOG[idx];
@@ -1856,10 +2178,74 @@ export async function fetchLiveMonsterEnergyDealsForAmazonAndShopee(opts: {
       }
     }
 
+    // NEVER post hardcoded stale catalog prices for Amazon BR! Always confirm live One-Time BuyBox price first.
+    if (entry.storeId === 'amazon') {
+      if (amazonCatalogChecks >= 4) continue;
+      amazonCatalogChecks += 1;
+
+      const live = await verifyAmazonLiveBuyBoxPrice(entry.rawUrl);
+      if (!live.confirmedBuyBox || live.unavailable || live.price === null || live.price < 25) {
+        continue;
+      }
+
+      const realPrice = Math.round(live.price * 100) / 100;
+      const realRefPrice =
+        live.referencePrice && live.referencePrice > realPrice * 1.02
+          ? Math.round(live.referencePrice * 100) / 100
+          : null;
+      const realDiscountPct = realRefPrice
+        ? Number((((realRefPrice - realPrice) / realRefPrice) * 100).toFixed(1))
+        : 0;
+
+      // Only announce if there is a real BuyBox discount (>= 6%), a real on-page coupon, OR live price matches/beats target deal price
+      const beatsTargetPrice = realPrice <= entry.announcedPrice * 1.02;
+      if (realDiscountPct < 6 && !live.couponCode && !beatsTargetPrice) {
+        continue;
+      }
+
+      const installments = sanitizeCoherentInstallments(live.installments, realPrice);
+
+      const candidateDeal: AnnouncedDeal = {
+        id: `deal-monster-${targetStore.id}-${entry.idKey}`,
+        productId: entry.idKey,
+        productName: (live.title || entry.title).slice(0, 120),
+        category: 'Bebidas & Mercado',
+        brand: 'Monster',
+        imageUrl: live.imageUrl || entry.imageUrl,
+        storeId: targetStore.id,
+        storeName: targetStore.name,
+        announcedPrice: realPrice,
+        referencePrice: realRefPrice ?? realPrice,
+        announcedDiscountPercent: realDiscountPct,
+        installments,
+        shipping: targetStore.defaultShipping,
+        rawUrl: live.canonicalUrl || entry.rawUrl,
+        affiliateUrl: buildAffiliateUrl(live.canonicalUrl || entry.rawUrl, targetStore),
+        verifiedByManualSearch: true,
+        isLiveDiscovered: true,
+        ...(live.couponCode
+          ? {
+              couponCode: live.couponCode,
+              couponLabel: live.couponLabel,
+              couponIsPageActivation: Boolean(live.couponIsPageActivation),
+            }
+          : {}),
+        announcedAt: nowIso,
+        expiresAt: expiresIso,
+        lastVerifiedAt: nowIso,
+      };
+
+      tryPush(candidateDeal);
+      continue;
+    }
+
     const discountPercent = Number(
       (((entry.referencePrice - entry.announcedPrice) / entry.referencePrice) * 100).toFixed(1),
     );
-    const installments = `${targetStore.installmentsInfo} de R$ ${(entry.announcedPrice / 6).toFixed(2).replace('.', ',')}`;
+    const installments = buildSafeStoreInstallments(
+      targetStore.installmentsInfo,
+      entry.announcedPrice,
+    );
 
     const candidateDeal: AnnouncedDeal = {
       id: `deal-monster-${targetStore.id}-${entry.idKey}`,
@@ -2091,7 +2477,7 @@ export async function fetchComparatorCrossStoreOffers(
           productTitle: title.slice(0, 120),
           imageUrl: h.image || bestImageUrl,
           price: cleanPrice,
-          installments: `${store.installmentsInfo} de R$ ${(cleanPrice / 10).toFixed(2).replace('.', ',')}`,
+          installments: buildSafeStoreInstallments(store.installmentsInfo, cleanPrice),
           shipping: store.defaultShipping,
           rawUrl: buildValidStoreSearchUrl(store, cleanProductTitleForStoreSearch(title)),
           sourceLabel: 'Preço ao vivo',
@@ -2177,10 +2563,11 @@ export async function fetchComparatorCrossStoreOffers(
 
             const parcels = Number(offer.numParcels || 0);
             const parcelVal = Number(offer.parcelValue || 0);
-            const installments =
+            const rawInst =
               parcels > 1 && parcelVal > 0
                 ? `${parcels}x de R$ ${parcelVal.toFixed(2).replace('.', ',')}`
-                : `${store.installmentsInfo} de R$ ${(cleanPrice / 10).toFixed(2).replace('.', ',')}`;
+                : buildSafeStoreInstallments(store.installmentsInfo, cleanPrice);
+            const installments = sanitizeCoherentInstallments(rawInst, cleanPrice);
 
             recordPendingOffer(store, {
               offerId: offerIdStr,
@@ -2361,7 +2748,7 @@ export async function fetchLiveKabumSearchOffer(
         price: Math.round(pixPrice * 100) / 100,
         referencePrice: regularPrice > pixPrice * 1.02 ? Math.round(regularPrice * 100) / 100 : null,
         discountPercent,
-        installments: `${store.installmentsInfo} de R$ ${((regularPrice || pixPrice) / 10).toFixed(2).replace('.', ',')}`,
+        installments: buildSafeStoreInstallments(store.installmentsInfo, pixPrice),
         shipping: store.defaultShipping,
         rawUrl,
         sourceLabel: 'Direto KaBuM!',
@@ -2430,20 +2817,33 @@ export async function fetchLiveAmazonSearchOffer(
       if (!rawTitle || /^an[uú]ncio patrocinado/i.test(rawTitle)) continue;
       if (isUnwantedAccessoryTitle(query, rawTitle)) continue;
 
-      const priceMatches = [
-        ...card.matchAll(/a-offscreen">(?:De:\s*)?R\$[\s\u00a0]*([0-9.]+,[0-9]{2})<\/span>/g),
-      ];
-      if (priceMatches.length === 0) continue;
+      // Strip price-per-unit & secondary labels before reading the card's One-Time price
+      const sanitizedCard = card
+        .replace(
+          /<span[^>]*class=["'][^"']*(?:pricePerUnit|a-size-base\s+a-color-secondary)[^"']*["'][^>]*>[\s\S]*?<\/span>/gi,
+          ' ',
+        )
+        .replace(
+          /\(\s*R\$[\s\u00a0]*[0-9.]+,[0-9]{2}\s*\/\s*(?:unidade|unid\.?|un\.?|lata|ml|l|kg|g|pack)[^)]*\)/gi,
+          ' ',
+        );
 
-      const currentPrice = parseBrl(priceMatches[0][1]);
-      if (currentPrice <= 10) continue;
+      const primaryPriceMatch = sanitizedCard.match(
+        /<span[^>]*class=["'][^"']*\ba-price\b(?![^"']*\ba-text-price\b)[^"']*["'][^>]*>[\s\S]{0,400}?a-offscreen">\s*R\$[\s\u00a0]*([0-9.]+,[0-9]{2})<\/span>/i,
+      );
+      if (!primaryPriceMatch?.[1]) continue;
+
+      const currentPrice = parseBrl(primaryPriceMatch[1]);
+      if (!Number.isFinite(currentPrice) || currentPrice <= 10) continue;
 
       let referencePrice: number | null = null;
-      for (let i = 1; i < priceMatches.length; i++) {
-        const cand = parseBrl(priceMatches[i][1]);
+      const strikeMatch = sanitizedCard.match(
+        /a-text-price[^>]*>[\s\S]{0,400}?a-offscreen">\s*(?:De:\s*)?R\$[\s\u00a0]*([0-9.]+,[0-9]{2})<\/span>/i,
+      );
+      if (strikeMatch?.[1]) {
+        const cand = parseBrl(strikeMatch[1]);
         if (cand > currentPrice * 1.03 && cand < currentPrice * 4) {
           referencePrice = Math.round(cand * 100) / 100;
-          break;
         }
       }
 
@@ -2465,7 +2865,7 @@ export async function fetchLiveAmazonSearchOffer(
         price: Math.round(currentPrice * 100) / 100,
         referencePrice,
         discountPercent,
-        installments: `${store.installmentsInfo} de R$ ${(currentPrice / 10).toFixed(2).replace('.', ',')}`,
+        installments: '',
         shipping: store.defaultShipping,
         rawUrl: `https://www.amazon.com.br/dp/${asin}`,
         sourceLabel: 'Direto Amazon BR',
@@ -2485,7 +2885,33 @@ export async function fetchLiveAmazonSearchOffer(
       }
     }
 
-    return best?.candidate || null;
+    if (!best) return null;
+
+    // Confirm real One-Time Purchase BuyBox price on the winning Amazon product page
+    const live = await verifyAmazonLiveBuyBoxPrice(best.candidate.rawUrl);
+    if (!live.confirmedBuyBox || live.unavailable || live.price === null || live.price <= 0) {
+      return null;
+    }
+
+    const confirmedPrice = Math.round(live.price * 100) / 100;
+    const confirmedRef =
+      live.referencePrice && live.referencePrice > confirmedPrice * 1.02
+        ? Math.round(live.referencePrice * 100) / 100
+        : null;
+    const confirmedDiscount = confirmedRef
+      ? Number((((confirmedRef - confirmedPrice) / confirmedRef) * 100).toFixed(1))
+      : null;
+
+    return {
+      ...best.candidate,
+      productTitle: (live.title || best.candidate.productTitle).slice(0, 120),
+      imageUrl: live.imageUrl || best.candidate.imageUrl,
+      price: confirmedPrice,
+      referencePrice: confirmedRef,
+      discountPercent: confirmedDiscount,
+      installments: sanitizeCoherentInstallments(live.installments, confirmedPrice),
+      rawUrl: live.canonicalUrl || best.candidate.rawUrl,
+    };
   } catch {
     return null;
   } finally {
@@ -2527,8 +2953,8 @@ export async function fetchLiveMercadoLivreSearchOffer(
         referencePrice: hit.originalPrice,
         discountPercent,
         installments:
-          hit.installments ||
-          `${store.installmentsInfo} de R$ ${(hit.price / 10).toFixed(2).replace('.', ',')}`,
+          sanitizeCoherentInstallments(hit.installments, hit.price) ||
+          buildSafeStoreInstallments(store.installmentsInfo, hit.price),
         shipping: store.defaultShipping,
         rawUrl: hit.url,
         sourceLabel: 'Direto Mercado Livre',

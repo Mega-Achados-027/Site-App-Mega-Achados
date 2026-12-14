@@ -13,6 +13,7 @@ import {
   extractProductIdentity,
   type ProductIdentity,
 } from '../src/utils/productMatcher.ts';
+import { sanitizeCoherentInstallments } from '../src/utils/affiliate.ts';
 import { getMlSessionCookieForMlHost } from './mlLinkBuilder.ts';
 
 export interface ExtractedUrlProductMetadata {
@@ -658,6 +659,495 @@ function extractProductFromJsonLd(html: string): {
   };
 }
 
+export interface AmazonBuyBoxDetails {
+  confirmedBuyBox: boolean;
+  unavailable: boolean;
+  isBotWall: boolean;
+  title?: string;
+  imageUrl?: string;
+  price: number | null;
+  referencePrice: number | null;
+  installments?: string;
+  couponCode?: string;
+  couponLabel?: string;
+  couponIsPageActivation?: boolean;
+  reason?: string;
+}
+
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Extracts a balanced HTML element subtree by exact element `id` attribute
+ * so Amazon BuyBox parsing never leaks into Subscribe & Save, related carousels, or other sellers.
+ */
+function extractElementSubtreeById(
+  html: string,
+  elementId: string,
+  maxChars = 28000,
+): string | null {
+  const openRe = new RegExp(
+    `<(div|section|span|table|form|ul|li)\\b[^>]*\\bid=["']${escapeRegExpLiteral(elementId)}["'][^>]*>`,
+    'i',
+  );
+  const startMatch = openRe.exec(html);
+  if (!startMatch || startMatch.index < 0) return null;
+
+  const tagName = startMatch[1].toLowerCase();
+  const startIdx = startMatch.index;
+  const searchEnd = Math.min(html.length, startIdx + maxChars);
+  const tokenRe = new RegExp(`<(\\/)?${tagName}\\b[^>]*>`, 'gi');
+  tokenRe.lastIndex = startIdx;
+
+  let depth = 0;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(html)) !== null) {
+    if (match.index >= searchEnd) break;
+    const isClosing = Boolean(match[1]);
+    const isSelfClosing = /\/\s*>$/.test(match[0]);
+    if (isClosing) {
+      depth -= 1;
+      if (depth <= 0) {
+        return html.slice(startIdx, match.index + match[0].length);
+      }
+    } else if (!isSelfClosing) {
+      depth += 1;
+    }
+  }
+
+  return html.slice(startIdx, searchEnd);
+}
+
+const AMAZON_NON_ONE_TIME_BUYBOX_IDS = [
+  'snsAccordionRowMiddle',
+  'snsBasePrice',
+  'snsDetailPageWidget',
+  'sns-base-price',
+  'snsPrice',
+  'snsTieredPrice',
+  'snsBuyBoxAccordion',
+  'subscriptionPrice',
+  'rcx-subscribe-submit-button-announce',
+  'snsDesktopAccordion',
+  'olp_feature_div',
+  'usedBuySection',
+  'secondaryUsedAndNew_feature_div',
+  'all-offers-display',
+  'moreBuyingChoices_feature_div',
+  'sims-consolidated',
+  'sp_detail',
+  'desktop-dp-sims',
+  'sopp_feature_div',
+  'dp-ads-center-promo_feature_div',
+  'b2bUpsell_feature_div',
+];
+
+function stripAmazonNonBuyBoxNoise(fragment: string): string {
+  let cleaned = fragment;
+  for (const noisyId of AMAZON_NON_ONE_TIME_BUYBOX_IDS) {
+    const sub = extractElementSubtreeById(cleaned, noisyId, 20000);
+    if (sub) {
+      cleaned = cleaned.replace(sub, ' ');
+    }
+  }
+
+  // Strip unit-price badges (e.g. "(R$ 8,82 / unidade)", "R$ 8,82/lata", ".pricePerUnit")
+  cleaned = cleaned
+    .replace(
+      /<span[^>]*class=["'][^"']*(?:pricePerUnit|centralizedApexPricePerUnit)[^"']*["'][^>]*>[\s\S]*?<\/span>/gi,
+      ' ',
+    )
+    .replace(
+      /\(\s*(?:<[^>]+>\s*)*R\$[\s\u00a0]*[0-9.]+,[0-9]{2}(?:\s*<[^>]+>)*\s*\/\s*(?:unidade|unid\.?|un\.?|lata|ml|l|litro|kg|g|pack|contagem|c[áa]psula)[^)]*\)/gi,
+      ' ',
+    );
+
+  return cleaned;
+}
+
+const AMAZON_SNS_OR_UNIT_CONTEXT_RE =
+  /(?:programe\s+e\s+poupe|subscribe\s*&\s*save|entrega\s+recorrente|com\s+recorr[êe]ncia|assinatura|\/\s*(?:unidade|unid\.?|un\.?|lata|ml|kg|g|litro|pack)|por\s+(?:unidade|lata)|pricePerUnit|centralizedApexPricePerUnit|usado|recondicionado|seminovo|outros\s+vendedores|outras\s+op[çc][õo]es)/i;
+
+function extractPrimaryPriceFromAmazonBuyBoxFragment(fragment: string): number | null {
+  const cleaned = stripAmazonNonBuyBoxNoise(fragment);
+
+  // Strategy 1: Explicit .priceToPay / .apexPriceToPay inside the One-Time BuyBox
+  const priceToPayRe =
+    /<span[^>]*class=["'][^"']*(?:priceToPay|apexPriceToPay)[^"']*["'][^>]*>([\s\S]{0,600}?)<\/span>\s*(?:<\/span>)?/gi;
+  let m: RegExpExecArray | null;
+  while ((m = priceToPayRe.exec(cleaned)) !== null) {
+    const block = m[0];
+    const surroundingBefore = cleaned.slice(Math.max(0, m.index - 140), m.index);
+    const surroundingAfter = cleaned.slice(m.index + block.length, m.index + block.length + 140);
+    if (
+      AMAZON_SNS_OR_UNIT_CONTEXT_RE.test(block) ||
+      /\/\s*(?:unidade|unid\.?|un\.?|lata|ml|kg|g|litro)|por\s+(?:unidade|lata)|programe\s+e\s+poupe/i.test(
+        surroundingAfter,
+      ) ||
+      /programe\s+e\s+poupe|assinatura|usado/i.test(surroundingBefore)
+    ) {
+      continue;
+    }
+
+    const offscreen = block.match(/a-offscreen["'][^>]*>\s*R\$[\s\u00a0]*([0-9.]+,[0-9]{2})</i);
+    const parsedOffscreen = parseNumericPrice(offscreen?.[1]);
+    if (parsedOffscreen && parsedOffscreen > 0) {
+      return parsedOffscreen;
+    }
+
+    const wholeFrac = block.match(
+      /a-price-whole["'][^>]*>\s*([0-9.]+)(?:<[^>]*>[^<]*<\/[^>]*>)*\s*<\/span>[\s\S]{0,120}?a-price-fraction["'][^>]*>\s*([0-9]{2})\s*<\/span>/i,
+    );
+    if (wholeFrac?.[1] && wholeFrac?.[2]) {
+      const parsedWf = parseNumericPrice(`${wholeFrac[1]},${wholeFrac[2]}`);
+      if (parsedWf && parsedWf > 0) return parsedWf;
+    }
+  }
+
+  // Strategy 2: Legacy BuyBox IDs (#priceblock_ourprice / #priceblock_dealprice / #price_inside_buybox)
+  const legacyMatch = cleaned.match(
+    /id=["'](?:priceblock_ourprice|priceblock_dealprice|price_inside_buybox)["'][^>]*>\s*R\$[\s\u00a0]*([0-9.]+,[0-9]{2})/i,
+  );
+  const parsedLegacy = parseNumericPrice(legacyMatch?.[1]);
+  if (parsedLegacy && parsedLegacy > 0) {
+    return parsedLegacy;
+  }
+
+  // Strategy 3: Non-strike, non-unit `.a-price` inside the isolated BuyBox container
+  const aPriceRe = /<span[^>]*class=["']([^"']*\ba-price\b[^"']*)["'][^>]*>([\s\S]{0,550}?)<\/span>/gi;
+  while ((m = aPriceRe.exec(cleaned)) !== null) {
+    const classList = m[1] || '';
+    const inner = m[2] || '';
+    if (
+      /\ba-text-price\b|pricePerUnit|centralizedApexPricePerUnit|basisPrice/i.test(classList) ||
+      /data-a-strike=["']true["']/i.test(m[0])
+    ) {
+      continue;
+    }
+    const surroundingAfter = cleaned.slice(m.index + m[0].length, m.index + m[0].length + 110);
+    if (
+      AMAZON_SNS_OR_UNIT_CONTEXT_RE.test(inner) ||
+      /\/\s*(?:unidade|unid\.?|un\.?|lata|ml|kg|g|litro)|por\s+(?:unidade|lata)|programe\s+e\s+poupe/i.test(
+        surroundingAfter,
+      )
+    ) {
+      continue;
+    }
+    const offscreen = inner.match(/a-offscreen["'][^>]*>\s*R\$[\s\u00a0]*([0-9.]+,[0-9]{2})</i);
+    const parsedOff = parseNumericPrice(offscreen?.[1]);
+    if (parsedOff && parsedOff > 0) return parsedOff;
+
+    const wholeFrac = inner.match(
+      /a-price-whole["'][^>]*>\s*([0-9.]+)(?:<[^>]*>[^<]*<\/[^>]*>)*\s*<\/span>[\s\S]{0,120}?a-price-fraction["'][^>]*>\s*([0-9]{2})\s*<\/span>/i,
+    );
+    if (wholeFrac?.[1] && wholeFrac?.[2]) {
+      const parsedWf = parseNumericPrice(`${wholeFrac[1]},${wholeFrac[2]}`);
+      if (parsedWf && parsedWf > 0) return parsedWf;
+    }
+  }
+
+  return null;
+}
+
+function extractBasisReferencePriceFromAmazonBuyBox(
+  fragment: string,
+  buyBoxPrice: number,
+): number | null {
+  const cleaned = stripAmazonNonBuyBoxNoise(fragment);
+  const strikeMatches = [
+    ...cleaned.matchAll(
+      /(?:basisPrice|data-a-strike=["']true["']|a-text-price)[\s\S]{0,450}?a-offscreen["'][^>]*>\s*(?:De:\s*)?R\$[\s\u00a0]*([0-9.]+,[0-9]{2})</gi,
+    ),
+  ];
+  for (const sm of strikeMatches) {
+    const cand = parseNumericPrice(sm[1]);
+    if (cand && cand > buyBoxPrice * 1.02 && cand < buyBoxPrice * 4) {
+      return Math.round(cand * 100) / 100;
+    }
+  }
+
+  const deMatch = cleaned.match(/De:\s*(?:<[^>]+>\s*)*R\$[\s\u00a0]*([0-9.]+,[0-9]{2})/i);
+  const candDe = parseNumericPrice(deMatch?.[1]);
+  if (candDe && candDe > buyBoxPrice * 1.02 && candDe < buyBoxPrice * 4) {
+    return Math.round(candDe * 100) / 100;
+  }
+
+  return null;
+}
+
+function extractInstallmentsFromAmazonBuyBox(
+  html: string,
+  buyBoxFragment: string,
+  buyBoxPrice: number,
+): string | undefined {
+  const scopes = [
+    extractElementSubtreeById(html, 'installmentCalculator_feature_div', 8000),
+    buyBoxFragment,
+    extractElementSubtreeById(html, 'apex_desktop', 16000),
+    extractElementSubtreeById(html, 'desktop_buybox', 16000),
+  ].filter((s): s is string => Boolean(s));
+
+  for (const rawScope of scopes) {
+    const scope = stripAmazonNonBuyBoxNoise(rawScope);
+    const plain = scope
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/\s+/g, ' ');
+
+    const candidates = [
+      ...plain.matchAll(
+        /(?:em\s+at[ée]\s+)?(\d{1,2}x\s+(?:sem\s+juros\s+)?(?:de\s+)?R\$[\s\u00a0]*[0-9.]+,[0-9]{2}(?:\s+sem\s+juros)?)/gi,
+      ),
+    ];
+    for (const cm of candidates) {
+      const candidateText = cm[1].replace(/\s+/g, ' ').trim();
+      const coherent = sanitizeCoherentInstallments(candidateText, buyBoxPrice);
+      if (coherent) {
+        return coherent;
+      }
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Strictly extracts Amazon BR One-Time Purchase ("Compra única") BuyBox price, reference price,
+ * coherent installments, and explicit on-page coupons — rejecting Subscribe & Save ("Programe e Poupe"),
+ * price-per-unit, used items, other sellers, and related product carousels.
+ */
+export function extractAmazonBuyBoxDetails(html: string): AmazonBuyBoxDetails {
+  if (!html || html.length < 400) {
+    return {
+      confirmedBuyBox: false,
+      unavailable: false,
+      isBotWall: false,
+      price: null,
+      referencePrice: null,
+      reason: 'HTML da Amazon vazio ou incompleto',
+    };
+  }
+
+  const isBotWall =
+    /validateCaptcha|opscaptcha|Robot Check|Digite os caracteres que voc[êe] v[êe]/i.test(html);
+  if (isBotWall) {
+    return {
+      confirmedBuyBox: false,
+      unavailable: false,
+      isBotWall: true,
+      price: null,
+      referencePrice: null,
+      reason: 'Página da Amazon retornou verificação anti-robô (CAPTCHA)',
+    };
+  }
+
+  let title: string | undefined;
+  const amzTitleMatch =
+    html.match(/<span[^>]+id=["']productTitle["'][^>]*>([\s\S]*?)<\/span>/i) ||
+    html.match(/<h1[^>]+id=["']title["'][^>]*>([\s\S]*?)<\/h1>/i);
+  if (amzTitleMatch?.[1]) {
+    const cleaned = cleanProductTitle(amzTitleMatch[1]);
+    if (cleaned.length >= 4 && !BOT_WALL_TITLE_RE.test(cleaned)) {
+      title = cleaned;
+    }
+  }
+
+  let imageUrl: string | undefined;
+  const amzImgMatch =
+    html.match(/data-old-hires=["'](https:\/\/m\.media-amazon\.com\/images\/I\/[^"']+)["']/i) ||
+    html.match(/"hiRes"\s*:\s*"(https:\/\/m\.media-amazon\.com\/images\/I\/[^"]+)"/i) ||
+    html.match(/id=["']landingImage["'][^>]+src=["'](https:\/\/m\.media-amazon\.com\/images\/I\/[^"']+)["']/i) ||
+    html.match(/(https:\/\/m\.media-amazon\.com\/images\/I\/[A-Za-z0-9._+-]+\.jpg)/i);
+  if (amzImgMatch?.[1]) {
+    imageUrl = amzImgMatch[1];
+  }
+
+  // Check explicit out-of-stock / no-featured-offer status inside BuyBox availability block
+  const availabilitySubtree =
+    extractElementSubtreeById(html, 'availability', 3500) ||
+    extractElementSubtreeById(html, 'outOfStock', 3500) ||
+    '';
+  const outOfStockPresent =
+    Boolean(extractElementSubtreeById(html, 'outOfStock', 2500)) ||
+    /N[ãa]o\s+dispon[íi]vel|Temporariamente\s+fora\s+de\s+estoque|Sem\s+estoque|Currently\s+unavailable|Nenhuma\s+oferta\s+em\s+destaque\s+dispon[íi]vel|No\s+featured\s+offers\s+available/i.test(
+      availabilitySubtree,
+    );
+
+  if (outOfStockPresent && !/id=["'](?:add-to-cart-button|buy-now-button)["']/i.test(html)) {
+    return {
+      confirmedBuyBox: false,
+      unavailable: true,
+      isBotWall: false,
+      title,
+      imageUrl,
+      price: null,
+      referencePrice: null,
+      reason: 'Produto indisponível ou sem BuyBox ativa na Amazon',
+    };
+  }
+
+  // Build prioritized One-Time Purchase ("Compra única") BuyBox containers
+  const buyBoxCandidates: Array<{name: string; fragment: string}> = [];
+
+  const accordionRow0 = extractElementSubtreeById(html, 'newAccordionRow_0', 18000);
+  if (
+    accordionRow0 &&
+    /Compra\s+[úu]nica|One-time\s+purchase/i.test(accordionRow0) &&
+    !/id=["']snsAccordionRowMiddle["']/i.test(accordionRow0)
+  ) {
+    buyBoxCandidates.push({name: 'newAccordionRow_0', fragment: accordionRow0});
+  }
+
+  const oneTimeBuyBox = extractElementSubtreeById(html, 'oneTimeBuyBox', 18000);
+  if (oneTimeBuyBox) {
+    buyBoxCandidates.push({name: 'oneTimeBuyBox', fragment: oneTimeBuyBox});
+  }
+
+  const corePriceDesktop = extractElementSubtreeById(
+    html,
+    'corePriceDisplay_desktop_feature_div',
+    18000,
+  );
+  if (corePriceDesktop) {
+    buyBoxCandidates.push({
+      name: 'corePriceDisplay_desktop_feature_div',
+      fragment: corePriceDesktop,
+    });
+  }
+
+  const corePriceMain = extractElementSubtreeById(html, 'corePrice_feature_div', 18000);
+  if (corePriceMain) {
+    buyBoxCandidates.push({name: 'corePrice_feature_div', fragment: corePriceMain});
+  }
+
+  const apexDesktop = extractElementSubtreeById(html, 'apex_desktop', 22000);
+  if (apexDesktop) {
+    buyBoxCandidates.push({name: 'apex_desktop', fragment: apexDesktop});
+  }
+
+  const desktopBuyBox = extractElementSubtreeById(html, 'desktop_buybox', 24000);
+  if (desktopBuyBox) {
+    buyBoxCandidates.push({name: 'desktop_buybox', fragment: desktopBuyBox});
+  }
+
+  let price: number | null = null;
+  let matchedFragment = '';
+
+  for (const candidate of buyBoxCandidates) {
+    const headerSnippet = candidate.fragment.slice(0, 700);
+    // Never accept a container that is explicitly a Subscribe & Save or Used-only box
+    if (
+      /Programe\s+e\s+Poupe|Subscribe\s*&\s*Save/i.test(headerSnippet) &&
+      !/Compra\s+[úu]nica|One-time\s+purchase/i.test(headerSnippet)
+    ) {
+      continue;
+    }
+    if (
+      /\b(?:Usado|Seminovo|Recondicionado)\b/i.test(headerSnippet) &&
+      !/\bNovo\b|Compra\s+[úu]nica/i.test(headerSnippet)
+    ) {
+      continue;
+    }
+
+    const extracted = extractPrimaryPriceFromAmazonBuyBoxFragment(candidate.fragment);
+    if (extracted !== null && extracted > 0) {
+      price = Math.round(extracted * 100) / 100;
+      matchedFragment = candidate.fragment;
+      break;
+    }
+  }
+
+  // Strictly guarded fallback to twister-plus-price-data-price ONLY when BuyBox has active add-to-cart
+  // and is NOT Subscribe & Save only
+  if (price === null) {
+    const hasOneTimeAction =
+      /id=["'](?:add-to-cart-button|buy-now-button)["']/i.test(html) ||
+      /Compra\s+[úu]nica|One-time\s+purchase/i.test(html);
+    const twisterMatch = html.match(
+      /id=["']twister-plus-price-data-price["'][^>]+value=["']([0-9.,]+)["']/i,
+    );
+    const parsedTwister = parseNumericPrice(twisterMatch?.[1]);
+    if (hasOneTimeAction && parsedTwister && parsedTwister > 0) {
+      price = Math.round(parsedTwister * 100) / 100;
+      matchedFragment = corePriceDesktop || corePriceMain || apexDesktop || desktopBuyBox || '';
+    }
+  }
+
+  if (price === null) {
+    return {
+      confirmedBuyBox: false,
+      unavailable: outOfStockPresent,
+      isBotWall: false,
+      title,
+      imageUrl,
+      price: null,
+      referencePrice: null,
+      reason: 'Preço de Compra única não encontrado na BuyBox principal da Amazon',
+    };
+  }
+
+  const referencePrice =
+    matchedFragment
+      ? extractBasisReferencePriceFromAmazonBuyBox(matchedFragment, price) ??
+        (corePriceDesktop && corePriceDesktop !== matchedFragment
+          ? extractBasisReferencePriceFromAmazonBuyBox(corePriceDesktop, price)
+          : null) ??
+        (corePriceMain && corePriceMain !== matchedFragment
+          ? extractBasisReferencePriceFromAmazonBuyBox(corePriceMain, price)
+          : null)
+      : null;
+
+  const installments = extractInstallmentsFromAmazonBuyBox(html, matchedFragment, price);
+
+  // Extract explicit Amazon on-page coupon (strictly excluding Subscribe & Save discounts)
+  const promoBlock =
+    extractElementSubtreeById(html, 'promoPriceBlockMessage_feature_div', 8000) ||
+    extractElementSubtreeById(html, 'couponBadge', 4000) ||
+    matchedFragment;
+  const cleanedPromoBlock = stripAmazonNonBuyBoxNoise(promoBlock || '');
+
+  let couponCode: string | undefined;
+  let couponLabel: string | undefined;
+  let couponIsPageActivation = false;
+
+  const amzCodeMatch = cleanedPromoBlock.match(
+    /(?:use\s+o\s+cupom|c[óo]digo\s+promocional|insira\s+o\s+c[óo]digo)\s*[:\-]?\s*([A-Z0-9]{4,20})\b/i,
+  );
+  const amzBadgeMatch = cleanedPromoBlock.match(
+    /(?:Aplicar\s+cupom\s+de|Economize)\s+(R\$[\s\u00a0]*[0-9.]+(?:,[0-9]{2})?|\d+%)(?:\s+com\s+cupom)?/i,
+  );
+  if (amzCodeMatch?.[1]) {
+    couponCode = amzCodeMatch[1].toUpperCase();
+    couponLabel = 'Cupom detectado na página da Amazon';
+  } else if (
+    amzBadgeMatch?.[1] &&
+    /cupom|voucher/i.test(cleanedPromoBlock) &&
+    !/Programe\s+e\s+Poupe/i.test(amzBadgeMatch[0])
+  ) {
+    const cleanVal = amzBadgeMatch[1].replace(/\s+/g, ' ').trim();
+    couponCode = `ATIVAR NA PÁGINA (${cleanVal} OFF)`;
+    couponLabel = `Cupom de ${cleanVal} para ativar na página da Amazon`;
+    couponIsPageActivation = true;
+  }
+
+  return {
+    confirmedBuyBox: true,
+    unavailable: false,
+    isBotWall: false,
+    title,
+    imageUrl,
+    price,
+    referencePrice,
+    installments,
+    couponCode,
+    couponLabel,
+    couponIsPageActivation,
+  };
+}
+
 function extractStoreSpecificDomDetails(
   html: string,
   sourceDomain: string,
@@ -684,79 +1174,16 @@ function extractStoreSpecificDomDetails(
     sourceDomain.includes('mercadolibre.') ||
     sourceDomain === 'meli.la';
 
-  // 1. Amazon BR / Global DOM patterns
+  // 1. Amazon BR / Global DOM patterns (strictly One-Time Purchase BuyBox)
   if (isAmazon) {
-    const amzTitleMatch =
-      html.match(/<span[^>]+id=["']productTitle["'][^>]*>([\s\S]*?)<\/span>/i) ||
-      html.match(/<h1[^>]+id=["']title["'][^>]*>([\s\S]*?)<\/h1>/i);
-    if (amzTitleMatch?.[1]) {
-      const cleaned = cleanProductTitle(amzTitleMatch[1]);
-      if (cleaned.length >= 4 && !BOT_WALL_TITLE_RE.test(cleaned)) {
-        title = cleaned;
-      }
-    }
-
-    const amzImgMatch =
-      html.match(/data-old-hires=["'](https:\/\/m\.media-amazon\.com\/images\/I\/[^"']+)["']/i) ||
-      html.match(/"hiRes"\s*:\s*"(https:\/\/m\.media-amazon\.com\/images\/I\/[^"]+)"/i) ||
-      html.match(/id=["']landingImage["'][^>]+src=["'](https:\/\/m\.media-amazon\.com\/images\/I\/[^"']+)["']/i) ||
-      html.match(/(https:\/\/m\.media-amazon\.com\/images\/I\/[A-Za-z0-9._+-]+\.jpg)/i);
-    if (amzImgMatch?.[1]) {
-      imageUrl = amzImgMatch[1];
-    }
-
-    const twisterPrice = html.match(/id=["']twister-plus-price-data-price["'][^>]+value=["']([0-9.,]+)["']/i);
-    const priceToPayMatch = html.match(
-      /priceToPay[\s\S]{0,650}?a-offscreen">\s*R\$[\s\u00a0]*([0-9.]+,[0-9]{2})<\/span>/i,
-    );
-    const corePriceMatch = html.match(
-      /id=["']corePrice(?:Display_desktop)?_feature_div["'][\s\S]{0,900}?a-offscreen">\s*R\$[\s\u00a0]*([0-9.]+,[0-9]{2})<\/span>/i,
-    );
-    const wholeFractionMatch = html.match(
-      /class=["'][^"']*a-price-whole[^"']*["'][^>]*>([0-9.]+)(?:<span[^>]*>[^<]*<\/span>)?<\/span>\s*<span[^>]+class=["'][^"']*a-price-fraction[^"']*["'][^>]*>([0-9]{2})<\/span>/i,
-    );
-    const anyOffscreenMatch = html.match(
-      /class=["']a-offscreen["']>\s*R\$[\s\u00a0]*([0-9.]+,[0-9]{2})<\/span>/i,
-    );
-
-    price =
-      parseNumericPrice(priceToPayMatch?.[1]) ??
-      parseNumericPrice(corePriceMatch?.[1]) ??
-      parseNumericPrice(twisterPrice?.[1]) ??
-      (wholeFractionMatch ? parseNumericPrice(`${wholeFractionMatch[1]},${wholeFractionMatch[2]}`) : null) ??
-      parseNumericPrice(anyOffscreenMatch?.[1]);
-
-    const basisPriceMatch =
-      html.match(
-        /(?:basisPrice|data-a-strike=["']true["'])[\s\S]{0,600}?a-offscreen">\s*(?:De:\s*)?R\$[\s\u00a0]*([0-9.]+,[0-9]{2})<\/span>/i,
-      ) || html.match(/De:\s*R\$[\s\u00a0]*([0-9.]+,[0-9]{2})/i);
-    const parsedBasis = parseNumericPrice(basisPriceMatch?.[1]);
-    if (parsedBasis && (!price || parsedBasis > price * 1.02)) {
-      referencePrice = parsedBasis;
-    }
-
-    const amzInstallmentsMatch = html.match(
-      /em\s+at[ée]\s+(\d{1,2}x\s+de\s+R\$[\s\u00a0]*[0-9.]+,[0-9]{2}(?:\s+sem\s+juros)?)/i,
-    );
-    if (amzInstallmentsMatch?.[1]) {
-      installments = amzInstallmentsMatch[1].replace(/\s+/g, ' ').trim();
-    }
-
-    // Check Amazon on-page coupon badge or promo code
-    const amzCodeMatch = html.match(
-      /(?:use\s+o\s+cupom|c[óo]digo\s+promocional|insira\s+o\s+c[óo]digo)\s*[:\-]?\s*([A-Z0-9]{4,20})\b/i,
-    );
-    const amzBadgeMatch = html.match(
-      /Aplicar\s+cupom\s+de\s+(R\$[\s\u00a0]*[0-9.]+(?:,[0-9]{2})?|\d+%)/i,
-    );
-    if (amzCodeMatch?.[1]) {
-      couponCode = amzCodeMatch[1].toUpperCase();
-      couponLabel = 'Cupom detectado na página da Amazon';
-    } else if (amzBadgeMatch?.[1]) {
-      const cleanVal = amzBadgeMatch[1].replace(/\s+/g, ' ').trim();
-      couponCode = `ATIVAR NA PÁGINA (${cleanVal} OFF)`;
-      couponLabel = `Cupom de ${cleanVal} para ativar na página da Amazon`;
-    }
+    const amz = extractAmazonBuyBoxDetails(html);
+    title = amz.title;
+    imageUrl = amz.imageUrl;
+    price = amz.price;
+    referencePrice = amz.referencePrice;
+    installments = amz.installments;
+    couponCode = amz.couponCode;
+    couponLabel = amz.couponLabel;
   }
 
   // 2. Mercado Livre DOM & __PRELOADED_STATE__ patterns
@@ -1035,11 +1462,14 @@ export async function extractProductMetadataFromAnyUrl(
   let gtin: string | undefined;
 
   if (html) {
+    const isAmazonDomain = sourceDomain.includes('amazon.') || sourceDomain === 'amzn.to';
     const ld = extractProductFromJsonLd(html);
     if (ld.title && ld.title.length >= 4) title = ld.title;
     if (ld.imageUrl) imageUrl = ld.imageUrl;
-    if (ld.price !== null && ld.price !== undefined) extractedPrice = ld.price;
-    if (ld.referencePrice !== null && ld.referencePrice !== undefined) referencePrice = ld.referencePrice;
+    if (!isAmazonDomain) {
+      if (ld.price !== null && ld.price !== undefined) extractedPrice = ld.price;
+      if (ld.referencePrice !== null && ld.referencePrice !== undefined) referencePrice = ld.referencePrice;
+    }
     if (ld.brand) brand = ld.brand;
     if (ld.sku) sku = ld.sku;
     if (ld.model) model = ld.model;
@@ -1048,13 +1478,25 @@ export async function extractProductMetadataFromAnyUrl(
     const domDetails = extractStoreSpecificDomDetails(html, sourceDomain);
     if (!title && domDetails.title) title = domDetails.title;
     if (!imageUrl && domDetails.imageUrl) imageUrl = domDetails.imageUrl;
-    if (extractedPrice === null && domDetails.price !== null && domDetails.price !== undefined) {
-      extractedPrice = domDetails.price;
+    if (isAmazonDomain) {
+      // Strictly prefer verified One-Time Purchase BuyBox price on Amazon (never fall back to third-party/SNS JSON-LD)
+      extractedPrice = domDetails.price ?? null;
+      referencePrice = domDetails.referencePrice ?? null;
+    } else {
+      if (extractedPrice === null && domDetails.price !== null && domDetails.price !== undefined) {
+        extractedPrice = domDetails.price;
+      }
+      if (referencePrice === null && domDetails.referencePrice !== null && domDetails.referencePrice !== undefined) {
+        referencePrice = domDetails.referencePrice;
+      }
     }
-    if (referencePrice === null && domDetails.referencePrice !== null && domDetails.referencePrice !== undefined) {
-      referencePrice = domDetails.referencePrice;
+    if (domDetails.installments) {
+      const coherent =
+        extractedPrice !== null
+          ? sanitizeCoherentInstallments(domDetails.installments, extractedPrice)
+          : '';
+      installments = coherent || undefined;
     }
-    if (domDetails.installments) installments = domDetails.installments;
     if (domDetails.couponCode) {
       couponCode = domDetails.couponCode;
       couponLabel = domDetails.couponLabel;
@@ -1108,7 +1550,7 @@ export async function extractProductMetadataFromAnyUrl(
         }
       }
 
-      if (extractedPrice === null) {
+      if (extractedPrice === null && !isAmazonDomain) {
         const metaPrice =
           extractMetaContent(html, 'property', 'product:price:amount') ||
           extractMetaContent(html, 'property', 'og:price:amount') ||

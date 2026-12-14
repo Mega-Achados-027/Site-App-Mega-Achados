@@ -965,12 +965,17 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
     };
   }, [fetchSnapshot, recordDiagnostic, scheduleDisplayCommitRecord]);
 
+  const patchLocalBotConfig = useCallback((nextBotConfig: BotConfig) => {
+    setState((prev) => (prev ? {...prev, botConfig: nextBotConfig} : prev));
+  }, []);
+
   return {
     state,
     connectionState,
     isLoading,
     error,
     refresh: fetchSnapshot,
+    patchLocalBotConfig,
     getDiagnosticsSummary,
     clearDiagnostics,
     simulateDiagnosticMessage,

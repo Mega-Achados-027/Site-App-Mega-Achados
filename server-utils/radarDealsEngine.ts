@@ -13,7 +13,11 @@ import type {
   StoreOffer,
   StoreProductCoupon,
 } from '../src/types.ts';
-import {DEFAULT_WHATSAPP_TEMPLATE, formatWhatsAppPromoMessage} from '../src/utils/affiliate.ts';
+import {
+  buildSafeStoreInstallments,
+  DEFAULT_WHATSAPP_TEMPLATE,
+  formatWhatsAppPromoMessage,
+} from '../src/utils/affiliate.ts';
 import {
   evaluateExactProductMatch,
   evaluateSearchQueryMatch,
@@ -1809,7 +1813,7 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
               productTitle: cleanTitle || query,
               imageUrl: sharedImageUrl,
               price: Math.round(price * 100) / 100,
-              installments: `${store.installmentsInfo} de R$ ${(price / 10).toFixed(2).replace('.', ',')}`,
+              installments: buildSafeStoreInstallments(store.installmentsInfo, price),
               shipping: store.defaultShipping,
               rawUrl: cleanUrl,
               sourceLabel: canonicalGeminiUrl ? `Direto ${store.name}` : 'Busca ao vivo',

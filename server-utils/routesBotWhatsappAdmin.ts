@@ -8,7 +8,12 @@ import type {
   MonitoredProduct,
   WhatsappMirrorLogEntry,
 } from '../src/types.ts';
-import {DEFAULT_WHATSAPP_TEMPLATE} from '../src/utils/affiliate.ts';
+import {
+  buildSafeStoreInstallments,
+  DEFAULT_WHATSAPP_TEMPLATE,
+  formatWhatsAppPromoMessage,
+  sanitizeCoherentInstallments,
+} from '../src/utils/affiliate.ts';
 import {buildSignedAndroidApkForUrl} from './apkSigner.ts';
 import {extractProductMetadataFromAnyUrl} from './customerLinkCompare.ts';
 import {parseSafePublicWebhookUrl} from './emailWebhookAlerts.ts';
@@ -168,6 +173,7 @@ export function registerBotWhatsappAdminRoutes(
     saveMirrorConfigToDisk(dataDir, {
       targetGroupJid: snap.targetGroupJid,
       targetGroupName: snap.targetGroupName,
+      whatsappTemplate: getState().botConfig.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE,
       groupMirror: snap.groupMirror,
       channelMirror: snap.channelMirror,
     });
@@ -310,6 +316,9 @@ export function registerBotWhatsappAdminRoutes(
         ? body.telegramGroupEnabled
         : Boolean(state.botConfig.telegramGroupEnabled);
 
+    const previousTemplate = state.botConfig.whatsappTemplate;
+    const previousGroupName = state.botConfig.whatsappGroupName;
+
     state.botConfig = {
       ...state.botConfig,
       enabled: typeof body.enabled === 'boolean' ? body.enabled : state.botConfig.enabled,
@@ -351,7 +360,7 @@ export function registerBotWhatsappAdminRoutes(
           : state.botConfig.whatsappWebhookUrl,
       whatsappTemplate:
         typeof body.whatsappTemplate === 'string' && body.whatsappTemplate.trim()
-          ? body.whatsappTemplate
+          ? body.whatsappTemplate.slice(0, 4000)
           : state.botConfig.whatsappTemplate,
       whatsappGroupMirror:
         body.whatsappGroupMirror !== undefined
@@ -478,6 +487,10 @@ export function registerBotWhatsappAdminRoutes(
       telegramGroupName: nextTelegramGroupName,
     };
 
+    const templateOrGroupChanged =
+      state.botConfig.whatsappTemplate !== previousTemplate ||
+      state.botConfig.whatsappGroupName !== previousGroupName;
+
     if (body.diagnosticLogRetentionHours !== undefined) {
       runAutomaticDiagnosticLogCleanup(true);
     } else {
@@ -488,12 +501,16 @@ export function registerBotWhatsappAdminRoutes(
       body.whatsappGroupMirror !== undefined ||
       body.whatsappChannelMirror !== undefined ||
       body.whatsappGroupJid !== undefined ||
-      body.whatsappGroupName !== undefined
+      body.whatsappGroupName !== undefined ||
+      body.whatsappTemplate !== undefined
     ) {
       if (body.whatsappGroupMirror !== undefined || body.whatsappChannelMirror !== undefined) {
         mirrorConfigTouchedOnServer = true;
       }
       persistCurrentMirrorSnapshotToDisk();
+    }
+    if (templateOrGroupChanged) {
+      whatsappEngine.refreshPendingQueueWithCurrentTemplate();
     }
     const realBotChannelJids = (state.botConfig.whatsappChannelMirror?.sourceChannels || [])
       .map((c) => c.jid)
@@ -514,6 +531,32 @@ export function registerBotWhatsappAdminRoutes(
       }
     }
     res.json(sanitizeBotConfigForClient(state.botConfig));
+  });
+
+  app.post('/api/admin/whatsapp-queue/refresh-template', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({ok: false, error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    const result = whatsappEngine.refreshPendingQueueWithCurrentTemplate();
+    res.json({
+      ok: true,
+      ...result,
+      whatsappQueueStatus: whatsappEngine.getWhatsappQueueStatus(),
+    });
+  });
+
+  app.post('/api/admin/whatsapp-queue/clear', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({ok: false, error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    const result = whatsappEngine.clearPendingQueue();
+    res.json({
+      ok: true,
+      ...result,
+      whatsappQueueStatus: whatsappEngine.getWhatsappQueueStatus(),
+    });
   });
 
   app.post('/api/admin/telegram-group/test', async (req, res) => {
@@ -1420,18 +1463,24 @@ export function registerBotWhatsappAdminRoutes(
         detectedCouponLabel = 'Sem cupom ativo (verificado automaticamente no link)';
       }
 
-      if (!referencePrice && extractedPrice && extractedPrice > 0) {
+      const isAmazonPreview = storeId === 'amazon' || /amazon\.com\.br|amzn\.to/i.test(cleanProductUrl);
+      if (!isAmazonPreview && !referencePrice && extractedPrice && extractedPrice > 0) {
         referencePrice = Math.round(extractedPrice * 1.22 * 100) / 100;
       }
 
-      const defaultInstallments =
-        meta?.installments && meta.installments.trim().length >= 4
-          ? meta.installments.trim()
+      const metaCoherentInstallments =
+        meta?.installments && extractedPrice && extractedPrice > 0
+          ? sanitizeCoherentInstallments(meta.installments, extractedPrice)
+          : '';
+      const defaultInstallments = metaCoherentInstallments
+        ? metaCoherentInstallments
+        : isAmazonPreview
+          ? ''
           : extractedPrice && extractedPrice > 0
             ? extractedPrice < 30
               ? 'À vista no Pix ou Cartão'
-              : `${matchedStore?.installmentsInfo || '10x sem juros'} de R$ ${(extractedPrice / 10).toFixed(2).replace('.', ',')}`
-            : matchedStore?.installmentsInfo || '10x sem juros';
+              : buildSafeStoreInstallments(matchedStore?.installmentsInfo || '10x sem juros', extractedPrice)
+            : '';
 
       res.json({
         ok: true,
@@ -1887,10 +1936,24 @@ export function registerBotWhatsappAdminRoutes(
       const fallbackPhone = String(
         req.body?.phone || directStatus.connectedPhone || state.botConfig.whatsappPhone || '',
       ).trim();
-      const customMsg = String(req.body?.message || '').trim().slice(0, 1000);
-      const message =
-        customMsg ||
-        `⚡ *Mega Achados 027 · Teste de Conexão Direta*\n\nSeu WhatsApp foi vinculado direto pelo QR Code do site! A partir de agora as promoções serão encaminhadas automaticamente sem precisar de Webhook.`;
+      const customMsg = String(req.body?.message || '').trim().slice(0, 2000);
+      const groupName = (state.botConfig.whatsappGroupName || DEFAULT_MIRROR_TARGET_GROUP_NAME).trim();
+      const sampleDeal = state.announcedDeals[0];
+      const templateTestMessage = sampleDeal
+        ? buildGroupDealMessage(sampleDeal, groupName, state.botConfig)
+        : formatWhatsAppPromoMessage({
+            template: state.botConfig.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE,
+            productName: 'Produto de Teste · Mega Achados 027',
+            storeName: 'Amazon BR',
+            oldPrice: 299.9,
+            newPrice: 199.9,
+            discountPercent: 33,
+            affiliateUrl: 'https://www.amazon.com.br/',
+            payment: 'em até 10x sem juros',
+            coupon: 'MEGA20',
+            groupName,
+          });
+      const message = customMsg || templateTestMessage;
 
       const sampleImageUrl =
         req.body?.includeSampleImage === false
@@ -1908,7 +1971,7 @@ export function registerBotWhatsappAdminRoutes(
         res.status(400).json({ok: false, error: result.detail});
         return;
       }
-      res.json({ok: true, detail: result.detail, withImage: Boolean(result.withImage)});
+      res.json({ok: true, detail: result.detail, withImage: Boolean(result.withImage), message});
     } catch (err) {
       res.status(500).json({
         ok: false,
@@ -2117,6 +2180,8 @@ export function registerBotWhatsappAdminRoutes(
           sourceGroupName: 'Conversor Manual (Teste)',
           originalSnippet: firstLine,
           convertedMessage: result.convertedMessage,
+          baseMessageWithoutFooter: result.baseMessageWithoutFooter,
+          appendFooter: cfg.appendFooter,
           convertedLinks: result.convertedLinks,
         });
       }
@@ -2267,6 +2332,8 @@ export function registerBotWhatsappAdminRoutes(
           sourceGroupName: 'Conversor de Canal (Teste)',
           originalSnippet: firstLine,
           convertedMessage: result.convertedMessage,
+          baseMessageWithoutFooter: result.baseMessageWithoutFooter,
+          appendFooter: cfg.appendFooter,
           convertedLinks: result.convertedLinks,
         });
       }

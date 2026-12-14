@@ -198,7 +198,8 @@ export default function App() {
     [sendBrowserPush],
   );
 
-  const {state, connectionState, isLoading, error, refresh} = useBotSocket(handleIncomingAlert);
+  const {state, connectionState, isLoading, error, refresh, patchLocalBotConfig} =
+    useBotSocket(handleIncomingAlert);
 
   useEffect(() => {
     botConfigRef.current = state?.botConfig;
@@ -586,11 +587,30 @@ export default function App() {
   };
 
   const handleTestWhatsApp = async () => {
-    await fetch('/api/alerts/test-whatsapp', {
+    const resp = await fetch('/api/alerts/test-whatsapp', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({productId: selectedProduct?.id}),
     });
+    const data = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      sentToWhatsapp?: boolean;
+      deliveryChannel?: string;
+      deliveryDetail?: string;
+      whatsappMessage?: string;
+    };
+    if (!resp.ok) {
+      throw new Error(data.error || `Falha ao disparar teste (HTTP ${resp.status}).`);
+    }
+    return {
+      ok: Boolean(data.ok ?? true),
+      sentToWhatsapp: Boolean(data.sentToWhatsapp),
+      deliveryChannel: data.deliveryChannel || 'dashboard_only',
+      deliveryDetail:
+        data.deliveryDetail || 'Mensagem de teste gerada com o modelo salvo no servidor.',
+      whatsappMessage: data.whatsappMessage || '',
+    };
   };
 
   const handleTestPush = async () => {
@@ -601,11 +621,19 @@ export default function App() {
   };
 
   const handleUpdateBotConfig = async (patch: Partial<BotConfig>) => {
-    await fetch('/api/bot/config', {
+    const resp = await fetch('/api/bot/config', {
       method: 'PATCH',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(patch),
     });
+    if (!resp.ok) {
+      const errData = (await resp.json().catch(() => ({}))) as {error?: string};
+      throw new Error(errData.error || `Falha ao salvar configuração (HTTP ${resp.status}).`);
+    }
+    const updated = (await resp.json().catch(() => null)) as BotConfig | null;
+    if (updated && typeof updated === 'object') {
+      patchLocalBotConfig(updated);
+    }
   };
 
   const handleImportTelegram = async (payload: string) => {

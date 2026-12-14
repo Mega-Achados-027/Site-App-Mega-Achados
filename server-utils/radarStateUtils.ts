@@ -14,8 +14,10 @@ import type {
 } from '../src/types.ts';
 import {
   buildAffiliateUrl as buildBaseAffiliateUrl,
+  buildSafeStoreInstallments,
   DEFAULT_WHATSAPP_TEMPLATE,
   formatWhatsAppPromoMessage,
+  sanitizeCoherentInstallments,
 } from '../src/utils/affiliate.ts';
 import {getCachedMlShortUrl} from './mlLinkBuilder.ts';
 import {
@@ -235,7 +237,7 @@ export function generateProductHistory(
       storeName: store.name,
       price,
       pixPrice,
-      installments: `${store.installmentsInfo} de R$ ${(price / 10).toFixed(2).replace('.', ',')}`,
+      installments: buildSafeStoreInstallments(store.installmentsInfo, price),
       shipping: store.defaultShipping,
       shippingCost: store.defaultShipping.toLowerCase().includes('grátis') ? 0 : 19.9,
       inStock: true,
@@ -334,8 +336,8 @@ export function buildMonitoredProductFromAnnouncedDeal(
     price: Math.round(creditPrice * 100) / 100,
     pixPrice: Math.round(bestPix * 100) / 100,
     installments:
-      deal.installments ||
-      `${primaryStore?.installmentsInfo || '10x sem juros'} de R$ ${(creditPrice / 10).toFixed(2).replace('.', ',')}`,
+      sanitizeCoherentInstallments(deal.installments, bestPix) ||
+      buildSafeStoreInstallments(primaryStore?.installmentsInfo || '10x sem juros', creditPrice),
     shipping: deal.shipping || primaryStore?.defaultShipping || 'Consultar frete',
     shippingCost: (deal.shipping || primaryStore?.defaultShipping || '')
       .toLowerCase()
@@ -365,7 +367,7 @@ export function buildMonitoredProductFromAnnouncedDeal(
       storeName: store.name,
       price: peerPrice,
       pixPrice: peerPix,
-      installments: `${store.installmentsInfo} de R$ ${(peerPrice / 10).toFixed(2).replace('.', ',')}`,
+      installments: buildSafeStoreInstallments(store.installmentsInfo, peerPrice),
       shipping: store.defaultShipping,
       shippingCost: store.defaultShipping.toLowerCase().includes('grátis') ? 0 : 19.9,
       inStock: true,

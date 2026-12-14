@@ -9,6 +9,7 @@ import {
   YAxis,
 } from 'recharts';
 import {
+  AlertCircle,
   ArrowLeftRight,
   Bell,
   Bookmark,
@@ -207,6 +208,16 @@ function formatDuration(minutes: number): string {
   return `${h}h ${String(m).padStart(2, '0')}m`;
 }
 
+function normalizeIsoDateInput(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+  const brMatch = trimmed.match(/^(\d{2})[\/\-](\d{2})[\/\-](\d{4})$/);
+  if (brMatch) return `${brMatch[3]}-${brMatch[2]}-${brMatch[1]}`;
+  return trimmed;
+}
+
 export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
   botConfig,
   memberMode = false,
@@ -247,6 +258,7 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
 
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const [result, setResult] = useState<FlightComparisonResult | null>(null);
   const [alertTargetPrice, setAlertTargetPrice] = useState<string>('');
   const [creatingAlert, setCreatingAlert] = useState<boolean>(false);
@@ -301,15 +313,43 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
     forceRefresh?: boolean;
   }) => {
     const s = params?.nextScope ?? scope;
-    const orig = params?.nextOrigin ?? originIata;
-    const dest = params?.nextDest ?? destIata;
+    const orig = String(params?.nextOrigin ?? originIata).trim().toUpperCase();
+    const dest = String(params?.nextDest ?? destIata).trim().toUpperCase();
     const hub = params?.nextConnectionHub ?? connectionHubIata;
     const tType = params?.nextTripType ?? tripType;
     const avoid = params?.nextAvoidThirdParty ?? avoidThirdParty;
     const forceRefresh = params?.forceRefresh === true;
 
+    const isoDep = normalizeIsoDateInput(tType === 'returnonly' ? returnDate : departureDate);
+    const isoRet =
+      tType === 'roundtrip' || tType === 'returnonly'
+        ? normalizeIsoDateInput(returnDate)
+        : undefined;
+
+    if (!/^[A-Z]{3}$/.test(orig) || !/^[A-Z]{3}$/.test(dest)) {
+      setError('Selecione aeroportos válidos de origem e destino (sigla IATA de 3 letras).');
+      setErrorCode('INVALID_IATA');
+      setResult(null);
+      return;
+    }
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDep)) {
+      setError('Informe uma data de ida válida (YYYY-MM-DD ou DD/MM/AAAA).');
+      setErrorCode('INVALID_DEPARTURE_DATE');
+      setResult(null);
+      return;
+    }
+
+    if (tType === 'roundtrip' && (!isoRet || !/^\d{4}-\d{2}-\d{2}$/.test(isoRet))) {
+      setError('Informe uma data de volta válida (YYYY-MM-DD ou DD/MM/AAAA).');
+      setErrorCode('INVALID_RETURN_DATE');
+      setResult(null);
+      return;
+    }
+
     setLoading(true);
     setError(null);
+    setErrorCode(null);
     setAlertSavedMsg(null);
     setAirlineFilter('all');
     setTicketModeFilter('all');
@@ -322,8 +362,8 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
           originIata: orig,
           destinationIata: dest,
           connectionHubIata: s === 'international' ? hub : undefined,
-          departureDate: tType === 'returnonly' ? returnDate : departureDate,
-          returnDate: tType === 'roundtrip' || tType === 'returnonly' ? returnDate : undefined,
+          departureDate: isoDep,
+          returnDate: isoRet,
           tripType: tType,
           passengers,
           cabinClass,
@@ -331,9 +371,17 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
           forceRefresh,
         }),
       });
-      const data = await resp.json();
+      const data = (await resp.json().catch(() => ({}))) as Partial<FlightComparisonResult> & {
+        error?: string;
+        errorCode?: string;
+      };
       if (!resp.ok) {
-        setError((data as {error?: string}).error || 'Não foi possível comparar os voos.');
+        setResult(null);
+        setError(
+          data.error ||
+            `Falha ao consultar tarifas ao vivo (HTTP ${resp.status}). Tente novamente em instantes.`,
+        );
+        setErrorCode(data.errorCode || `HTTP_${resp.status}`);
         return;
       }
       const typed = data as FlightComparisonResult;
@@ -341,8 +389,12 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
       setAlertTargetPrice(
         typed.lowestPrice > 0 ? String(Math.round(typed.lowestPrice * 0.95)) : '',
       );
-    } catch {
-      setError('Erro de comunicação ao buscar tarifas aéreas ao vivo.');
+    } catch (err) {
+      setResult(null);
+      setError(
+        `Erro de comunicação ao buscar tarifas aéreas ao vivo${err instanceof Error && err.message ? ` (${err.message})` : ''}.`,
+      );
+      setErrorCode('NETWORK_ERROR');
     } finally {
       setLoading(false);
     }
@@ -970,7 +1022,30 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
         </div>
 
         {error && (
-          <p className="text-xs font-medium text-red-600 dark:text-red-400">{error}</p>
+          <div
+            role="alert"
+            className="rounded-xl border border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-500/10 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <p className="text-xs font-semibold text-red-800 dark:text-red-300">
+                  Erro ao consultar tarifas ao vivo
+                  {errorCode ? ` (${errorCode})` : ''}
+                </p>
+                <p className="text-xs text-red-700 dark:text-red-200 leading-relaxed">{error}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void runSearch({forceRefresh: true})}
+              className="min-h-[34px] px-3.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 transition-colors"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>Tentar novamente</span>
+            </button>
+          </div>
         )}
       </section>
 
@@ -1220,22 +1295,55 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
           <div className="rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 divide-y divide-zinc-100 dark:divide-zinc-800 overflow-hidden">
             {displayedOffers.length === 0 ? (
               <div className="p-10 text-center space-y-3">
-                <p className="text-sm text-zinc-600 dark:text-zinc-300">
+                <p className="text-sm font-medium text-zinc-700 dark:text-zinc-200">
                   {result.offers.length === 0
-                    ? `Nenhum voo publicado encontrado para ${result.origin.iata} → ${result.destination.iata} nessas datas.`
-                    : 'Nenhum voo encontrado com os filtros selecionados. Desmarque "Somente voos diretos" ou selecione todas as companhias.'}
+                    ? result.filteredOutByThirdPartyCount && result.filteredOutByThirdPartyCount > 0 && avoidThirdParty
+                      ? `Existem ${result.filteredOutByThirdPartyCount} voos disponíveis para ${result.origin.iata} → ${result.destination.iata}, mas foram ocultados pelo filtro "Evitar sites de terceiros".`
+                      : result.providerWarning ||
+                        `Nenhum voo publicado encontrado para ${result.origin.iata} → ${result.destination.iata} nessas datas exatas.`
+                    : `Existem ${result.offers.length} voos disponíveis para ${result.origin.iata} → ${result.destination.iata}, mas nenhum corresponde aos filtros atuais.`}
                 </p>
-                {result.offers.length === 0 && result.googleFlightsAllUrl && (
-                  <a
-                    href={result.googleFlightsAllUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="min-h-[38px] px-4 rounded-xl bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 text-xs font-semibold inline-flex items-center gap-1.5"
-                  >
-                    <span>Ver datas próximas no Google Voos</span>
-                    <ExternalLink className="w-3.5 h-3.5" />
-                  </a>
-                )}
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  {result.offers.length === 0 &&
+                    result.filteredOutByThirdPartyCount &&
+                    result.filteredOutByThirdPartyCount > 0 &&
+                    avoidThirdParty && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAvoidThirdParty(false);
+                          void runSearch({nextAvoidThirdParty: false});
+                        }}
+                        className="min-h-[38px] px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <span>Desmarcar "Evitar sites de terceiros" e ver voos</span>
+                      </button>
+                    )}
+                  {result.offers.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDirectOnly(false);
+                        setAirlineFilter('all');
+                        setTicketModeFilter('all');
+                      }}
+                      className="min-h-[38px] px-4 rounded-xl bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <span>Limpar filtros ({result.offers.length} voos disponíveis)</span>
+                    </button>
+                  )}
+                  {result.offers.length === 0 && result.googleFlightsAllUrl && (
+                    <a
+                      href={result.googleFlightsAllUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="min-h-[38px] px-4 rounded-xl bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <span>Ver datas próximas no Google Voos</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  )}
+                </div>
               </div>
             ) : (
               displayedOffers.map((offer, idx) => {

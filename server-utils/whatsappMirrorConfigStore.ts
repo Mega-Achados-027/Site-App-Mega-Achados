@@ -26,6 +26,7 @@ export const DEFAULT_MIRROR_SOURCE_GROUP_NAMES = [
 export interface PersistentWhatsappMirrorConfig {
   targetGroupJid: string;
   targetGroupName: string;
+  whatsappTemplate?: string;
   groupMirror: WhatsappGroupMirrorConfig;
   channelMirror: WhatsappChannelMirrorConfig;
   updatedAt?: string;
@@ -117,11 +118,13 @@ export const DEFAULT_CONFIG: PersistentWhatsappMirrorConfig = {
 };
 
 export function buildDefaultPersistentMirrorConfig(): PersistentWhatsappMirrorConfig {
+  const envTemplate = String(process.env.WHATSAPP_MESSAGE_TEMPLATE || '').replace(/\\n/g, '\n').trim();
   return {
     targetGroupJid: String(process.env.WHATSAPP_TARGET_GROUP_JID || '').trim().slice(0, 120),
     targetGroupName:
       String(process.env.WHATSAPP_TARGET_GROUP_NAME || '').trim().slice(0, 120) ||
       DEFAULT_MIRROR_TARGET_GROUP_NAME,
+    ...(envTemplate ? {whatsappTemplate: envTemplate.slice(0, 4000)} : {}),
     groupMirror: buildDefaultGroupMirrorConfig(),
     channelMirror: buildDefaultChannelMirrorConfig(),
   };
@@ -364,9 +367,15 @@ function sanitizePersistentMirrorPayload(
       }
     : defaultCfg.channelMirror;
 
+  const rawTemplate =
+    typeof obj.whatsappTemplate === 'string' && obj.whatsappTemplate.trim()
+      ? obj.whatsappTemplate.slice(0, 4000)
+      : undefined;
+
   return {
     targetGroupJid,
     targetGroupName,
+    ...(rawTemplate ? {whatsappTemplate: rawTemplate} : {}),
     groupMirror,
     channelMirror,
     updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : undefined,
@@ -428,11 +437,16 @@ export function saveMirrorConfigToDisk(
     if (!fs.existsSync(parentDir)) {
       fs.mkdirSync(parentDir, {recursive: true});
     }
+    const cleanTemplate =
+      typeof config.whatsappTemplate === 'string' && config.whatsappTemplate.trim()
+        ? config.whatsappTemplate.slice(0, 4000)
+        : undefined;
     const payload: PersistentWhatsappMirrorConfig = {
       targetGroupJid: String(config.targetGroupJid || '').trim().slice(0, 120),
       targetGroupName:
         String(config.targetGroupName || '').trim().slice(0, 120) ||
         DEFAULT_MIRROR_TARGET_GROUP_NAME,
+      ...(cleanTemplate ? {whatsappTemplate: cleanTemplate} : {}),
       groupMirror: {
         ...config.groupMirror,
         sourceGroups: sanitizeGroupMirrorSources(
@@ -467,6 +481,7 @@ export function resolveInitialMirrorConfig(
   existingDbValues?: {
     targetGroupJid?: string;
     targetGroupName?: string;
+    whatsappTemplate?: string;
     groupMirror?: Partial<WhatsappGroupMirrorConfig> | null;
     channelMirror?: Partial<WhatsappChannelMirrorConfig> | null;
   },
@@ -476,29 +491,40 @@ export function resolveInitialMirrorConfig(
 } {
   const envTargetJid = String(process.env.WHATSAPP_TARGET_GROUP_JID || '').trim().slice(0, 120);
   const envTargetName = String(process.env.WHATSAPP_TARGET_GROUP_NAME || '').trim().slice(0, 120);
+  const envTemplate = String(process.env.WHATSAPP_MESSAGE_TEMPLATE || '')
+    .replace(/\\n/g, '\n')
+    .trim()
+    .slice(0, 4000);
 
   const fromDisk = loadMirrorConfigFromDisk(dataDir);
   if (fromDisk && !isLegacyEmptyMirrorConfig(fromDisk.groupMirror, fromDisk.channelMirror)) {
+    const resolvedTemplate =
+      fromDisk.whatsappTemplate || existingDbValues?.whatsappTemplate?.trim() || envTemplate || undefined;
     return {
       source: 'disk_file',
       config: {
         ...fromDisk,
         targetGroupJid: fromDisk.targetGroupJid || envTargetJid,
         targetGroupName: fromDisk.targetGroupName || envTargetName || DEFAULT_MIRROR_TARGET_GROUP_NAME,
+        ...(resolvedTemplate ? {whatsappTemplate: resolvedTemplate} : {}),
       },
     };
   }
 
   const fromEnv = parseMirrorConfigFromEnv();
   if (fromEnv) {
-    saveMirrorConfigToDisk(dataDir, fromEnv);
+    const mergedEnv: PersistentWhatsappMirrorConfig = {
+      ...fromEnv,
+      targetGroupJid: fromEnv.targetGroupJid || envTargetJid,
+      targetGroupName: fromEnv.targetGroupName || envTargetName || DEFAULT_MIRROR_TARGET_GROUP_NAME,
+      ...(fromEnv.whatsappTemplate || envTemplate
+        ? {whatsappTemplate: fromEnv.whatsappTemplate || envTemplate}
+        : {}),
+    };
+    saveMirrorConfigToDisk(dataDir, mergedEnv);
     return {
       source: 'env_var',
-      config: {
-        ...fromEnv,
-        targetGroupJid: fromEnv.targetGroupJid || envTargetJid,
-        targetGroupName: fromEnv.targetGroupName || envTargetName || DEFAULT_MIRROR_TARGET_GROUP_NAME,
-      },
+      config: mergedEnv,
     };
   }
 
@@ -514,6 +540,7 @@ export function resolveInitialMirrorConfig(
           existingDbValues.targetGroupName !== 'Grupo VIP Mega Achados 027'
             ? existingDbValues.targetGroupName
             : envTargetName || DEFAULT_MIRROR_TARGET_GROUP_NAME,
+        whatsappTemplate: existingDbValues.whatsappTemplate || envTemplate || undefined,
         groupMirror: existingDbValues.groupMirror,
         channelMirror: existingDbValues.channelMirror,
       },
@@ -536,6 +563,9 @@ export function resolveInitialMirrorConfig(
     !envTargetName
   ) {
     fallback.targetGroupName = existingDbValues.targetGroupName.trim().slice(0, 120);
+  }
+  if (existingDbValues?.whatsappTemplate?.trim() && !fallback.whatsappTemplate) {
+    fallback.whatsappTemplate = existingDbValues.whatsappTemplate.slice(0, 4000);
   }
   saveMirrorConfigToDisk(dataDir, fallback);
   return {source: 'default_fallback', config: fallback};

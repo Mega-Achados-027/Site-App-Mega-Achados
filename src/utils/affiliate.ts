@@ -492,6 +492,148 @@ export const DEFAULT_WHATSAPP_TEMPLATE = [
   'https://megaachados027.onrender.com/',
 ].join('\n');
 
+const WHATSAPP_TEMPLATE_PLACEHOLDER_RE =
+  /\{(loja|produto|preco_anterior|preco|desconto|pagamento|cupom|link|grupo)\}/i;
+
+/**
+ * Extracts the footer block from the end of the configured WhatsApp message template
+ * (everything after the last line containing a deal placeholder such as {link}),
+ * so Group/Channel Mirror footers stay automatically synchronized with "Modelo da Mensagem WhatsApp".
+ */
+export function extractFooterFromWhatsAppTemplate(
+  template?: string | null,
+  groupName?: string | null,
+): string {
+  const source =
+    typeof template === 'string' && template.trim() ? template : DEFAULT_WHATSAPP_TEMPLATE;
+  const lines = source.split(/\r?\n/);
+
+  let lastPlaceholderIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (WHATSAPP_TEMPLATE_PLACEHOLDER_RE.test(lines[i])) {
+      lastPlaceholderIdx = i;
+    }
+  }
+
+  let footerLines: string[];
+  if (lastPlaceholderIdx >= 0) {
+    footerLines = lines.slice(lastPlaceholderIdx + 1);
+  } else {
+    // Fallback if a custom template contains no placeholders at all: look for a visual divider line
+    const dividerIdx = lines.findIndex((l) => /^[━─═\-_]{4,}\s*$/.test(l.trim()));
+    if (dividerIdx >= 0) {
+      footerLines = lines.slice(dividerIdx);
+    } else {
+      return '';
+    }
+  }
+
+  const groupText = (groupName || 'Mega Achados 027').trim();
+  const joined = footerLines
+    .map((line) => line.replace(/\{grupo\}/gi, groupText))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  return joined;
+}
+
+export const DEFAULT_MIRROR_FOOTER = extractFooterFromWhatsAppTemplate(DEFAULT_WHATSAPP_TEMPLATE);
+
+function parseBrlCurrencyAmount(raw: string): number | null {
+  const cleaned = String(raw || '').replace(/[^\d.,]/g, '').trim();
+  if (!cleaned) return null;
+  let normalized = cleaned;
+  if (cleaned.includes(',') && cleaned.includes('.')) {
+    normalized = cleaned.replace(/\./g, '').replace(',', '.');
+  } else if (cleaned.includes(',')) {
+    normalized = cleaned.replace(',', '.');
+  }
+  const num = Number(normalized);
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+/**
+ * Validates that an installment text (e.g. "10x sem juros de R$ 5,29" or "em até 3x de R$ 20,98 sem juros")
+ * is mathematically coherent with the current product price within a few cents of rounding tolerance.
+ * If incoherent (e.g. "10x sem juros de R$ 8,82" for a R$ 52,90 item), returns an empty string
+ * so the message template automatically hides the {pagamento} line.
+ */
+export function sanitizeCoherentInstallments(
+  rawInstallments: string | null | undefined,
+  price: number,
+): string {
+  const cleaned = String(rawInstallments || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  if (!Number.isFinite(price) || price <= 0) return '';
+
+  const matchWithAmount = cleaned.match(
+    /(\d{1,2})\s*x(?:\s+sem\s+juros|\s+no\s+cart[ãa]o)?\s+(?:de\s+)?R\$\s*([0-9.]+,[0-9]{2}|[0-9]+(?:\.[0-9]{2})?)/i,
+  );
+  if (matchWithAmount) {
+    const count = Number.parseInt(matchWithAmount[1], 10);
+    const installmentVal = parseBrlCurrencyAmount(matchWithAmount[2]);
+    if (!Number.isFinite(count) || count < 1 || count > 24 || installmentVal === null) {
+      return '';
+    }
+    const total = count * installmentVal;
+    // Allow only a few cents of rounding drift (e.g. R$ 0.01-0.02 per installment, min R$ 0.15)
+    const maxTolerance = Math.max(0.15, count * 0.02);
+    if (Math.abs(total - price) > maxTolerance) {
+      return '';
+    }
+    return cleaned;
+  }
+
+  // Reject installment strings with a currency value that failed the structured regex above
+  if (/\d+\s*x/i.test(cleaned) && /R\$/i.test(cleaned)) {
+    return '';
+  }
+
+  // Allow non-installment payment labels (e.g. "À vista no Pix ou Cartão") or bare labels without misleading math
+  if (/\d+\s*x/i.test(cleaned) && price < 20) {
+    return '';
+  }
+
+  return cleaned;
+}
+
+/**
+ * Safely computes a mathematically coherent installment string from a store's installmentsInfo label
+ * (e.g. "10x sem juros", "6x sem juros", "12x sem juros") by using the EXACT installment count
+ * declared in the label instead of a hardcoded divisor.
+ */
+export function buildSafeStoreInstallments(
+  storeInstallmentsInfo: string | null | undefined,
+  price: number,
+): string {
+  if (!Number.isFinite(price) || price < 20) return '';
+  const info = String(storeInstallmentsInfo || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!info) return '';
+
+  const countMatch = info.match(/(\d{1,2})\s*x/i);
+  if (!countMatch) {
+    return sanitizeCoherentInstallments(info, price);
+  }
+
+  const count = Number.parseInt(countMatch[1], 10);
+  if (!Number.isFinite(count) || count < 2 || count > 24) {
+    return '';
+  }
+
+  const perInstallment = Math.round((price / count) * 100) / 100;
+  if (perInstallment < 5) {
+    return '';
+  }
+
+  const candidate = `${info} de R$ ${perInstallment.toFixed(2).replace('.', ',')}`;
+  return sanitizeCoherentInstallments(candidate, price);
+}
+
 /**
  * Formats a WhatsApp promotional alert message using the user's template and affiliate URL.
  * Supports optional fields ({pagamento}, {cupom}, {preco_anterior}) with clean conditional line removal.
@@ -520,13 +662,13 @@ export function formatWhatsAppPromoMessage(params: {
   const newPriceNum = Number.isFinite(params.newPrice) ? params.newPrice : 0;
   const hasPreviousPrice = Number.isFinite(oldPriceNum) && oldPriceNum > 0 && oldPriceNum > newPriceNum;
   const computedDiscount =
-    typeof params.discountPercent === 'number' && params.discountPercent > 0
-      ? Math.round(params.discountPercent)
-      : hasPreviousPrice
-        ? Math.max(1, Math.round(((oldPriceNum - newPriceNum) / oldPriceNum) * 100))
-        : 0;
+    hasPreviousPrice
+      ? typeof params.discountPercent === 'number' && params.discountPercent > 0
+        ? Math.round(params.discountPercent)
+        : Math.max(1, Math.round(((oldPriceNum - newPriceNum) / oldPriceNum) * 100))
+      : 0;
 
-  const paymentText = (params.payment || '').trim();
+  const paymentText = sanitizeCoherentInstallments(params.payment, newPriceNum);
   const couponText = (params.coupon || '').trim();
   const groupText = (params.groupName || 'Mega Achados 027').trim();
   const formattedPrice = fmtBRL(newPriceNum);
@@ -537,7 +679,7 @@ export function formatWhatsAppPromoMessage(params: {
   for (const originalLine of rawTemplate.split(/\r?\n/)) {
     let line = originalLine;
 
-    // Rule 1: Only show payment line if payment/installments info exists
+    // Rule 1: Only show payment line if coherent payment/installments info exists
     if (line.includes('{pagamento}') && !paymentText) {
       continue;
     }
