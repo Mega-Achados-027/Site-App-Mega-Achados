@@ -36,7 +36,10 @@ import {MessagePerformanceMonitor} from './MessagePerformanceMonitor.tsx';
 import {WhatsAppConnectionHealthMonitor} from './WhatsAppConnectionHealthMonitor.tsx';
 import {WhatsAppWebhookTutorialPanel} from './WhatsAppWebhookTutorialPanel.tsx';
 import {useAuth} from '../contexts/AuthContext.tsx';
-import {saveWhatsappMirrorToCloud} from '../utils/cloudSessionVault.ts';
+import {
+  saveBotIntegrationToCloud,
+  saveWhatsappMirrorToCloud,
+} from '../utils/cloudSessionVault.ts';
 
 export interface WhatsAppTestDispatchResult {
   ok: boolean;
@@ -159,6 +162,7 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   const [phone, setPhone] = useState(botConfig.whatsappPhone);
   const [groupName, setGroupName] = useState(botConfig.whatsappGroupName);
   const [webhookUrl, setWebhookUrl] = useState(botConfig.whatsappWebhookUrl);
+  const [waFieldsDirty, setWaFieldsDirty] = useState(false);
   const [template, setTemplate] = useState(botConfig.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE);
   const [templateDirty, setTemplateDirty] = useState(false);
   const [templateValidationError, setTemplateValidationError] = useState<string | null>(null);
@@ -233,6 +237,23 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
     botConfig.telegramGroupEnabled,
     botConfig.telegramChatId,
     botConfig.telegramGroupName,
+  ]);
+
+  useEffect(() => {
+    if (!waFieldsDirty) {
+      setPhone(botConfig.whatsappPhone || '');
+      setGroupName(botConfig.whatsappGroupName || '');
+      setWebhookUrl(botConfig.whatsappWebhookUrl || '');
+      setScanInterval(String(botConfig.scanIntervalSec || 20));
+      setAutoDispatchWA(botConfig.autoDispatchWhatsApp !== false);
+    }
+  }, [
+    botConfig.whatsappPhone,
+    botConfig.whatsappGroupName,
+    botConfig.whatsappWebhookUrl,
+    botConfig.scanIntervalSec,
+    botConfig.autoDispatchWhatsApp,
+    waFieldsDirty,
   ]);
 
   useEffect(() => {
@@ -451,11 +472,17 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
         scanIntervalSec: Number(scanInterval) || 20,
         autoDispatchWhatsApp: autoDispatchWA,
       });
+      setWaFieldsDirty(false);
       setTemplateDirty(false);
       setTemplateValidationError(null);
+      if (isAdmin) {
+        void getAdminAuthHeaders()
+          .then((headers) => saveBotIntegrationToCloud(headers))
+          .catch(() => {});
+      }
       setWaSaveFeedback({
         ok: true,
-        text: 'Modelo salvo no servidor! Novas ofertas, fila pendente e o rodapé dos espelhos foram atualizados.',
+        text: 'Configurações e modelo salvos no servidor e sincronizados na nuvem! Novas ofertas, fila pendente e o rodapé dos espelhos foram atualizados.',
       });
     } catch (err) {
       const errMsg =
@@ -480,7 +507,7 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
     setTestingWA(true);
     setWaTestFeedback(null);
     try {
-      if (templateDirty || template !== savedServerTemplate) {
+      if (templateDirty || waFieldsDirty || template !== savedServerTemplate) {
         await onUpdateBotConfig({
           whatsappPhone: phone.trim(),
           whatsappGroupName: groupName.trim(),
@@ -489,8 +516,14 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
           scanIntervalSec: Number(scanInterval) || 20,
           autoDispatchWhatsApp: autoDispatchWA,
         });
+        setWaFieldsDirty(false);
         setTemplateDirty(false);
         setTemplateValidationError(null);
+        if (isAdmin) {
+          void getAdminAuthHeaders()
+            .then((headers) => saveBotIntegrationToCloud(headers))
+            .catch(() => {});
+        }
       }
       const result = await onTestWhatsApp();
       if (result) {
@@ -645,12 +678,18 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
         botScheduleEnd: scheduleEnd || '22:00',
         botScheduleDays: scheduleDays.length > 0 ? scheduleDays : [0, 1, 2, 3, 4, 5, 6],
       });
+      setWaFieldsDirty(false);
       setTemplateDirty(false);
       setTemplateValidationError(null);
+      if (isAdmin) {
+        void getAdminAuthHeaders()
+          .then((headers) => saveBotIntegrationToCloud(headers))
+          .catch(() => {});
+      }
       setSavedBanner(true);
       setWaSaveFeedback({
         ok: true,
-        text: 'Configurações e Modelo da Mensagem salvos no servidor!',
+        text: 'Configurações e Modelo da Mensagem salvos no servidor e na nuvem!',
       });
       window.setTimeout(() => setSavedBanner(false), 2400);
     } catch (err) {
@@ -800,11 +839,14 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
       setTgChatId(cleanedChatId);
       setTgGroupName(cleanedGroupName);
       setTgBotTokenInput('');
+      if (isAdmin) {
+        void saveBotIntegrationToCloud(headers).catch(() => {});
+      }
       setTgGroupFeedback({
         ok: true,
         text: clearToken
-          ? 'Token do bot do Telegram removido com segurança.'
-          : 'Configuração do grupo/canal do Telegram salva com sucesso!',
+          ? 'Token do bot do Telegram removido com segurança e sincronizado na nuvem.'
+          : 'Configuração do grupo/canal do Telegram salva no servidor e sincronizada na nuvem!',
       });
     } catch (err) {
       setTgGroupFeedback({
@@ -1092,6 +1134,7 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
         }}
         onSelectGroup={async (picked) => {
           setGroupName(picked.subject);
+          setWaFieldsDirty(false);
           await onUpdateBotConfig({
             whatsappGroupName: picked.subject,
             whatsappGroupJid: picked.id,
@@ -1099,7 +1142,12 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
           });
           if (isAdmin) {
             void getAdminAuthHeaders()
-              .then((headers) => saveWhatsappMirrorToCloud(headers))
+              .then(async (headers) => {
+                await Promise.all([
+                  saveWhatsappMirrorToCloud(headers),
+                  saveBotIntegrationToCloud(headers),
+                ]);
+              })
               .catch(() => {});
           }
         }}
@@ -1110,7 +1158,10 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
         currentGroupJid={botConfig.whatsappGroupJid || ''}
         currentGroupName={groupName || botConfig.whatsappGroupName}
         defaultOpen={false}
-        onApplyWebhook={(url) => setWebhookUrl(url)}
+        onApplyWebhook={(url) => {
+          setWebhookUrl(url);
+          setWaFieldsDirty(true);
+        }}
       />
 
       <form
@@ -1211,8 +1262,11 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                 data-bwignore="true"
                 data-form-type="other"
                 value={phone}
-                onChange={(e) => setPhone(e.target.value)}
-                placeholder="+55 27 99999-9999"
+                onChange={(e) => {
+                  setPhone(e.target.value);
+                  setWaFieldsDirty(true);
+                }}
+                placeholder="+55 27 99842-7710"
                 className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-sm font-mono text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
               />
             </div>
@@ -1229,8 +1283,11 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                 data-bwignore="true"
                 data-form-type="other"
                 value={groupName}
-                onChange={(e) => setGroupName(e.target.value)}
-                placeholder="Ex: Grupo VIP Mega Achados 027"
+                onChange={(e) => {
+                  setGroupName(e.target.value);
+                  setWaFieldsDirty(true);
+                }}
+                placeholder="Mega Achados 📢"
                 className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-sm text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
               />
             </div>
@@ -1250,7 +1307,10 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                 data-bwignore="true"
                 data-form-type="other"
                 value={webhookUrl}
-                onChange={(e) => setWebhookUrl(e.target.value)}
+                onChange={(e) => {
+                  setWebhookUrl(e.target.value);
+                  setWaFieldsDirty(true);
+                }}
                 placeholder="https://api.seusistema.com/whatsapp/send"
                 className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs font-mono text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
               />
@@ -1264,7 +1324,10 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                 autoComplete="off"
                 data-lpignore="true"
                 value={scanInterval}
-                onChange={(e) => setScanInterval(e.target.value)}
+                onChange={(e) => {
+                  setScanInterval(e.target.value);
+                  setWaFieldsDirty(true);
+                }}
                 className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-sm text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
               >
                 <option value="10">A cada 10 seg</option>
@@ -1452,7 +1515,10 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
             <input
               type="checkbox"
               checked={autoDispatchWA}
-              onChange={(e) => setAutoDispatchWA(e.target.checked)}
+              onChange={(e) => {
+                setAutoDispatchWA(e.target.checked);
+                setWaFieldsDirty(true);
+              }}
               className="rounded border-zinc-300 text-red-600 focus:ring-red-600"
             />
             <span>Enfileirar e disparar automaticamente quando um produto atingir a faixa de preço alvo</span>

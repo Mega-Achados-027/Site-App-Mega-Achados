@@ -477,7 +477,11 @@ export function extractAffiliateInfoFromUrl(inputUrl: string): DetectedAffiliate
   }
 }
 
-export const DEFAULT_WHATSAPP_TEMPLATE = [
+export const DEFAULT_WHATSAPP_PHONE = '+55 27 99842-7710';
+export const DEFAULT_WHATSAPP_GROUP_NAME = 'Mega Achados 📢';
+export const DEFAULT_WHATSAPP_SCAN_INTERVAL_SEC = 20;
+
+export const LEGACY_RENDER_DEFAULT_WHATSAPP_TEMPLATE = [
   '[{loja}] {produto}',
   '',
   '🔥 De ~{preco_anterior}~ por *{preco}* ({desconto} OFF)',
@@ -490,6 +494,21 @@ export const DEFAULT_WHATSAPP_TEMPLATE = [
   '',
   '🚨 Receba as melhores ofertas e cupons de desconto no Mega Achados 027 👇',
   'https://megaachados027.onrender.com/',
+].join('\n');
+
+export const DEFAULT_WHATSAPP_TEMPLATE = [
+  '[{loja}] {produto}',
+  '',
+  '🔥 De ~{preco_anterior}~ por *{preco}* ({desconto} OFF)',
+  '💳 {pagamento}',
+  '🎟️ Cupom: {cupom}',
+  '',
+  '👉 Conferir oferta: {link}',
+  '',
+  '________________',
+  '',
+  '🚨 Receba as melhores ofertas e cupons de desconto no Mega Achados 027 👇',
+  'https://megaachados027.com.br/',
 ].join('\n');
 
 const WHATSAPP_TEMPLATE_PLACEHOLDER_RE =

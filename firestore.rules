@@ -375,6 +375,65 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidBotIntegrationVault(data) {
+      return data.keys().hasAll([
+          'whatsappPhone',
+          'whatsappGroupName',
+          'whatsappWebhookUrl',
+          'scanIntervalSec',
+          'whatsappTemplate',
+          'autoDispatchWhatsApp',
+          'telegramGroupEnabled',
+          'telegramBotToken',
+          'telegramChatId',
+          'telegramGroupName',
+          'revision',
+          'updatedByUid',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'whatsappPhone',
+          'whatsappGroupName',
+          'whatsappWebhookUrl',
+          'scanIntervalSec',
+          'whatsappTemplate',
+          'autoDispatchWhatsApp',
+          'telegramGroupEnabled',
+          'telegramBotToken',
+          'telegramChatId',
+          'telegramGroupName',
+          'revision',
+          'updatedByUid',
+          'updatedAt'
+        ])
+        && data.whatsappPhone is string
+        && data.whatsappPhone.size() <= 40
+        && data.whatsappGroupName is string
+        && data.whatsappGroupName.size() <= 120
+        && data.whatsappWebhookUrl is string
+        && data.whatsappWebhookUrl.size() <= 500
+        && data.scanIntervalSec is number
+        && data.scanIntervalSec >= 8
+        && data.scanIntervalSec <= 300
+        && data.whatsappTemplate is string
+        && data.whatsappTemplate.size() >= 21
+        && data.whatsappTemplate.size() <= 4000
+        && data.autoDispatchWhatsApp is bool
+        && data.telegramGroupEnabled is bool
+        && data.telegramBotToken is string
+        && data.telegramBotToken.size() <= 200
+        && data.telegramChatId is string
+        && data.telegramChatId.size() <= 120
+        && data.telegramGroupName is string
+        && data.telegramGroupName.size() <= 120
+        && data.revision is number
+        && data.revision >= 0
+        && data.revision <= 1000000000
+        && data.updatedByUid == request.auth.uid
+        && isValidId(data.updatedByUid)
+        && data.updatedAt is timestamp;
+    }
+
     // --- Collection: /admins/{uid} ---
     match /admins/{uid} {
       allow get: if isSignedIn() && isValidId(uid) && (isOwner(uid) || isAdmin());
@@ -614,6 +673,38 @@ service cloud.firestore {
           'channelMirror',
           'targetGroupJid',
           'targetGroupName',
+          'revision',
+          'updatedByUid',
+          'updatedAt'
+        ]);
+      allow delete: if isVerified() && docId == 'primary' && isAdmin();
+    }
+
+    // --- Collection: /botIntegrationVault/{docId} (Strictly Admin-only cloud persistence for WhatsApp Exclusive & Telegram settings) ---
+    match /botIntegrationVault/{docId} {
+      allow get: if isVerified() && docId == 'primary' && isAdmin();
+      allow list: if false;
+      allow create: if isVerified()
+        && docId == 'primary'
+        && isValidBotIntegrationVault(incoming())
+        && incoming().updatedAt == request.time
+        && isAdmin();
+      allow update: if isVerified()
+        && docId == 'primary'
+        && isValidBotIntegrationVault(incoming())
+        && incoming().updatedAt == request.time
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'whatsappPhone',
+          'whatsappGroupName',
+          'whatsappWebhookUrl',
+          'scanIntervalSec',
+          'whatsappTemplate',
+          'autoDispatchWhatsApp',
+          'telegramGroupEnabled',
+          'telegramBotToken',
+          'telegramChatId',
+          'telegramGroupName',
           'revision',
           'updatedByUid',
           'updatedAt'

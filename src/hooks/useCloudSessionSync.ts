@@ -6,14 +6,20 @@ import type {
   WhatsappGroupMirrorConfig,
 } from '../types.ts';
 import {
+  type CloudBotIntegrationSnapshot,
+  computeBotIntegrationSignature,
   computeMirrorConfigSignature,
   countResolvedMirrorJids,
+  isBotIntegrationDefault,
   isMirrorConfigDefault,
+  readBotIntegrationFromCloud,
   readWhatsappMirrorFromCloud,
   readWhatsappSessionFromCloud,
+  restoreBotIntegrationFromCloud,
   restoreMlSessionFromCloud,
   restoreWhatsappMirrorFromCloud,
   restoreWhatsappSessionFromCloud,
+  saveBotIntegrationToCloud,
   saveMlSessionToCloud,
   saveWhatsappMirrorToCloud,
   saveWhatsappSessionToCloud,
@@ -36,6 +42,8 @@ export function useCloudSessionSync() {
   const syncedMirrorBootIdRef = useRef<string | null>(null);
   const restoredGroupJidBootIdRef = useRef<string | null>(null);
   const lastMirrorSignatureRef = useRef<string | null>(null);
+  const syncedIntegrationBootIdRef = useRef<string | null>(null);
+  const lastIntegrationSignatureRef = useRef<string | null>(null);
   const lastBootIdRef = useRef<string>('default-boot');
   const syncInFlightRef = useRef(false);
   const lastSyncStartRef = useRef(0);
@@ -52,6 +60,8 @@ export function useCloudSessionSync() {
       syncedMirrorBootIdRef.current = null;
       restoredGroupJidBootIdRef.current = null;
       lastMirrorSignatureRef.current = null;
+      syncedIntegrationBootIdRef.current = null;
+      lastIntegrationSignatureRef.current = null;
       return;
     }
 
@@ -65,7 +75,19 @@ export function useCloudSessionSync() {
       syncedMirrorBootIdRef.current = lastBootIdRef.current;
     };
 
+    const handleIntegrationSyncedEvent = (event: Event) => {
+      const detail = (event as CustomEvent<{signature?: string}>).detail;
+      if (detail?.signature) {
+        lastIntegrationSignatureRef.current = detail.signature;
+      }
+      syncedIntegrationBootIdRef.current = lastBootIdRef.current;
+    };
+
     window.addEventListener('megaachados:mirror-cloud-synced', handleMirrorSyncedEvent);
+    window.addEventListener(
+      'megaachados:bot-integration-cloud-synced',
+      handleIntegrationSyncedEvent,
+    );
 
     const runSync = async (forceCheck = false) => {
       if (cancelled || syncInFlightRef.current) return;
@@ -375,6 +397,82 @@ export function useCloudSessionSync() {
             // Non-fatal mirror sync check — next tick or boot will retry
           }
         }
+
+        // 4. WhatsApp Exclusive & Telegram Integration Configs (once per serverBootId)
+        if (!cancelled && syncedIntegrationBootIdRef.current !== currentBootId) {
+          try {
+            const integrationRes = await fetch('/api/admin/bot-integration/cloud-state', {
+              headers,
+            });
+            if (integrationRes.ok && !cancelled) {
+              const serverData = (await integrationRes.json()) as {
+                ok?: boolean;
+                serverBootId?: string;
+                integrationUpdatedOnServer?: boolean;
+                integration?: CloudBotIntegrationSnapshot;
+              };
+              const effectiveBootId = serverData.serverBootId || currentBootId;
+              lastBootIdRef.current = effectiveBootId;
+
+              if (serverData.integration) {
+                const serverSnap = serverData.integration;
+                const serverIsDefault = isBotIntegrationDefault(serverSnap);
+                const serverSig = computeBotIntegrationSignature(serverSnap);
+                const cloudRecord = await readBotIntegrationFromCloud();
+
+                if (!cancelled) {
+                  if (cloudRecord) {
+                    const cloudIsDefault = isBotIntegrationDefault(cloudRecord);
+                    const cloudSig = computeBotIntegrationSignature(cloudRecord);
+                    const serverMissingTelegram =
+                      !serverSnap.telegramBotToken && Boolean(cloudRecord.telegramBotToken);
+                    const serverMissingTelegramChat =
+                      !serverSnap.telegramChatId && Boolean(cloudRecord.telegramChatId);
+
+                    if (
+                      !serverData.integrationUpdatedOnServer &&
+                      ((serverIsDefault && !cloudIsDefault) ||
+                        serverMissingTelegram ||
+                        serverMissingTelegramChat)
+                    ) {
+                      const restored = await restoreBotIntegrationFromCloud(headers, cloudRecord);
+                      if (!cancelled && restored.restored) {
+                        syncedIntegrationBootIdRef.current = effectiveBootId;
+                        lastIntegrationSignatureRef.current = restored.signature || cloudSig;
+                      }
+                    } else if (
+                      (serverData.integrationUpdatedOnServer ||
+                        (!serverIsDefault && cloudIsDefault) ||
+                        (Boolean(serverSnap.telegramBotToken) && !cloudRecord.telegramBotToken)) &&
+                      cloudSig !== serverSig &&
+                      lastIntegrationSignatureRef.current !== serverSig
+                    ) {
+                      const saved = await saveBotIntegrationToCloud(headers, serverSnap);
+                      if (!cancelled && saved.ok) {
+                        syncedIntegrationBootIdRef.current = effectiveBootId;
+                        lastIntegrationSignatureRef.current = saved.signature || serverSig;
+                      }
+                    } else {
+                      syncedIntegrationBootIdRef.current = effectiveBootId;
+                      lastIntegrationSignatureRef.current = cloudSig;
+                    }
+                  } else if (!serverIsDefault) {
+                    const saved = await saveBotIntegrationToCloud(headers, serverSnap);
+                    if (!cancelled && saved.ok) {
+                      syncedIntegrationBootIdRef.current = effectiveBootId;
+                      lastIntegrationSignatureRef.current = saved.signature || serverSig;
+                    }
+                  } else {
+                    syncedIntegrationBootIdRef.current = effectiveBootId;
+                    lastIntegrationSignatureRef.current = serverSig;
+                  }
+                }
+              }
+            }
+          } catch {
+            // Non-fatal integration sync check — next tick or boot will retry
+          }
+        }
       } catch {
         // Ignore transient sync error
       } finally {
@@ -401,6 +499,10 @@ export function useCloudSessionSync() {
     return () => {
       cancelled = true;
       window.removeEventListener('megaachados:mirror-cloud-synced', handleMirrorSyncedEvent);
+      window.removeEventListener(
+        'megaachados:bot-integration-cloud-synced',
+        handleIntegrationSyncedEvent,
+      );
       window.removeEventListener('focus', handleVisibilityOrOnline);
       window.removeEventListener('online', handleVisibilityOrOnline);
       document.removeEventListener('visibilitychange', handleVisibilityOrOnline);

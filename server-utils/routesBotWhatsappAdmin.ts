@@ -9,6 +9,9 @@ import type {
   WhatsappMirrorLogEntry,
 } from '../src/types.ts';
 import {
+  DEFAULT_WHATSAPP_GROUP_NAME,
+  DEFAULT_WHATSAPP_PHONE,
+  DEFAULT_WHATSAPP_SCAN_INTERVAL_SEC,
   buildSafeStoreInstallments,
   formatWhatsAppPromoMessage,
   resolveSafeWhatsAppTemplate,
@@ -43,6 +46,7 @@ import {
   sanitizeWhatsappGroupMirrorConfig,
   syncDealsIntoRadarProducts,
 } from './radarStateUtils.ts';
+import {resolveBotIntegrationEnvDefaults} from './statePersistence.ts';
 import {isFakeProductUrl, matchConfiguredStore} from './storeCatalogData.ts';
 import {
   fetchPromobitUrlValidation,
@@ -134,6 +138,7 @@ export function registerBotWhatsappAdminRoutes(
   } = ctx;
 
   let mirrorConfigTouchedOnServer = false;
+  let integrationConfigTouchedOnServer = false;
   let whatsappRestoreInFlight: Promise<{
     ok: boolean;
     alreadyActive?: boolean;
@@ -142,6 +147,58 @@ export function registerBotWhatsappAdminRoutes(
     restoredMeta?: {groupJid?: string; groupName?: string};
     error?: string;
   }> | null = null;
+
+  function buildBotIntegrationCloudSnapshot() {
+    const state = getState();
+    const envDefaults = resolveBotIntegrationEnvDefaults();
+    const whatsappPhone =
+      String(state.botConfig.whatsappPhone || '').trim().slice(0, 40) || DEFAULT_WHATSAPP_PHONE;
+    const whatsappGroupName =
+      String(state.botConfig.whatsappGroupName || '').trim().slice(0, 120) ||
+      DEFAULT_WHATSAPP_GROUP_NAME;
+    const whatsappWebhookUrl = String(state.botConfig.whatsappWebhookUrl || '').trim().slice(0, 500);
+    const scanIntervalSec = Math.max(
+      8,
+      Math.min(300, Math.round(Number(state.botConfig.scanIntervalSec) || DEFAULT_WHATSAPP_SCAN_INTERVAL_SEC)),
+    );
+    const whatsappTemplate = resolveSafeWhatsAppTemplate(
+      state.botConfig.whatsappTemplate,
+      'bot-integration/cloud-state',
+    ).slice(0, 4000);
+    const autoDispatchWhatsApp = state.botConfig.autoDispatchWhatsApp !== false;
+    const telegramBotToken = sanitizeTelegramToken(state.botConfig.telegramBotToken).slice(0, 200);
+    const telegramChatId = sanitizeTelegramChatId(state.botConfig.telegramChatId).slice(0, 120);
+    const telegramGroupName = String(state.botConfig.telegramGroupName || '').trim().slice(0, 120);
+    const telegramGroupEnabled = Boolean(state.botConfig.telegramGroupEnabled);
+
+    return {
+      serverBootId,
+      integrationUpdatedOnServer: integrationConfigTouchedOnServer,
+      envConfigured: {
+        whatsappNumber: envDefaults.hasEnvWhatsappNumber,
+        whatsappGroupName: envDefaults.hasEnvWhatsappGroupName,
+        whatsappWebhookUrl: envDefaults.hasEnvWhatsappWebhookUrl,
+        scanInterval: envDefaults.hasEnvScanInterval,
+        whatsappTemplate: envDefaults.hasEnvWhatsappTemplate,
+        telegramBotToken: envDefaults.hasEnvTelegramBotToken,
+        telegramChatId: envDefaults.hasEnvTelegramChatId,
+        telegramGroupName: envDefaults.hasEnvTelegramGroupName,
+        telegramEnabled: envDefaults.hasEnvTelegramEnabled,
+      },
+      integration: {
+        whatsappPhone,
+        whatsappGroupName,
+        whatsappWebhookUrl,
+        scanIntervalSec,
+        whatsappTemplate,
+        autoDispatchWhatsApp,
+        telegramGroupEnabled,
+        telegramBotToken,
+        telegramChatId,
+        telegramGroupName,
+      },
+    };
+  }
 
   function buildMirrorCloudSnapshot() {
     const state = getState();
@@ -514,6 +571,19 @@ export function registerBotWhatsappAdminRoutes(
     const templateOrGroupChanged =
       state.botConfig.whatsappTemplate !== previousTemplate ||
       state.botConfig.whatsappGroupName !== previousGroupName;
+
+    const touchesIntegrationSettings =
+      touchesTelegramSettings ||
+      body.whatsappPhone !== undefined ||
+      body.whatsappGroupName !== undefined ||
+      body.whatsappWebhookUrl !== undefined ||
+      body.scanIntervalSec !== undefined ||
+      body.whatsappTemplate !== undefined ||
+      body.autoDispatchWhatsApp !== undefined;
+
+    if (touchesIntegrationSettings) {
+      integrationConfigTouchedOnServer = true;
+    }
 
     if (body.diagnosticLogRetentionHours !== undefined) {
       runAutomaticDiagnosticLogCleanup(true);
@@ -2541,6 +2611,144 @@ export function registerBotWhatsappAdminRoutes(
     }
 
     res.json({ok: true, ...buildMirrorCloudSnapshot()});
+  });
+
+  app.get('/api/admin/bot-integration/cloud-state', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    res.json({ok: true, ...buildBotIntegrationCloudSnapshot()});
+  });
+
+  app.post('/api/admin/bot-integration/cloud-restore', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    const state = getState();
+    const envDefaults = resolveBotIntegrationEnvDefaults();
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+
+    const previousTemplate = state.botConfig.whatsappTemplate;
+    const previousGroupName = state.botConfig.whatsappGroupName;
+
+    const incomingPhone =
+      typeof body.whatsappPhone === 'string' ? body.whatsappPhone.trim().slice(0, 40) : '';
+    const incomingGroupName =
+      typeof body.whatsappGroupName === 'string' ? body.whatsappGroupName.trim().slice(0, 120) : '';
+    const incomingWebhookUrl =
+      typeof body.whatsappWebhookUrl === 'string'
+        ? body.whatsappWebhookUrl.trim().slice(0, 500)
+        : '';
+    const incomingScanInterval =
+      body.scanIntervalSec !== undefined && Number.isFinite(Number(body.scanIntervalSec))
+        ? Math.max(8, Math.min(300, Math.round(Number(body.scanIntervalSec))))
+        : null;
+    const incomingTemplateCheck =
+      typeof body.whatsappTemplate === 'string'
+        ? validateWhatsAppTemplateForSave(body.whatsappTemplate)
+        : {valid: false};
+    const incomingTemplate =
+      incomingTemplateCheck.valid && typeof body.whatsappTemplate === 'string'
+        ? body.whatsappTemplate.slice(0, 4000)
+        : null;
+    const incomingAutoDispatch =
+      typeof body.autoDispatchWhatsApp === 'boolean' ? body.autoDispatchWhatsApp : null;
+
+    const incomingTgToken =
+      typeof body.telegramBotToken === 'string'
+        ? sanitizeTelegramToken(body.telegramBotToken).slice(0, 200)
+        : '';
+    const incomingTgChatIdRaw =
+      typeof body.telegramChatId === 'string'
+        ? sanitizeTelegramChatId(body.telegramChatId).slice(0, 120)
+        : '';
+    const incomingTgChatId =
+      incomingTgChatIdRaw && validateTelegramChatId(incomingTgChatIdRaw).valid
+        ? incomingTgChatIdRaw
+        : '';
+    const incomingTgGroupName =
+      typeof body.telegramGroupName === 'string'
+        ? body.telegramGroupName.trim().slice(0, 120)
+        : '';
+    const incomingTgEnabled =
+      typeof body.telegramGroupEnabled === 'boolean' ? body.telegramGroupEnabled : null;
+
+    const nextWhatsappPhone =
+      incomingPhone ||
+      String(state.botConfig.whatsappPhone || '').trim() ||
+      envDefaults.whatsappPhone ||
+      DEFAULT_WHATSAPP_PHONE;
+    const nextWhatsappGroupName =
+      incomingGroupName ||
+      String(state.botConfig.whatsappGroupName || '').trim() ||
+      envDefaults.whatsappGroupName ||
+      DEFAULT_WHATSAPP_GROUP_NAME;
+    const nextWhatsappWebhookUrl =
+      incomingWebhookUrl ||
+      String(state.botConfig.whatsappWebhookUrl || '').trim() ||
+      envDefaults.whatsappWebhookUrl;
+    const nextScanIntervalSec =
+      incomingScanInterval ??
+      (Number(state.botConfig.scanIntervalSec) ||
+        envDefaults.scanIntervalSec ||
+        DEFAULT_WHATSAPP_SCAN_INTERVAL_SEC);
+    const nextWhatsappTemplate = resolveSafeWhatsAppTemplate(
+      incomingTemplate ?? state.botConfig.whatsappTemplate ?? envDefaults.whatsappTemplate,
+      'bot-integration/cloud-restore',
+    ).slice(0, 4000);
+    const nextAutoDispatchWhatsApp =
+      incomingAutoDispatch !== null
+        ? incomingAutoDispatch
+        : state.botConfig.autoDispatchWhatsApp !== false;
+
+    const existingTgToken = sanitizeTelegramToken(state.botConfig.telegramBotToken);
+    const nextTelegramBotToken =
+      incomingTgToken || existingTgToken || envDefaults.telegramBotToken;
+    const existingTgChatId = sanitizeTelegramChatId(state.botConfig.telegramChatId);
+    const nextTelegramChatId =
+      incomingTgChatId || existingTgChatId || envDefaults.telegramChatId;
+    const nextTelegramGroupName =
+      incomingTgGroupName ||
+      String(state.botConfig.telegramGroupName || '').trim() ||
+      envDefaults.telegramGroupName;
+    const nextTelegramGroupEnabled =
+      incomingTgEnabled !== null
+        ? incomingTgEnabled
+        : Boolean(state.botConfig.telegramGroupEnabled);
+
+    integrationConfigTouchedOnServer = true;
+    state.botConfig = {
+      ...state.botConfig,
+      whatsappPhone: nextWhatsappPhone,
+      whatsappGroupName: nextWhatsappGroupName,
+      whatsappWebhookUrl: nextWhatsappWebhookUrl,
+      scanIntervalSec: nextScanIntervalSec,
+      whatsappTemplate: nextWhatsappTemplate,
+      autoDispatchWhatsApp: nextAutoDispatchWhatsApp,
+      telegramGroupEnabled: nextTelegramGroupEnabled,
+      telegramBotToken: nextTelegramBotToken,
+      telegramBotTokenConfigured: nextTelegramBotToken.length > 0,
+      telegramChatId: nextTelegramChatId,
+      telegramGroupName: nextTelegramGroupName,
+    };
+
+    saveState(state);
+    persistCurrentMirrorSnapshotToDisk();
+    broadcast('bot:updated', state.botConfig);
+
+    if (
+      state.botConfig.whatsappTemplate !== previousTemplate ||
+      state.botConfig.whatsappGroupName !== previousGroupName
+    ) {
+      whatsappEngine.refreshPendingQueueWithCurrentTemplate();
+    }
+
+    res.json({ok: true, ...buildBotIntegrationCloudSnapshot()});
   });
 
   app.post('/api/whatsapp-forwarder/dispatch-coupons', async (req, res) => {

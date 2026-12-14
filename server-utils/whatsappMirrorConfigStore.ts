@@ -119,13 +119,21 @@ export const DEFAULT_CONFIG: PersistentWhatsappMirrorConfig = {
 };
 
 export function buildDefaultPersistentMirrorConfig(): PersistentWhatsappMirrorConfig {
-  const envTemplate = String(process.env.WHATSAPP_MESSAGE_TEMPLATE || '').replace(/\\n/g, '\n').trim();
+  const rawEnvTemplate = String(process.env.WHATSAPP_MESSAGE_TEMPLATE || '')
+    .replace(/\\n/g, '\n')
+    .trim();
+  const envTemplate = isValidWhatsAppTemplateForDispatch(rawEnvTemplate)
+    ? rawEnvTemplate.slice(0, 4000)
+    : '';
+  const envGroupName = String(
+    process.env.WHATSAPP_GROUP_NAME || process.env.WHATSAPP_TARGET_GROUP_NAME || '',
+  )
+    .trim()
+    .slice(0, 120);
   return {
     targetGroupJid: String(process.env.WHATSAPP_TARGET_GROUP_JID || '').trim().slice(0, 120),
-    targetGroupName:
-      String(process.env.WHATSAPP_TARGET_GROUP_NAME || '').trim().slice(0, 120) ||
-      DEFAULT_MIRROR_TARGET_GROUP_NAME,
-    ...(envTemplate ? {whatsappTemplate: envTemplate.slice(0, 4000)} : {}),
+    targetGroupName: envGroupName || DEFAULT_MIRROR_TARGET_GROUP_NAME,
+    ...(envTemplate ? {whatsappTemplate: envTemplate} : {}),
     groupMirror: buildDefaultGroupMirrorConfig(),
     channelMirror: buildDefaultChannelMirrorConfig(),
   };
@@ -489,11 +497,17 @@ export function resolveInitialMirrorConfig(
   source: 'disk_file' | 'env_var' | 'db_state' | 'default_fallback';
 } {
   const envTargetJid = String(process.env.WHATSAPP_TARGET_GROUP_JID || '').trim().slice(0, 120);
-  const envTargetName = String(process.env.WHATSAPP_TARGET_GROUP_NAME || '').trim().slice(0, 120);
-  const envTemplate = String(process.env.WHATSAPP_MESSAGE_TEMPLATE || '')
-    .replace(/\\n/g, '\n')
+  const envTargetName = String(
+    process.env.WHATSAPP_GROUP_NAME || process.env.WHATSAPP_TARGET_GROUP_NAME || '',
+  )
     .trim()
-    .slice(0, 4000);
+    .slice(0, 120);
+  const rawEnvTemplate = String(process.env.WHATSAPP_MESSAGE_TEMPLATE || '')
+    .replace(/\\n/g, '\n')
+    .trim();
+  const envTemplate = isValidWhatsAppTemplateForDispatch(rawEnvTemplate)
+    ? rawEnvTemplate.slice(0, 4000)
+    : '';
 
   const fromDisk = loadMirrorConfigFromDisk(dataDir);
   if (fromDisk && !isLegacyEmptyMirrorConfig(fromDisk.groupMirror, fromDisk.channelMirror)) {

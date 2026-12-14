@@ -7,10 +7,18 @@ import type {
   WhatsappGroupMirrorConfig,
   WhatsappGroupMirrorSource,
 } from '../types.ts';
+import {
+  DEFAULT_WHATSAPP_GROUP_NAME,
+  DEFAULT_WHATSAPP_PHONE,
+  DEFAULT_WHATSAPP_SCAN_INTERVAL_SEC,
+  DEFAULT_WHATSAPP_TEMPLATE,
+  resolveSafeWhatsAppTemplate,
+} from './affiliate.ts';
 
 const WA_VAULT_PATH = 'whatsappSessionVault/primary';
 const ML_VAULT_PATH = 'mlSessionVault/primary';
 const MIRROR_VAULT_PATH = 'whatsappMirrorVault/primary';
+const BOT_INTEGRATION_VAULT_PATH = 'botIntegrationVault/primary';
 const WA_BUNDLE_RE = /^WA[ZE]1:[A-Za-z0-9+/=]+$/;
 const ML_BUNDLE_RE = /^ML[ZE]1:[A-Za-z0-9+/=]+$/;
 const GROUP_JID_RE = /^.+@g\.us$/;
@@ -629,6 +637,236 @@ export async function restoreWhatsappMirrorFromCloud(
     return {
       restored: false,
       error: err instanceof Error ? err.message : 'Erro ao restaurar espelho da nuvem.',
+    };
+  }
+}
+
+export interface CloudBotIntegrationSnapshot {
+  whatsappPhone: string;
+  whatsappGroupName: string;
+  whatsappWebhookUrl: string;
+  scanIntervalSec: number;
+  whatsappTemplate: string;
+  autoDispatchWhatsApp: boolean;
+  telegramGroupEnabled: boolean;
+  telegramBotToken: string;
+  telegramChatId: string;
+  telegramGroupName: string;
+}
+
+export interface CloudBotIntegrationRecord extends CloudBotIntegrationSnapshot {
+  revision: number;
+}
+
+function sanitizeBotIntegrationForCloud(
+  raw?: Partial<CloudBotIntegrationSnapshot> | null,
+): CloudBotIntegrationSnapshot {
+  const cleanSecret = (val: unknown, maxLen: number) =>
+    String(val ?? '')
+      .replace(/[\u200B-\u200D\uFEFF\r\n\t]/g, '')
+      .trim()
+      .slice(0, maxLen);
+
+  const whatsappPhone =
+    String(raw?.whatsappPhone || '').trim().slice(0, 40) || DEFAULT_WHATSAPP_PHONE;
+  const whatsappGroupName =
+    String(raw?.whatsappGroupName || '').trim().slice(0, 120) || DEFAULT_WHATSAPP_GROUP_NAME;
+  const whatsappWebhookUrl = String(raw?.whatsappWebhookUrl || '').trim().slice(0, 500);
+  const parsedInterval = Number(raw?.scanIntervalSec);
+  const scanIntervalSec = Number.isFinite(parsedInterval)
+    ? Math.max(8, Math.min(300, Math.round(parsedInterval)))
+    : DEFAULT_WHATSAPP_SCAN_INTERVAL_SEC;
+  const whatsappTemplate = resolveSafeWhatsAppTemplate(
+    raw?.whatsappTemplate,
+    'cloudSessionVault.botIntegration',
+  ).slice(0, 4000);
+  const autoDispatchWhatsApp =
+    typeof raw?.autoDispatchWhatsApp === 'boolean' ? raw.autoDispatchWhatsApp : true;
+  const telegramBotToken = cleanSecret(raw?.telegramBotToken, 200);
+  const telegramChatId = cleanSecret(raw?.telegramChatId, 120);
+  const telegramGroupName = String(raw?.telegramGroupName || '').trim().slice(0, 120);
+  const telegramGroupEnabled = Boolean(raw?.telegramGroupEnabled);
+
+  return {
+    whatsappPhone,
+    whatsappGroupName,
+    whatsappWebhookUrl,
+    scanIntervalSec,
+    whatsappTemplate,
+    autoDispatchWhatsApp,
+    telegramGroupEnabled,
+    telegramBotToken,
+    telegramChatId,
+    telegramGroupName,
+  };
+}
+
+export function isBotIntegrationDefault(snapshot: CloudBotIntegrationSnapshot): boolean {
+  const s = sanitizeBotIntegrationForCloud(snapshot);
+  return (
+    s.whatsappPhone === DEFAULT_WHATSAPP_PHONE &&
+    s.whatsappGroupName === DEFAULT_WHATSAPP_GROUP_NAME &&
+    s.whatsappWebhookUrl === '' &&
+    s.scanIntervalSec === DEFAULT_WHATSAPP_SCAN_INTERVAL_SEC &&
+    s.whatsappTemplate.trim() === DEFAULT_WHATSAPP_TEMPLATE.trim() &&
+    s.autoDispatchWhatsApp === true &&
+    s.telegramGroupEnabled === false &&
+    s.telegramBotToken === '' &&
+    s.telegramChatId === '' &&
+    s.telegramGroupName === ''
+  );
+}
+
+export function computeBotIntegrationSignature(snapshot: CloudBotIntegrationSnapshot): string {
+  return JSON.stringify(sanitizeBotIntegrationForCloud(snapshot));
+}
+
+let lastBotIntegrationSavedSignature: string | null = null;
+let lastBotIntegrationRevisionCounter = 0;
+
+function computeNextBotIntegrationRevision(): number {
+  const tsBased = Math.max(
+    1,
+    Math.min(999_999_999, Math.floor((Date.now() - 1_700_000_000_000) / 1000)),
+  );
+  lastBotIntegrationRevisionCounter = Math.max(tsBased, lastBotIntegrationRevisionCounter + 1);
+  return Math.min(1_000_000_000, lastBotIntegrationRevisionCounter);
+}
+
+export async function saveBotIntegrationToCloud(
+  authHeaders: Record<string, string>,
+  snapshotOverride?: Partial<CloudBotIntegrationSnapshot>,
+): Promise<{ok: boolean; signature?: string; error?: string}> {
+  const uid = getVerifiedAdminUid();
+  if (!uid) return {ok: false, error: 'Sessão Firebase Admin não verificada.'};
+
+  try {
+    let source: Partial<CloudBotIntegrationSnapshot> | undefined = snapshotOverride;
+    if (!source) {
+      const res = await fetch('/api/admin/bot-integration/cloud-state', {headers: authHeaders});
+      if (!res.ok) {
+        return {ok: false, error: `Servidor retornou HTTP ${res.status}`};
+      }
+      const data = (await res.json()) as {
+        ok?: boolean;
+        integration?: Partial<CloudBotIntegrationSnapshot>;
+      };
+      if (!data.ok || !data.integration) {
+        return {ok: false, error: 'Configurações de WhatsApp/Telegram indisponíveis no servidor.'};
+      }
+      source = data.integration;
+    }
+
+    const sanitized = sanitizeBotIntegrationForCloud(source);
+    const signature = computeBotIntegrationSignature(sanitized);
+
+    if (signature === lastBotIntegrationSavedSignature) {
+      return {ok: true, signature};
+    }
+
+    const payload = {
+      ...sanitized,
+      revision: computeNextBotIntegrationRevision(),
+      updatedByUid: uid,
+      updatedAt: serverTimestamp(),
+    };
+
+    try {
+      await setDoc(doc(db, 'botIntegrationVault', 'primary'), payload);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, BOT_INTEGRATION_VAULT_PATH);
+    }
+
+    lastBotIntegrationSavedSignature = signature;
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('megaachados:bot-integration-cloud-synced', {detail: {signature}}),
+      );
+    }
+    return {ok: true, signature};
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Falha ao salvar configurações de WhatsApp/Telegram na nuvem.',
+    };
+  }
+}
+
+export async function readBotIntegrationFromCloud(): Promise<CloudBotIntegrationRecord | null> {
+  const uid = getVerifiedAdminUid();
+  if (!uid) return null;
+
+  try {
+    const snap = await getDoc(doc(db, 'botIntegrationVault', 'primary'));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    const sanitized = sanitizeBotIntegrationForCloud(
+      data as Partial<CloudBotIntegrationSnapshot>,
+    );
+    const record: CloudBotIntegrationRecord = {
+      ...sanitized,
+      revision: Math.max(0, Math.min(1_000_000_000, Number(data.revision) || 1)),
+    };
+    lastBotIntegrationSavedSignature = computeBotIntegrationSignature(record);
+    lastBotIntegrationRevisionCounter = Math.max(
+      lastBotIntegrationRevisionCounter,
+      record.revision,
+    );
+    return record;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, BOT_INTEGRATION_VAULT_PATH);
+    return null;
+  }
+}
+
+export async function restoreBotIntegrationFromCloud(
+  authHeaders: Record<string, string>,
+  cloudRecord?: CloudBotIntegrationRecord,
+): Promise<{restored: boolean; signature?: string; error?: string}> {
+  const saved = cloudRecord || (await readBotIntegrationFromCloud());
+  if (!saved) return {restored: false};
+
+  try {
+    const res = await fetch('/api/admin/bot-integration/cloud-restore', {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        whatsappPhone: saved.whatsappPhone,
+        whatsappGroupName: saved.whatsappGroupName,
+        whatsappWebhookUrl: saved.whatsappWebhookUrl,
+        scanIntervalSec: saved.scanIntervalSec,
+        whatsappTemplate: saved.whatsappTemplate,
+        autoDispatchWhatsApp: saved.autoDispatchWhatsApp,
+        telegramGroupEnabled: saved.telegramGroupEnabled,
+        telegramBotToken: saved.telegramBotToken,
+        telegramChatId: saved.telegramChatId,
+        telegramGroupName: saved.telegramGroupName,
+      }),
+    });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      integration?: CloudBotIntegrationSnapshot;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return {restored: false, error: data.error || `HTTP ${res.status}`};
+    }
+    const signature = computeBotIntegrationSignature(data.integration || saved);
+    lastBotIntegrationSavedSignature = signature;
+    return {restored: true, signature};
+  } catch (err) {
+    return {
+      restored: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Erro ao restaurar configurações de WhatsApp/Telegram da nuvem.',
     };
   }
 }

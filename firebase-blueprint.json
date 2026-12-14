@@ -442,6 +442,92 @@
         "updatedByUid",
         "updatedAt"
       ]
+    },
+    "BotIntegrationVault": {
+      "title": "BotIntegrationVault",
+      "description": "Strictly admin-only cloud persistence for Exclusive WhatsApp Integration and Telegram Group/Channel auto-dispatch settings so nothing resets on ephemeral Render deploys.",
+      "type": "object",
+      "properties": {
+        "whatsappPhone": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Configured WhatsApp sender phone number with country/area code."
+        },
+        "whatsappGroupName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Configured WhatsApp target group or broadcast list display name."
+        },
+        "whatsappWebhookUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional external WhatsApp webhook URL."
+        },
+        "scanIntervalSec": {
+          "type": "number",
+          "description": "Price scan interval in seconds (8 to 300)."
+        },
+        "whatsappTemplate": {
+          "type": "string",
+          "minLength": 21,
+          "maxLength": 4000,
+          "description": "Validated WhatsApp promotional message template containing {produto} and {link}."
+        },
+        "autoDispatchWhatsApp": {
+          "type": "boolean",
+          "description": "Whether deals are automatically queued and dispatched to WhatsApp."
+        },
+        "telegramGroupEnabled": {
+          "type": "boolean",
+          "description": "Whether Telegram auto-dispatch is active."
+        },
+        "telegramBotToken": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Admin-only Telegram Bot API token from @BotFather."
+        },
+        "telegramChatId": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Target Telegram channel/group numeric chat ID or @username."
+        },
+        "telegramGroupName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional friendly display name for the Telegram channel/group."
+        },
+        "revision": {
+          "type": "number",
+          "description": "Monotonic revision counter for cloud sync."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Verified administrator UID who saved the integration vault."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest cloud backup."
+        }
+      },
+      "required": [
+        "whatsappPhone",
+        "whatsappGroupName",
+        "whatsappWebhookUrl",
+        "scanIntervalSec",
+        "whatsappTemplate",
+        "autoDispatchWhatsApp",
+        "telegramGroupEnabled",
+        "telegramBotToken",
+        "telegramChatId",
+        "telegramGroupName",
+        "revision",
+        "updatedByUid",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -498,6 +584,12 @@
         "$ref": "#/entities/WhatsappMirrorVault"
       },
       "description": "Strictly admin-only cloud backup of WhatsApp group & channel mirror settings (document id 'primary')."
+    },
+    "/botIntegrationVault/{docId}": {
+      "schema": {
+        "$ref": "#/entities/BotIntegrationVault"
+      },
+      "description": "Strictly admin-only cloud backup of WhatsApp Exclusive and Telegram integration settings (document id 'primary')."
     }
   }
 }

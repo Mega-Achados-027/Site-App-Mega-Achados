@@ -12,7 +12,11 @@ import type {
   WhatsappMirrorLogEntry,
 } from '../src/types.ts';
 import {
+  DEFAULT_WHATSAPP_GROUP_NAME,
+  DEFAULT_WHATSAPP_PHONE,
+  DEFAULT_WHATSAPP_SCAN_INTERVAL_SEC,
   DEFAULT_WHATSAPP_TEMPLATE,
+  LEGACY_RENDER_DEFAULT_WHATSAPP_TEMPLATE,
   formatWhatsAppPromoMessage,
   isValidWhatsAppTemplateForDispatch,
   resolveSafeWhatsAppTemplate,
@@ -254,12 +258,16 @@ export function createInitialState(): AppStateSnapshot {
     {monthKey: '2026-12', label: 'Dez', savedTotal: 2980, dealsPurchased: 11, alertsTriggered: 82, avgDiscount: 25.4, topStore: 'Mercado Livre'},
   ];
 
+  const envDefaults = resolveBotIntegrationEnvDefaults();
   const defaultMirror = buildDefaultPersistentMirrorConfig();
   const botConfig: BotConfig = {
     enabled: true,
-    scanIntervalSec: 20,
-    whatsappPhone: '+55 27 99842-7710',
-    whatsappGroupName: defaultMirror.targetGroupName || DEFAULT_MIRROR_TARGET_GROUP_NAME,
+    scanIntervalSec: envDefaults.scanIntervalSec,
+    whatsappPhone: envDefaults.whatsappPhone,
+    whatsappGroupName:
+      envDefaults.whatsappGroupName ||
+      defaultMirror.targetGroupName ||
+      DEFAULT_MIRROR_TARGET_GROUP_NAME,
     whatsappGroupInviteUrl: '',
     whatsappGroupJid: defaultMirror.targetGroupJid || '',
     autoForwardAllDealsToGroup: true,
@@ -267,8 +275,8 @@ export function createInitialState(): AppStateSnapshot {
     couponGroupIntervalHours: 2,
     lastCouponGroupSentAt: '',
     nextCouponGroupSendAt: '',
-    whatsappWebhookUrl: '',
-    whatsappTemplate: DEFAULT_WHATSAPP_TEMPLATE,
+    whatsappWebhookUrl: envDefaults.whatsappWebhookUrl,
+    whatsappTemplate: envDefaults.whatsappTemplate,
     whatsappGroupMirror: defaultMirror.groupMirror,
     whatsappChannelMirror: defaultMirror.channelMirror,
     pushEnabled: true,
@@ -297,11 +305,11 @@ export function createInitialState(): AppStateSnapshot {
     botScheduleEnd: '22:00',
     botScheduleDays: [...ALL_WEEK_DAYS],
     autoDispatchWhatsApp: true,
-    telegramGroupEnabled: false,
-    telegramBotToken: '',
-    telegramBotTokenConfigured: false,
-    telegramChatId: '',
-    telegramGroupName: '',
+    telegramGroupEnabled: envDefaults.telegramGroupEnabled,
+    telegramBotToken: envDefaults.telegramBotToken,
+    telegramBotTokenConfigured: envDefaults.telegramBotToken.length > 0,
+    telegramChatId: envDefaults.telegramChatId,
+    telegramGroupName: envDefaults.telegramGroupName,
     telegramImportedCount: 0,
     lastScanAt: nowIso,
   };
@@ -323,24 +331,110 @@ export function createInitialState(): AppStateSnapshot {
   };
 }
 
+export interface BotIntegrationEnvDefaults {
+  whatsappPhone: string;
+  whatsappGroupName: string;
+  whatsappWebhookUrl: string;
+  scanIntervalSec: number;
+  whatsappTemplate: string;
+  telegramGroupEnabled: boolean;
+  telegramBotToken: string;
+  telegramChatId: string;
+  telegramGroupName: string;
+  hasEnvWhatsappNumber: boolean;
+  hasEnvWhatsappGroupName: boolean;
+  hasEnvWhatsappWebhookUrl: boolean;
+  hasEnvScanInterval: boolean;
+  hasEnvWhatsappTemplate: boolean;
+  hasEnvTelegramBotToken: boolean;
+  hasEnvTelegramChatId: boolean;
+  hasEnvTelegramGroupName: boolean;
+  hasEnvTelegramEnabled: boolean;
+}
+
+function parseOptionalEnvBoolean(raw: string | undefined): boolean | null {
+  const normalized = String(raw || '').trim().toLowerCase();
+  if (!normalized) return null;
+  if (['1', 'true', 'yes', 'on', 'sim', 'ativo', 'enabled'].includes(normalized)) return true;
+  if (['0', 'false', 'no', 'off', 'nao', 'não', 'inativo', 'disabled'].includes(normalized)) {
+    return false;
+  }
+  return null;
+}
+
+export function resolveBotIntegrationEnvDefaults(): BotIntegrationEnvDefaults {
+  const rawPhone = String(process.env.WHATSAPP_NUMBER || '').trim().slice(0, 40);
+  const rawGroupName = String(
+    process.env.WHATSAPP_GROUP_NAME || process.env.WHATSAPP_TARGET_GROUP_NAME || '',
+  )
+    .trim()
+    .slice(0, 100);
+  const rawWebhookUrl = String(process.env.WHATSAPP_WEBHOOK_URL || '').trim().slice(0, 500);
+  const rawIntervalNum = Number(String(process.env.WHATSAPP_SCAN_INTERVAL || '').trim());
+  const hasEnvScanInterval = Number.isFinite(rawIntervalNum) && rawIntervalNum > 0;
+  const scanIntervalSec = hasEnvScanInterval
+    ? Math.max(8, Math.min(300, Math.round(rawIntervalNum)))
+    : DEFAULT_WHATSAPP_SCAN_INTERVAL_SEC;
+
+  const rawEnvTemplate = String(process.env.WHATSAPP_MESSAGE_TEMPLATE || '')
+    .replace(/\\n/g, '\n')
+    .trim();
+  const hasEnvWhatsappTemplate = isValidWhatsAppTemplateForDispatch(rawEnvTemplate);
+  const whatsappTemplate = hasEnvWhatsappTemplate
+    ? rawEnvTemplate.slice(0, 4000)
+    : DEFAULT_WHATSAPP_TEMPLATE;
+
+  const telegramBotToken = sanitizeTelegramToken(process.env.TELEGRAM_BOT_TOKEN);
+  const telegramChatId = sanitizeTelegramChatId(process.env.TELEGRAM_CHAT_ID);
+  const telegramGroupName = String(process.env.TELEGRAM_GROUP_NAME || '').trim().slice(0, 100);
+  const explicitTelegramEnabled = parseOptionalEnvBoolean(process.env.TELEGRAM_ENABLED);
+  const telegramGroupEnabled =
+    explicitTelegramEnabled !== null
+      ? explicitTelegramEnabled
+      : Boolean(telegramBotToken && telegramChatId);
+
+  return {
+    whatsappPhone: rawPhone || DEFAULT_WHATSAPP_PHONE,
+    whatsappGroupName: rawGroupName || DEFAULT_WHATSAPP_GROUP_NAME,
+    whatsappWebhookUrl: rawWebhookUrl,
+    scanIntervalSec,
+    whatsappTemplate,
+    telegramGroupEnabled,
+    telegramBotToken,
+    telegramChatId,
+    telegramGroupName,
+    hasEnvWhatsappNumber: rawPhone.length > 0,
+    hasEnvWhatsappGroupName: rawGroupName.length > 0,
+    hasEnvWhatsappWebhookUrl: rawWebhookUrl.length > 0,
+    hasEnvScanInterval,
+    hasEnvWhatsappTemplate,
+    hasEnvTelegramBotToken: telegramBotToken.length > 0,
+    hasEnvTelegramChatId: telegramChatId.length > 0,
+    hasEnvTelegramGroupName: telegramGroupName.length > 0,
+    hasEnvTelegramEnabled: explicitTelegramEnabled !== null,
+  };
+}
+
 export function createStatePersistence(dataDir: string) {
   const dbFile = path.join(dataDir, 'ofertaradar-db.json');
 
   function loadState(): AppStateSnapshot {
+    const envDefaults = resolveBotIntegrationEnvDefaults();
     try {
       if (fs.existsSync(dbFile)) {
         const parsed = JSON.parse(fs.readFileSync(dbFile, 'utf-8')) as Partial<AppStateSnapshot>;
         if (parsed && Array.isArray(parsed.products) && Array.isArray(parsed.stores)) {
           if (parsed.botConfig?.whatsappGroupName?.includes('OfertaRadar')) {
-            parsed.botConfig.whatsappGroupName = DEFAULT_MIRROR_TARGET_GROUP_NAME;
+            parsed.botConfig.whatsappGroupName = envDefaults.whatsappGroupName;
           }
           if (
             !isValidWhatsAppTemplateForDispatch(parsed.botConfig?.whatsappTemplate) ||
             parsed.botConfig.whatsappTemplate.includes('OfertaRadar') ||
-            parsed.botConfig.whatsappTemplate.startsWith('⚡ *MEGA ACHADOS 027 — OFERTA ENCONTRADA*')
+            parsed.botConfig.whatsappTemplate.startsWith('⚡ *MEGA ACHADOS 027 — OFERTA ENCONTRADA*') ||
+            parsed.botConfig.whatsappTemplate.trim() === LEGACY_RENDER_DEFAULT_WHATSAPP_TEMPLATE.trim()
           ) {
             if (parsed.botConfig) {
-              parsed.botConfig.whatsappTemplate = DEFAULT_WHATSAPP_TEMPLATE;
+              parsed.botConfig.whatsappTemplate = envDefaults.whatsappTemplate;
             }
           }
           const stores = parsed.stores.map((s) => {
@@ -468,16 +562,61 @@ export function createStatePersistence(dataDir: string) {
           const resolvedTargetJid =
             rawBotConfig.whatsappGroupJid || resolvedMirror.config.targetGroupJid || '';
           const resolvedTargetName =
-            resolvedMirror.config.targetGroupName ||
-            rawBotConfig.whatsappGroupName ||
-            DEFAULT_MIRROR_TARGET_GROUP_NAME;
-          const resolvedTemplate = isValidWhatsAppTemplateForDispatch(rawBotConfig.whatsappTemplate)
-            ? rawBotConfig.whatsappTemplate
-            : isValidWhatsAppTemplateForDispatch(resolvedMirror.config.whatsappTemplate)
-              ? resolvedMirror.config.whatsappTemplate
-              : DEFAULT_WHATSAPP_TEMPLATE;
+            rawBotConfig.whatsappGroupName?.trim() &&
+            rawBotConfig.whatsappGroupName.trim() !== 'Grupo VIP Mega Achados 027'
+              ? rawBotConfig.whatsappGroupName.trim()
+              : envDefaults.hasEnvWhatsappGroupName
+                ? envDefaults.whatsappGroupName
+                : resolvedMirror.config.targetGroupName || envDefaults.whatsappGroupName;
+          const rawDiskTemplate =
+            rawBotConfig.whatsappTemplate?.trim() === LEGACY_RENDER_DEFAULT_WHATSAPP_TEMPLATE.trim()
+              ? ''
+              : rawBotConfig.whatsappTemplate;
+          const rawMirrorTemplate =
+            resolvedMirror.config.whatsappTemplate?.trim() ===
+            LEGACY_RENDER_DEFAULT_WHATSAPP_TEMPLATE.trim()
+              ? ''
+              : resolvedMirror.config.whatsappTemplate;
+          const resolvedTemplate = isValidWhatsAppTemplateForDispatch(rawDiskTemplate)
+            ? rawDiskTemplate
+            : isValidWhatsAppTemplateForDispatch(rawMirrorTemplate)
+              ? rawMirrorTemplate
+              : envDefaults.whatsappTemplate;
+          const resolvedWhatsappPhone =
+            typeof rawBotConfig.whatsappPhone === 'string' && rawBotConfig.whatsappPhone.trim()
+              ? rawBotConfig.whatsappPhone.trim()
+              : envDefaults.whatsappPhone;
+          const resolvedWhatsappWebhookUrl =
+            typeof rawBotConfig.whatsappWebhookUrl === 'string' &&
+            rawBotConfig.whatsappWebhookUrl.trim()
+              ? rawBotConfig.whatsappWebhookUrl.trim()
+              : envDefaults.whatsappWebhookUrl;
+          const resolvedScanIntervalSec =
+            typeof rawBotConfig.scanIntervalSec === 'number' &&
+            Number.isFinite(rawBotConfig.scanIntervalSec) &&
+            rawBotConfig.scanIntervalSec >= 8
+              ? Math.max(8, Math.min(300, Math.round(rawBotConfig.scanIntervalSec)))
+              : envDefaults.scanIntervalSec;
+          const resolvedTelegramBotToken =
+            sanitizeTelegramToken(rawBotConfig.telegramBotToken) || envDefaults.telegramBotToken;
+          const resolvedTelegramChatId =
+            sanitizeTelegramChatId(rawBotConfig.telegramChatId) || envDefaults.telegramChatId;
+          const resolvedTelegramGroupName =
+            typeof rawBotConfig.telegramGroupName === 'string' &&
+            rawBotConfig.telegramGroupName.trim()
+              ? rawBotConfig.telegramGroupName.trim().slice(0, 100)
+              : envDefaults.telegramGroupName;
+          const resolvedTelegramEnabled =
+            typeof rawBotConfig.telegramGroupEnabled === 'boolean'
+              ? rawBotConfig.telegramGroupEnabled ||
+                (!sanitizeTelegramToken(rawBotConfig.telegramBotToken) &&
+                  envDefaults.telegramGroupEnabled)
+              : envDefaults.telegramGroupEnabled;
           const botConfig: BotConfig = {
             ...rawBotConfig,
+            scanIntervalSec: resolvedScanIntervalSec,
+            whatsappPhone: resolvedWhatsappPhone,
+            whatsappWebhookUrl: resolvedWhatsappWebhookUrl,
             whatsappTemplate: resolvedTemplate,
             whatsappGroupInviteUrl: rawBotConfig.whatsappGroupInviteUrl || '',
             whatsappGroupJid: resolvedTargetJid,
@@ -569,15 +708,11 @@ export function createStatePersistence(dataDir: string) {
               Number.isFinite(rawBotConfig.maxAcceptablePingMs)
                 ? Math.max(20, Math.min(15000, Math.round(rawBotConfig.maxAcceptablePingMs)))
                 : 300,
-            telegramGroupEnabled: Boolean(rawBotConfig.telegramGroupEnabled),
-            telegramBotToken: sanitizeTelegramToken(rawBotConfig.telegramBotToken),
-            telegramBotTokenConfigured:
-              sanitizeTelegramToken(rawBotConfig.telegramBotToken).length > 0,
-            telegramChatId: sanitizeTelegramChatId(rawBotConfig.telegramChatId),
-            telegramGroupName:
-              typeof rawBotConfig.telegramGroupName === 'string'
-                ? rawBotConfig.telegramGroupName.trim().slice(0, 100)
-                : '',
+            telegramGroupEnabled: resolvedTelegramEnabled,
+            telegramBotToken: resolvedTelegramBotToken,
+            telegramBotTokenConfigured: resolvedTelegramBotToken.length > 0,
+            telegramChatId: resolvedTelegramChatId,
+            telegramGroupName: resolvedTelegramGroupName,
           };
 
           const groupForwardLog: GroupForwardEntry[] = Array.isArray(parsed.groupForwardLog)
@@ -632,13 +767,26 @@ export function createStatePersistence(dataDir: string) {
     console.log(
       `[MirrorConfig] Estado inicial carregado (${resolvedMirror.source}): destino="${resolvedMirror.config.targetGroupName}" · grupos=${resolvedMirror.config.groupMirror.sourceGroups.length} (${resolvedMirror.config.groupMirror.enabled ? 'ATIVO' : 'pausado'}) · canais=${resolvedMirror.config.channelMirror.sourceChannels.length} (${resolvedMirror.config.channelMirror.enabled ? 'ATIVO' : 'pausado'})`,
     );
+    console.log(
+      `[BotIntegration] Estado inicial pronto · WhatsApp="${initial.botConfig.whatsappPhone}" · Grupo="${initial.botConfig.whatsappGroupName}" · Intervalo=${initial.botConfig.scanIntervalSec}s · Telegram=${initial.botConfig.telegramGroupEnabled ? 'ATIVO' : 'inativo'} (token=${initial.botConfig.telegramBotTokenConfigured ? 'OK' : 'vazio'}, chatId=${initial.botConfig.telegramChatId ? 'OK' : 'vazio'})`,
+    );
+    const mirrorTemplateCandidate =
+      resolvedMirror.config.whatsappTemplate?.trim() ===
+      LEGACY_RENDER_DEFAULT_WHATSAPP_TEMPLATE.trim()
+        ? ''
+        : resolvedMirror.config.whatsappTemplate;
     initial.botConfig = {
       ...initial.botConfig,
       whatsappGroupJid: resolvedMirror.config.targetGroupJid,
-      whatsappGroupName: resolvedMirror.config.targetGroupName,
-      whatsappTemplate: isValidWhatsAppTemplateForDispatch(resolvedMirror.config.whatsappTemplate)
-        ? resolvedMirror.config.whatsappTemplate
-        : initial.botConfig.whatsappTemplate,
+      whatsappGroupName:
+        envDefaults.hasEnvWhatsappGroupName
+          ? envDefaults.whatsappGroupName
+          : resolvedMirror.config.targetGroupName || initial.botConfig.whatsappGroupName,
+      whatsappTemplate: envDefaults.hasEnvWhatsappTemplate
+        ? envDefaults.whatsappTemplate
+        : isValidWhatsAppTemplateForDispatch(mirrorTemplateCandidate)
+          ? mirrorTemplateCandidate
+          : initial.botConfig.whatsappTemplate,
       whatsappGroupMirror: sanitizeWhatsappGroupMirrorConfig(
         resolvedMirror.config.groupMirror,
         resolvedMirror.config.targetGroupJid,
