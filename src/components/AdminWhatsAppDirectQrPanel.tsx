@@ -133,14 +133,15 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
     };
   }, [isAdmin, status?.connected]);
 
-  // Auto-poll every 2.5s while connecting/waiting for QR scan, or every 6s while disconnected with a recoverable session
+  // Auto-poll while connecting/waiting for QR scan, pausing whenever the browser tab is hidden
   useEffect(() => {
     if (!status) return;
     const isBusyConnecting = status.status === 'connecting' || status.status === 'qr_ready';
     const hasRecoverable = !status.connected && (status.hasLocalSession || hasCloudBackup);
     if (!isBusyConnecting && !hasRecoverable) return;
-    const intervalMs = isBusyConnecting ? 2500 : 6000;
+    const intervalMs = isBusyConnecting ? 3500 : 12000;
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void fetchStatus();
     }, intervalMs);
     return () => window.clearInterval(timer);

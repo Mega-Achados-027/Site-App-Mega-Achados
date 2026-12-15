@@ -25,6 +25,20 @@ const MAGALU_STEALTH_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
 const MAGALU_CACHE_TTL_MS = 4 * 60 * 1000;
 
+let loggedPlaywrightDisabledOnce = false;
+
+export function isMagaluPlaywrightEnabled(): boolean {
+  return String(process.env.ENABLE_MAGALU_PLAYWRIGHT || 'false').trim().toLowerCase() === 'true';
+}
+
+function logPlaywrightDisabledOnce(): void {
+  if (loggedPlaywrightDisabledOnce) return;
+  loggedPlaywrightDisabledOnce = true;
+  console.log(
+    '[Magalu Scraper] Playwright/Chromium desativado por padrão (ENABLE_MAGALU_PLAYWRIGHT=false) para economizar banda e memória.',
+  );
+}
+
 interface RawMagaluOffer {
   productId: string;
   title: string;
@@ -253,6 +267,11 @@ async function scrapeMagaluTermsWithPlaywright(
   }
 
   if (termsToScrape.length === 0) {
+    return results;
+  }
+
+  if (!isMagaluPlaywrightEnabled()) {
+    logPlaywrightDisabledOnce();
     return results;
   }
 
@@ -520,6 +539,18 @@ export async function convertMagaluUrlWithPlaywright(
   let title = `Produto Magalu (${productId})`;
   let price: number | null = null;
   let imageUrl = '';
+
+  if (!isMagaluPlaywrightEnabled()) {
+    logPlaywrightDisabledOnce();
+    return {
+      productId,
+      title,
+      price,
+      imageUrl,
+      affiliateUrl,
+      rawUrl: url,
+    };
+  }
 
   await runSerializedPlaywright(async () => {
     let browser: Awaited<ReturnType<typeof import('playwright')['chromium']['launch']>> | null =

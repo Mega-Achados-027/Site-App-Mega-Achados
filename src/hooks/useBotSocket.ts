@@ -114,7 +114,10 @@ declare global {
   }
 }
 
-const MAX_DIAGNOSTIC_LOGS = 100;
+const MAX_DIAGNOSTIC_LOGS = 50;
+const MAX_IN_MEMORY_LOG_LINES = 50;
+const DELTA_HTTP_REFRESH_MIN_INTERVAL_MS = 15_000;
+const HIDDEN_TAB_WS_PAUSE_DELAY_MS = 10_000;
 const PROCESSING_DELAY_THRESHOLD_MS = 50; // >50ms synchronous JS processing budget
 const TRANSIT_LAG_THRESHOLD_MS = 1500; // >1.5s normalized transit lag
 export const BOTTLENECK_THRESHOLD_MS = 2000; // >2 seconds (2000ms) highlighted in red
@@ -501,7 +504,12 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
       if (!resp.ok) throw new Error('Falha ao carregar estado do servidor.');
       const rawText = await resp.text();
       const parseStart = performance.now();
-      const data = JSON.parse(rawText) as AppStateSnapshot;
+      const rawDataObj = JSON.parse(rawText) as AppStateSnapshot;
+      const data: AppStateSnapshot = {
+        ...rawDataObj,
+        groupForwardLog: (rawDataObj.groupForwardLog || []).slice(0, MAX_IN_MEMORY_LOG_LINES),
+        whatsappMirrorLog: (rawDataObj.whatsappMirrorLog || []).slice(0, MAX_IN_MEMORY_LOG_LINES),
+      };
       const parseEnd = performance.now();
       setState(data);
       setError(null);
@@ -525,7 +533,7 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
           rawClockDeltaMs: null,
           estimatedTransitLagMs: null,
           payloadSummary: summarizePayload('state:synced', data),
-          payload: data,
+          payload: null,
         },
         endHandlerPerfMs,
       );
@@ -562,22 +570,54 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
   useEffect(() => {
     let disposed = false;
     let reconnectAttempt = 0;
+    let pausedByHiddenTab = false;
+    let hiddenPauseTimer: number | null = null;
+    let deltaRefreshTimer: number | null = null;
+    let lastDeltaRefreshAtMs = Date.now();
+    let needsRefreshOnVisible = false;
+
+    const isTabHidden = () =>
+      typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
+    const scheduleThrottledDeltaRefresh = () => {
+      if (disposed) return;
+      if (isTabHidden()) {
+        needsRefreshOnVisible = true;
+        return;
+      }
+      const elapsed = Date.now() - lastDeltaRefreshAtMs;
+      if (elapsed >= DELTA_HTTP_REFRESH_MIN_INTERVAL_MS) {
+        lastDeltaRefreshAtMs = Date.now();
+        void fetchSnapshot();
+        return;
+      }
+      if (deltaRefreshTimer !== null) return;
+      deltaRefreshTimer = window.setTimeout(() => {
+        deltaRefreshTimer = null;
+        if (disposed || isTabHidden()) {
+          needsRefreshOnVisible = true;
+          return;
+        }
+        lastDeltaRefreshAtMs = Date.now();
+        void fetchSnapshot();
+      }, DELTA_HTTP_REFRESH_MIN_INTERVAL_MS - elapsed);
+    };
 
     void fetchSnapshot();
 
     const scheduleReconnect = () => {
-      if (disposed) return;
+      if (disposed || pausedByHiddenTab || isTabHidden()) return;
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
       }
-      const delayMs = Math.min(15000, 2000 * Math.pow(2, Math.min(reconnectAttempt, 3)));
+      const delayMs = Math.min(20000, 2500 * Math.pow(2, Math.min(reconnectAttempt, 3)));
       reconnectAttempt += 1;
       setConnectionState('reconnecting');
       reconnectTimerRef.current = window.setTimeout(connect, delayMs);
     };
 
     const connect = () => {
-      if (disposed) return;
+      if (disposed || pausedByHiddenTab || isTabHidden()) return;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${protocol}//${window.location.host}/ws`;
 
@@ -702,9 +742,66 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
 
           try {
             switch (msg.type) {
+              case 'ws:ready': {
+                const readyPayload = msg.payload as {
+                  whatsappQueueStatus?: WhatsappQueueStatus;
+                };
+                if (readyPayload?.whatsappQueueStatus) {
+                  setState((prev) =>
+                    prev
+                      ? {...prev, whatsappQueueStatus: readyPayload.whatsappQueueStatus}
+                      : prev,
+                  );
+                }
+                break;
+              }
+              case 'state:delta': {
+                scheduleThrottledDeltaRefresh();
+                break;
+              }
+              case 'log:delta': {
+                const delta = msg.payload as {
+                  stream?: 'groupForward' | 'whatsappMirror';
+                  latest?: GroupForwardEntry | WhatsappMirrorLogEntry | null;
+                };
+                if (delta?.stream === 'groupForward' && delta.latest) {
+                  const latestEntry = delta.latest as GroupForwardEntry;
+                  setState((prev) => {
+                    if (!prev) return prev;
+                    const rest = (prev.groupForwardLog || []).filter(
+                      (item) => item.id !== latestEntry.id,
+                    );
+                    return {
+                      ...prev,
+                      groupForwardLog: [latestEntry, ...rest].slice(0, MAX_IN_MEMORY_LOG_LINES),
+                    };
+                  });
+                } else if (delta?.stream === 'whatsappMirror' && delta.latest) {
+                  const latestEntry = delta.latest as WhatsappMirrorLogEntry;
+                  setState((prev) => {
+                    if (!prev) return prev;
+                    const rest = (prev.whatsappMirrorLog || []).filter(
+                      (item) => item.id !== latestEntry.id,
+                    );
+                    return {
+                      ...prev,
+                      whatsappMirrorLog: [latestEntry, ...rest].slice(0, MAX_IN_MEMORY_LOG_LINES),
+                    };
+                  });
+                }
+                break;
+              }
               case 'init':
               case 'state:synced': {
-                setState(msg.payload as AppStateSnapshot);
+                const snap = msg.payload as AppStateSnapshot;
+                setState({
+                  ...snap,
+                  groupForwardLog: (snap.groupForwardLog || []).slice(0, MAX_IN_MEMORY_LOG_LINES),
+                  whatsappMirrorLog: (snap.whatsappMirrorLog || []).slice(
+                    0,
+                    MAX_IN_MEMORY_LOG_LINES,
+                  ),
+                });
                 setIsLoading(false);
                 break;
               }
@@ -841,12 +938,18 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
                 break;
               }
               case 'groupForwardLog:synced': {
-                const groupForwardLog = msg.payload as GroupForwardEntry[];
+                const groupForwardLog = (msg.payload as GroupForwardEntry[]).slice(
+                  0,
+                  MAX_IN_MEMORY_LOG_LINES,
+                );
                 setState((prev) => (prev ? {...prev, groupForwardLog} : prev));
                 break;
               }
               case 'whatsappMirrorLog:synced': {
-                const whatsappMirrorLog = msg.payload as WhatsappMirrorLogEntry[];
+                const whatsappMirrorLog = (msg.payload as WhatsappMirrorLogEntry[]).slice(
+                  0,
+                  MAX_IN_MEMORY_LOG_LINES,
+                );
                 setState((prev) => (prev ? {...prev, whatsappMirrorLog} : prev));
                 break;
               }
@@ -871,14 +974,13 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
                   window.dispatchEvent(
                     new CustomEvent('megaachados:whatsapp-status-changed', {detail: payload}),
                   );
-                  if (payload?.connected || payload?.status === 'disconnected') {
-                    window.dispatchEvent(new CustomEvent('megaachados:whatsapp-session-restored'));
-                  }
                 }
                 break;
               }
-              case 'whatsappDirect:groups': {
+              case 'whatsappDirect:groups':
+              case 'whatsappDirect:groupsUpdated': {
                 const payload = msg.payload as {
+                  count?: number;
                   groups?: Array<{
                     id: string;
                     subject: string;
@@ -966,7 +1068,7 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
               rawClockDeltaMs,
               estimatedTransitLagMs,
               payloadSummary: summarizePayload(msg.type, msg.payload),
-              payload: msg.payload,
+              payload: null,
               errorDetail,
             },
             endPerfMs,
@@ -975,9 +1077,11 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
 
         ws.onclose = (closeEvent) => {
           console.debug(
-            `[useBotSocket][Diagnóstico] WebSocket fechado (code=${closeEvent.code}, reason=${closeEvent.reason || 'n/a'}, clean=${closeEvent.wasClean}). Agendando reconexão...`,
+            `[useBotSocket][Diagnóstico] WebSocket fechado (code=${closeEvent.code}, reason=${closeEvent.reason || 'n/a'}, clean=${closeEvent.wasClean}).`,
           );
-          scheduleReconnect();
+          if (!pausedByHiddenTab && !isTabHidden()) {
+            scheduleReconnect();
+          }
         };
 
         ws.onerror = (errEvent) => {
@@ -992,10 +1096,78 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
       }
     };
 
-    connect();
+    const handleVisibilityChange = () => {
+      if (disposed) return;
+      if (isTabHidden()) {
+        if (reconnectTimerRef.current !== null) {
+          window.clearTimeout(reconnectTimerRef.current);
+          reconnectTimerRef.current = null;
+        }
+        if (deltaRefreshTimer !== null) {
+          window.clearTimeout(deltaRefreshTimer);
+          deltaRefreshTimer = null;
+        }
+        if (hiddenPauseTimer === null) {
+          hiddenPauseTimer = window.setTimeout(() => {
+            hiddenPauseTimer = null;
+            if (!disposed && isTabHidden()) {
+              pausedByHiddenTab = true;
+              const activeWs = wsRef.current;
+              if (
+                activeWs &&
+                (activeWs.readyState === WebSocket.OPEN ||
+                  activeWs.readyState === WebSocket.CONNECTING)
+              ) {
+                activeWs.close(1000, 'tab_hidden');
+              }
+            }
+          }, HIDDEN_TAB_WS_PAUSE_DELAY_MS);
+        }
+      } else {
+        if (hiddenPauseTimer !== null) {
+          window.clearTimeout(hiddenPauseTimer);
+          hiddenPauseTimer = null;
+        }
+        const wasPaused = pausedByHiddenTab;
+        pausedByHiddenTab = false;
+        const activeWs = wsRef.current;
+        if (
+          !activeWs ||
+          activeWs.readyState === WebSocket.CLOSED ||
+          activeWs.readyState === WebSocket.CLOSING
+        ) {
+          reconnectAttempt = 0;
+          connect();
+        }
+        if (wasPaused || needsRefreshOnVisible) {
+          needsRefreshOnVisible = false;
+          lastDeltaRefreshAtMs = Date.now();
+          void fetchSnapshot();
+        }
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+
+    if (!isTabHidden()) {
+      connect();
+    } else {
+      pausedByHiddenTab = true;
+    }
 
     return () => {
       disposed = true;
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      if (hiddenPauseTimer !== null) {
+        window.clearTimeout(hiddenPauseTimer);
+      }
+      if (deltaRefreshTimer !== null) {
+        window.clearTimeout(deltaRefreshTimer);
+      }
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
       }

@@ -963,6 +963,60 @@ export function isAmazonStoreOrUrl(storeId?: string, rawUrl?: string): boolean {
   return /(?:^https?:\/\/)?(?:www\.|m\.)?(?:amazon\.com\.br|amzn\.to)\b/i.test(String(rawUrl || ''));
 }
 
+const AMAZON_CIRCUIT_BACKOFF_STEPS_MS = [
+  60_000, // 1 min
+  180_000, // 3 min
+  300_000, // 5 min
+  600_000, // 10 min
+  900_000, // 15 min
+];
+
+let amazonConsecutiveRateLimits = 0;
+let amazonCircuitOpenUntilMs = 0;
+
+function isAmazonCircuitOpen(): {open: boolean; remainingSec: number} {
+  const remainingMs = amazonCircuitOpenUntilMs - Date.now();
+  if (remainingMs > 0) {
+    return {open: true, remainingSec: Math.ceil(remainingMs / 1000)};
+  }
+  return {open: false, remainingSec: 0};
+}
+
+function recordAmazonHttpStatus(status: number, context: string): void {
+  if (status === 503 || status === 429) {
+    amazonConsecutiveRateLimits = Math.min(
+      amazonConsecutiveRateLimits + 1,
+      AMAZON_CIRCUIT_BACKOFF_STEPS_MS.length,
+    );
+    const delayMs =
+      AMAZON_CIRCUIT_BACKOFF_STEPS_MS[
+        Math.min(amazonConsecutiveRateLimits - 1, AMAZON_CIRCUIT_BACKOFF_STEPS_MS.length - 1)
+      ];
+    amazonCircuitOpenUntilMs = Date.now() + delayMs;
+    console.warn(
+      `[Amazon CircuitBreaker] HTTP ${status} em ${context} (falha #${amazonConsecutiveRateLimits}). Pausando consultas HTTP à Amazon por ${Math.round(delayMs / 1000)}s para economizar banda.`,
+    );
+    return;
+  }
+  if (status >= 200 && status < 400 && amazonConsecutiveRateLimits > 0) {
+    amazonConsecutiveRateLimits = 0;
+    amazonCircuitOpenUntilMs = 0;
+  }
+}
+
+export function getAmazonCircuitBreakerStatus(): {
+  open: boolean;
+  remainingSec: number;
+  consecutiveFailures: number;
+} {
+  const state = isAmazonCircuitOpen();
+  return {
+    open: state.open,
+    remainingSec: state.remainingSec,
+    consecutiveFailures: amazonConsecutiveRateLimits,
+  };
+}
+
 /**
  * Fetches the live Amazon BR product page and strictly extracts ONLY the One-Time Purchase
  * ("Compra única") BuyBox price, real strike-through reference price, coherent installments,
@@ -992,6 +1046,19 @@ export async function verifyAmazonLiveBuyBoxPrice(
     }
   }
 
+  const circuit = isAmazonCircuitOpen();
+  if (circuit.open) {
+    return {
+      canonicalUrl,
+      confirmedBuyBox: false,
+      unavailable: false,
+      isBotWall: true,
+      price: null,
+      referencePrice: null,
+      reason: `Circuit-breaker da Amazon ativo por mais ${circuit.remainingSec}s após HTTP 503/429`,
+    };
+  }
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 7500);
   try {
@@ -1006,6 +1073,8 @@ export async function verifyAmazonLiveBuyBoxPrice(
       },
       signal: controller.signal,
     });
+
+    recordAmazonHttpStatus(resp.status, 'verifyAmazonLiveBuyBoxPrice');
 
     if (resp.status === 404 || resp.status === 410) {
       const deadResult = {
@@ -1026,7 +1095,7 @@ export async function verifyAmazonLiveBuyBoxPrice(
         canonicalUrl,
         confirmedBuyBox: false,
         unavailable: false,
-        isBotWall: false,
+        isBotWall: resp.status === 503 || resp.status === 429,
         price: null,
         referencePrice: null,
         reason: `Falha HTTP ${resp.status} ao consultar BuyBox da Amazon`,
@@ -1035,6 +1104,9 @@ export async function verifyAmazonLiveBuyBoxPrice(
 
     const html = await resp.text();
     const parsed = extractAmazonBuyBoxDetails(html);
+    if (parsed.isBotWall) {
+      recordAmazonHttpStatus(503, 'verifyAmazonLiveBuyBoxPrice:botWall');
+    }
     const result = {...parsed, canonicalUrl};
 
     if (parsed.confirmedBuyBox || parsed.unavailable) {
@@ -1302,6 +1374,9 @@ export async function fetchLiveAmazonDeals(opts: {
   nowIso: string;
   expiresIso: string;
 }): Promise<AnnouncedDeal[]> {
+  if (isAmazonCircuitOpen().open) {
+    return [];
+  }
   const {query, fallbackCategory, store, nowIso, expiresIso} = opts;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 6500);
@@ -1317,6 +1392,7 @@ export async function fetchLiveAmazonDeals(opts: {
       },
       signal: controller.signal,
     });
+    recordAmazonHttpStatus(resp.status, 'fetchLiveAmazonDeals');
     if (!resp.ok) return [];
 
     const html = await resp.text();
@@ -2775,6 +2851,9 @@ export async function fetchLiveAmazonSearchOffer(
   query: string,
   store: StoreConfig,
 ): Promise<StoreLivePriceCandidate | null> {
+  if (isAmazonCircuitOpen().open) {
+    return null;
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5500);
   try {
@@ -2788,6 +2867,7 @@ export async function fetchLiveAmazonSearchOffer(
       },
       signal: controller.signal,
     });
+    recordAmazonHttpStatus(resp.status, 'fetchLiveAmazonSearchOffer');
     if (!resp.ok) return null;
 
     const html = await resp.text();

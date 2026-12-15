@@ -491,10 +491,11 @@ export function useCloudSessionSync() {
     window.addEventListener('online', handleVisibilityOrOnline);
     document.addEventListener('visibilitychange', handleVisibilityOrOnline);
 
-    // Periodic sync every 20s while admin has the site open so rotated Signal keys stay saved & any drop auto-recovers fast
+    // Periodic sync every 90s ONLY while tab is visible to conserve Render bandwidth
     const interval = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void runSync(false);
-    }, 20_000);
+    }, 90_000);
 
     return () => {
       cancelled = true;

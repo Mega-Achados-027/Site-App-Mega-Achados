@@ -130,14 +130,18 @@ export interface IncomingWhatsappChannelMessage {
   downloadImage: () => Promise<IncomingWhatsappMediaBuffer | null>;
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.resolve(process.cwd(), 'data');
 const PUBLIC_DIR = path.resolve(process.cwd(), 'public');
 const AUTH_DIR = process.env.WHATSAPP_AUTH_DIR
   ? path.resolve(process.env.WHATSAPP_AUTH_DIR)
   : path.join(DATA_DIR, 'whatsapp-auth');
 const LAST_GOOD_BUNDLE_FILE = path.join(DATA_DIR, 'whatsapp-last-good-bundle.txt');
+const GROUPS_CACHE_FILE = path.join(DATA_DIR, 'whatsapp-groups-cache.json');
+const GROUPS_DISK_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const SILENT_LOGGER = pino({level: 'silent'});
-const GROUP_METADATA_TTL_MS = 5 * 60 * 1000;
+const GROUP_METADATA_TTL_MS = 30 * 60 * 1000;
 const MAX_STORED_SENT_MESSAGES = 150;
 const MAX_BACKUP_BUNDLE_CHARS = 860_000;
 const MAX_BACKUP_RAW_BYTES = 1_800_000;
@@ -185,6 +189,57 @@ let connectedName: string | null = null;
 let connectedAt: string | null = null;
 let lastError: string | null = null;
 let cachedGroups: WhatsappDirectGroup[] = [];
+let cachedGroupsUpdatedAtMs = 0;
+
+function loadGroupsCacheFromDisk(): void {
+  try {
+    if (!fs.existsSync(GROUPS_CACHE_FILE)) return;
+    const raw = fs.readFileSync(GROUPS_CACHE_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as {
+      updatedAtMs?: number;
+      groups?: WhatsappDirectGroup[];
+    };
+    if (!Array.isArray(parsed?.groups) || parsed.groups.length === 0) return;
+    const valid = parsed.groups.filter(
+      (g) => g && typeof g.id === 'string' && g.id.endsWith('@g.us') && typeof g.subject === 'string',
+    );
+    if (valid.length === 0) return;
+    cachedGroups = valid;
+    cachedGroupsUpdatedAtMs =
+      typeof parsed.updatedAtMs === 'number' && Number.isFinite(parsed.updatedAtMs)
+        ? parsed.updatedAtMs
+        : Date.now();
+  } catch {
+    // Non-fatal: ignore unreadable or corrupt cache
+  }
+}
+
+function saveGroupsCacheToDisk(groups: WhatsappDirectGroup[]): void {
+  try {
+    fs.mkdirSync(path.dirname(GROUPS_CACHE_FILE), {recursive: true});
+    const payload = JSON.stringify({
+      updatedAtMs: Date.now(),
+      groups,
+    });
+    fs.writeFileSync(GROUPS_CACHE_FILE, payload, 'utf8');
+  } catch {
+    // Non-fatal disk cache write failure
+  }
+}
+
+function clearGroupsCacheOnDisk(): void {
+  cachedGroups = [];
+  cachedGroupsUpdatedAtMs = 0;
+  try {
+    if (fs.existsSync(GROUPS_CACHE_FILE)) {
+      fs.unlinkSync(GROUPS_CACHE_FILE);
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+loadGroupsCacheFromDisk();
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let connectingWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
 let revisionBumpTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2082,6 +2137,7 @@ export async function startWhatsappDirectConnection(options?: {
         ? Browsers.macOS('Chrome')
         : Browsers.ubuntu('Chrome'),
       syncFullHistory: false,
+      shouldSyncHistoryMessage: () => false,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
       connectTimeoutMs: 25_000,
@@ -2381,8 +2437,19 @@ export async function startWhatsappDirectConnection(options?: {
         );
         bumpSessionRevisionDebounced(true);
         signalReady();
-        // Preload groups & group metadata cache right after connecting (server.ts also orchestrates group resolution + queue startup)
-        void listWhatsappDirectGroups({forceRefresh: true}).catch(() => {});
+        // Reuse disk-cached groups on reconnect to save bandwidth; only fetch live if cache is empty/stale
+        const isGroupCacheFresh =
+          cachedGroups.length > 0 && Date.now() - cachedGroupsUpdatedAtMs < GROUPS_DISK_CACHE_TTL_MS;
+        if (isGroupCacheFresh) {
+          logWa(
+            'info',
+            'groups-cache-hit',
+            `Reutilizando ${cachedGroups.length} grupo(s) do cache local em disco na reconexão (economizando banda).`,
+          );
+          notifyStatusChange();
+        } else {
+          void listWhatsappDirectGroups({forceRefresh: false}).catch(() => {});
+        }
       }
 
       if (connection === 'close') {
@@ -2412,7 +2479,7 @@ export async function startWhatsappDirectConnection(options?: {
           connectedPhone = null;
           connectedName = null;
           connectedAt = null;
-          cachedGroups = [];
+          clearGroupsCacheOnDisk();
           groupMetadataCache.clear();
           notifyStatusChange();
           signalReady();
@@ -2445,7 +2512,7 @@ export async function startWhatsappDirectConnection(options?: {
           connectedPhone = null;
           connectedName = null;
           connectedAt = null;
-          cachedGroups = [];
+          clearGroupsCacheOnDisk();
           groupMetadataCache.clear();
           lastError = `Sessão deslogada no celular (erro ${reasonCode}). Escaneie um novo QR Code para reconectar o WhatsApp.`;
           recordWhatsappHealthLog(
@@ -2733,14 +2800,19 @@ export async function listWhatsappDirectGroups(options?: {
   forceRefresh?: boolean;
 }): Promise<WhatsappDirectGroup[]> {
   if (!isWhatsappDirectConnected() || !activeSock) {
-    return [];
+    return [...cachedGroups];
   }
   const forceRefresh = Boolean(options?.forceRefresh);
+  const cacheFresh =
+    cachedGroups.length > 0 && Date.now() - cachedGroupsUpdatedAtMs < GROUPS_DISK_CACHE_TTL_MS;
+  if (!forceRefresh && cacheFresh) {
+    return [...cachedGroups];
+  }
   const maxAttempts = forceRefresh ? 2 : 1;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (!isWhatsappDirectConnected() || !activeSock) {
-      return [];
+      return [...cachedGroups];
     }
     try {
       const participating = await withTimeout(
@@ -2775,14 +2847,18 @@ export async function listWhatsappDirectGroups(options?: {
         continue;
       }
 
-      cachedGroups = list;
+      if (list.length > 0) {
+        cachedGroups = list;
+        cachedGroupsUpdatedAtMs = Date.now();
+        saveGroupsCacheToDisk(list);
+      }
       logWa(
         'info',
         'groups-sync',
-        `${list.length} grupo(s) carregado(s) diretamente do WhatsApp conectado.`,
+        `${list.length} grupo(s) carregado(s) diretamente do WhatsApp conectado e salvo(s) em cache local.`,
       );
       notifyStatusChange();
-      return list;
+      return list.length > 0 ? list : [...cachedGroups];
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       logWa(

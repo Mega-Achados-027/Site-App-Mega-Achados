@@ -58,11 +58,16 @@ import {
   isTelegramGroupReady,
   sanitizeBotConfigForClient,
 } from './server-utils/telegramGroupSender.ts';
+import {
+  httpCompressionMiddleware,
+  sanitizeOfferImageUrl,
+  stripBase64Images,
+} from './server-utils/httpCompression.ts';
 import type {AppStateSnapshot, BotConfig} from './src/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const PORT = Number(process.env.PORT) || 3000;
+const PORT = Number(process.env.PORT) || 8080;
 const SERVER_BOOT_ID = crypto.randomUUID();
 const DATA_DIR = process.env.DATA_DIR
   ? path.resolve(process.env.DATA_DIR)
@@ -71,22 +76,239 @@ const DATA_DIR = process.env.DATA_DIR
 const customerWatchesDb = loadCustomerWatchesDb();
 const {loadState, saveState, flushStateSync} = createStatePersistence(DATA_DIR);
 
-// --- Runtime State, Greeting Window & WebSocket Broadcast ---
+// --- Runtime State, Greeting Window & Lightweight Delta WebSocket Broadcast ---
 
 const state: AppStateSnapshot = loadState();
 const clients = new Set<WebSocket>();
+const WS_THROTTLE_MS = 2_000;
+const MAX_STATE_LOG_ITEMS = 50;
 
-function broadcast(type: string, payload: unknown) {
-  const safePayload =
-    (type === 'bot:updated' || type === 'botConfig:synced') && payload && typeof payload === 'object'
-      ? sanitizeBotConfigForClient(payload as BotConfig)
-      : payload;
-  const message = JSON.stringify({type, payload: safePayload, timestamp: new Date().toISOString()});
+const wsLastEmitAt = new Map<string, number>();
+const wsLastSentJson = new Map<string, string>();
+const wsPendingTimers = new Map<string, NodeJS.Timeout>();
+const wsPendingMessages = new Map<string, {wireType: string; payload: unknown}>();
+
+function hasOpenWsClient(): boolean {
+  if (clients.size === 0) return false;
+  for (const client of clients) {
+    if (client.readyState === WebSocket.OPEN) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function sendRawWsFrame(wireType: string, payload: unknown, dedupeKey?: string): void {
+  if (!hasOpenWsClient()) return;
+  const sanitized = stripBase64Images(payload);
+  const bodyJson = JSON.stringify(sanitized);
+  if (dedupeKey && wsLastSentJson.get(dedupeKey) === bodyJson) {
+    return;
+  }
+  if (dedupeKey) {
+    wsLastSentJson.set(dedupeKey, bodyJson);
+  }
+  const message = JSON.stringify({
+    type: wireType,
+    payload: sanitized,
+    timestamp: new Date().toISOString(),
+  });
   for (const client of clients) {
     if (client.readyState === WebSocket.OPEN) {
       client.send(message);
     }
   }
+}
+
+function emitThrottledWsEvent(
+  throttleKey: string,
+  wireType: string,
+  payload: unknown,
+  options?: {immediate?: boolean; dedupe?: boolean},
+): void {
+  if (!hasOpenWsClient()) return;
+  const now = Date.now();
+  const lastAt = wsLastEmitAt.get(throttleKey) || 0;
+  const elapsed = now - lastAt;
+  const dedupeKey = options?.dedupe ? throttleKey : undefined;
+
+  if (options?.immediate || elapsed >= WS_THROTTLE_MS) {
+    const existingTimer = wsPendingTimers.get(throttleKey);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      wsPendingTimers.delete(throttleKey);
+    }
+    wsPendingMessages.delete(throttleKey);
+    wsLastEmitAt.set(throttleKey, now);
+    sendRawWsFrame(wireType, payload, dedupeKey);
+    return;
+  }
+
+  wsPendingMessages.set(throttleKey, {wireType, payload});
+  if (!wsPendingTimers.has(throttleKey)) {
+    const waitMs = Math.max(250, WS_THROTTLE_MS - elapsed);
+    const timer = setTimeout(() => {
+      wsPendingTimers.delete(throttleKey);
+      const pending = wsPendingMessages.get(throttleKey);
+      wsPendingMessages.delete(throttleKey);
+      if (!pending || !hasOpenWsClient()) return;
+      wsLastEmitAt.set(throttleKey, Date.now());
+      sendRawWsFrame(pending.wireType, pending.payload, dedupeKey);
+    }, waitMs);
+    timer.unref?.();
+    wsPendingTimers.set(throttleKey, timer);
+  }
+}
+
+function compactLogEntry(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const entry = raw as Record<string, unknown>;
+  const compact: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(entry)) {
+    if (key === 'imageUrl' || key === 'mediaUrl') {
+      const cleanUrl = sanitizeOfferImageUrl(val);
+      if (cleanUrl) compact[key] = cleanUrl;
+      continue;
+    }
+    if (typeof val === 'string') {
+      if (/^data:image\//i.test(val)) continue;
+      compact[key] = val.length > 220 ? `${val.slice(0, 217)}...` : val;
+    } else if (
+      typeof val === 'number' ||
+      typeof val === 'boolean' ||
+      val === null
+    ) {
+      compact[key] = val;
+    } else if (Array.isArray(val) && val.length <= 6) {
+      compact[key] = val.map((item) =>
+        typeof item === 'string' ? item.slice(0, 120) : item,
+      );
+    }
+  }
+  return compact;
+}
+
+function broadcast(type: string, payload: unknown) {
+  // Never serialize or emit anything over WebSocket when no admin/client panel is open
+  if (!hasOpenWsClient()) return;
+
+  // Never push full group caches over WebSocket — send tiny counter/active-group delta only
+  if (type === 'whatsappDirect:groups') {
+    const obj = (payload && typeof payload === 'object' ? payload : {}) as {
+      groups?: unknown[];
+      count?: number;
+      activeGroupJid?: string;
+      activeGroupName?: string;
+    };
+    const count =
+      typeof obj.count === 'number'
+        ? obj.count
+        : Array.isArray(obj.groups)
+          ? obj.groups.length
+          : 0;
+    emitThrottledWsEvent(
+      'whatsappDirect:groupsUpdated',
+      'whatsappDirect:groupsUpdated',
+      {
+        count,
+        activeGroupJid: obj.activeGroupJid || '',
+        activeGroupName: obj.activeGroupName || '',
+      },
+      {dedupe: true},
+    );
+    return;
+  }
+
+  // Never push full log arrays — emit a single throttled (>=2s) summarized log line
+  if (type === 'groupForwardLog:synced' || type === 'whatsappMirrorLog:synced') {
+    const stream = type === 'groupForwardLog:synced' ? 'groupForward' : 'whatsappMirror';
+    const arr = Array.isArray(payload) ? payload : [];
+    emitThrottledWsEvent(
+      `log:${stream}`,
+      'log:delta',
+      {
+        stream,
+        totalCount: arr.length,
+        latest: arr.length > 0 ? compactLogEntry(arr[0]) : null,
+      },
+      {dedupe: true},
+    );
+    return;
+  }
+
+  // Never push full product/deal/coupon/alert/state arrays — emit lightweight invalidation deltas
+  if (
+    type === 'products:synced' ||
+    type === 'announcedDeals:synced' ||
+    type === 'coupons:synced' ||
+    type === 'alerts:synced' ||
+    type === 'state:synced'
+  ) {
+    const scope =
+      type === 'products:synced'
+        ? 'products'
+        : type === 'announcedDeals:synced'
+          ? 'deals'
+          : type === 'coupons:synced'
+            ? 'coupons'
+            : type === 'alerts:synced'
+              ? 'alerts'
+              : 'all';
+    const count = Array.isArray(payload)
+      ? payload.length
+      : type === 'state:synced'
+        ? state.announcedDeals.length
+        : 0;
+    emitThrottledWsEvent(
+      `state:${scope}`,
+      'state:delta',
+      {
+        scope,
+        count,
+        dealsCount: state.announcedDeals.length,
+        productsCount: state.products.length,
+        couponsCount: state.coupons.length,
+        updatedAt: new Date().toISOString(),
+      },
+    );
+    return;
+  }
+
+  if (type === 'whatsappQueue:synced') {
+    emitThrottledWsEvent('whatsappQueue:synced', 'whatsappQueue:synced', payload, {
+      dedupe: true,
+    });
+    return;
+  }
+
+  if (type === 'whatsappDirect:status') {
+    const statusObj = (payload && typeof payload === 'object' ? payload : {}) as Record<
+      string,
+      unknown
+    >;
+    const minimalStatus = {
+      status: statusObj.status,
+      connected: Boolean(statusObj.connected),
+      connectedPhone: statusObj.connectedPhone ?? null,
+      connectedName: statusObj.connectedName ?? null,
+      connectedAt: statusObj.connectedAt ?? null,
+      groupsCount: typeof statusObj.groupsCount === 'number' ? statusObj.groupsCount : 0,
+      lastError: statusObj.lastError ?? null,
+      activeGroupJid: statusObj.activeGroupJid ?? '',
+      activeGroupName: statusObj.activeGroupName ?? '',
+    };
+    emitThrottledWsEvent('whatsappDirect:status', 'whatsappDirect:status', minimalStatus, {
+      dedupe: true,
+    });
+    return;
+  }
+
+  const safePayload =
+    (type === 'bot:updated' || type === 'botConfig:synced') && payload && typeof payload === 'object'
+      ? sanitizeBotConfigForClient(payload as BotConfig)
+      : payload;
+
+  emitThrottledWsEvent(`evt:${type}`, type, safePayload);
 }
 
 function applyFirstPeriodGreeting(
@@ -146,11 +368,23 @@ whatsappEngine = createWhatsappDispatchEngine({
 });
 
 function getPublicStatePayload(): AppStateSnapshot {
-  return {
+  const sanitizedProducts = state.products.map((p) => {
+    const cleanImg = sanitizeOfferImageUrl(p.imageUrl);
+    return cleanImg === p.imageUrl ? p : {...p, imageUrl: cleanImg};
+  });
+  const sanitizedDeals = state.announcedDeals.map((d) => {
+    const cleanImg = sanitizeOfferImageUrl(d.imageUrl);
+    return cleanImg === d.imageUrl ? d : {...d, imageUrl: cleanImg};
+  });
+  return stripBase64Images({
     ...state,
+    products: sanitizedProducts,
+    announcedDeals: sanitizedDeals,
+    groupForwardLog: (state.groupForwardLog || []).slice(0, MAX_STATE_LOG_ITEMS),
+    whatsappMirrorLog: (state.whatsappMirrorLog || []).slice(0, MAX_STATE_LOG_ITEMS),
     botConfig: sanitizeBotConfigForClient(state.botConfig),
     whatsappQueueStatus: whatsappEngine.getWhatsappQueueStatus(),
-  };
+  });
 }
 
 // Prune any expired or invalid deals immediately on boot
@@ -161,6 +395,7 @@ radarEngine.pruneExpiredAndInvalidDeals(false);
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+  app.use(httpCompressionMiddleware());
   app.use(express.json({limit: '2mb'}));
   app.use(
     (
@@ -225,16 +460,9 @@ async function startServer() {
     fallbackGroups?: WhatsappDiscoveredGroupLike[],
   ): void {
     const cached = getCachedWhatsappDirectGroups();
-    const groupsPayload =
-      cached.length > 0
-        ? cached
-        : (fallbackGroups || []).map((g) => ({
-            id: g.id,
-            subject: g.subject,
-            size: 0,
-          }));
+    const count = cached.length > 0 ? cached.length : (fallbackGroups || []).length;
     broadcast('whatsappDirect:groups', {
-      groups: groupsPayload,
+      count,
       activeGroupJid: String(state.botConfig.whatsappGroupJid || '').trim(),
       activeGroupName:
         String(state.botConfig.whatsappGroupName || '').trim() || DEFAULT_MIRROR_TARGET_GROUP_NAME,
@@ -281,7 +509,7 @@ async function startServer() {
         opts?.liveGroups !== undefined
           ? opts.liveGroups
           : isWhatsappDirectConnected()
-            ? await listWhatsappDirectGroups({forceRefresh: true}).catch(() => [])
+            ? await listWhatsappDirectGroups({forceRefresh: false}).catch(() => [])
             : [];
       const liveChannels =
         opts?.liveChannels !== undefined
@@ -379,9 +607,14 @@ async function startServer() {
     dispatchOptionalWebhook,
   });
 
-  // HTTP + WebSocket Server
+  // HTTP + WebSocket Server (with perMessageDeflate compression and lightweight handshake)
   const server = http.createServer(app);
-  const wss = new WebSocketServer({noServer: true});
+  const wss = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: {
+      threshold: 256,
+    },
+  });
 
   server.on('upgrade', (req, socket, head) => {
     const pathname = new URL(req.url || '/', 'http://localhost').pathname;
@@ -394,10 +627,17 @@ async function startServer() {
 
   wss.on('connection', (ws) => {
     clients.add(ws);
+    // Lightweight handshake only — never dump full state/caches over WebSocket
     ws.send(
       JSON.stringify({
-        type: 'init',
-        payload: getPublicStatePayload(),
+        type: 'ws:ready',
+        payload: {
+          serverBootId: SERVER_BOOT_ID,
+          dealsCount: state.announcedDeals.length,
+          productsCount: state.products.length,
+          couponsCount: state.coupons.length,
+          whatsappQueueStatus: whatsappEngine.getWhatsappQueueStatus(),
+        },
         timestamp: new Date().toISOString(),
       }),
     );
@@ -721,7 +961,28 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        etag: true,
+        lastModified: true,
+        setHeaders: (res, filePath) => {
+          const normalized = filePath.replace(/\\/g, '/');
+          if (normalized.includes('/assets/')) {
+            // Vite hashed bundles are immutable — cache for 1 year to slash repeat downloads
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (
+            normalized.endsWith('/index.html') ||
+            normalized.endsWith('/sw.js') ||
+            normalized.endsWith('/registerSW.js') ||
+            normalized.endsWith('/dev-sw.js')
+          ) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+          }
+        },
+      }),
+    );
     app.get('/dev-sw.js', (_req, res) => {
       res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
@@ -730,6 +991,7 @@ async function startServer() {
       );
     });
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

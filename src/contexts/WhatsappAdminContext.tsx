@@ -286,7 +286,11 @@ export const WhatsappAdminProvider: React.FC<{children: React.ReactNode}> = ({ch
       }
       if (!isConn && detail.status === 'disconnected') {
         setGroups([]);
-      } else if (isConn && groupsCountRef.current === 0) {
+      } else if (
+        isConn &&
+        groupsCountRef.current === 0 &&
+        (typeof document === 'undefined' || document.visibilityState === 'visible')
+      ) {
         void refreshBootstrap();
       }
     };
@@ -294,6 +298,7 @@ export const WhatsappAdminProvider: React.FC<{children: React.ReactNode}> = ({ch
     const onGroupsUpdated = (ev: Event) => {
       const detail = (
         ev as CustomEvent<{
+          count?: number;
           groups?: WhatsappDirectGroup[];
           activeGroupJid?: string;
           activeGroupName?: string;
@@ -304,6 +309,15 @@ export const WhatsappAdminProvider: React.FC<{children: React.ReactNode}> = ({ch
         setGroups(detail.groups);
         setGroupsError(null);
         setStatus((prev) => (prev ? {...prev, groupsCount: detail.groups!.length} : prev));
+      } else if (typeof detail.count === 'number') {
+        setStatus((prev) => (prev ? {...prev, groupsCount: detail.count!} : prev));
+        if (
+          detail.count > 0 &&
+          groupsCountRef.current === 0 &&
+          (typeof document === 'undefined' || document.visibilityState === 'visible')
+        ) {
+          void refreshBootstrap();
+        }
       }
       if (typeof detail.activeGroupJid === 'string') {
         setActiveGroupJid(detail.activeGroupJid);
@@ -314,6 +328,7 @@ export const WhatsappAdminProvider: React.FC<{children: React.ReactNode}> = ({ch
     };
 
     const onSessionRestored = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void refreshBootstrap();
     };
 

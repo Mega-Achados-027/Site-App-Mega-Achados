@@ -46,7 +46,7 @@ interface WhatsappStatusWithHealth {
   health?: WhatsappConnectionHealthSummary;
 }
 
-const CHECK_INTERVAL_SEC = 20;
+const CHECK_INTERVAL_SEC = 60;
 
 function formatExactDateTime(iso: string | null | undefined): string {
   if (!iso) return 'Ainda não registrado';
@@ -177,11 +177,13 @@ export const WhatsAppConnectionHealthMonitor: React.FC = () => {
     void runHealthProbe('periodic');
 
     const handleSessionRestored = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void runHealthProbe('periodic');
     };
     window.addEventListener('megaachados:whatsapp-session-restored', handleSessionRestored);
 
     const countdownTimer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       setNextCheckInSec((prev) => {
         if (prev <= 1) {
           void runHealthProbe('periodic');
