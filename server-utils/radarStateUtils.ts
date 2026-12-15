@@ -349,7 +349,9 @@ export function buildMonitoredProductFromAnnouncedDeal(
     updatedAt: nowIso,
   };
 
-  const peerStores = stores.filter((s) => s.active && s.id !== deal.storeId).slice(0, 3);
+  const peerStores = stores
+    .filter((s) => s.active && s.id !== deal.storeId && s.id !== 'shopee')
+    .slice(0, 3);
   const seedSource = deal.productId || deal.productName;
   let seedBase = 0;
   for (let i = 0; i < seedSource.length; i++) {

@@ -73,7 +73,63 @@ function normalizeMagazineVoceToMagalu(rawUrl: string): string {
   }
 }
 
-function canonicalizeShopeeProductUrl(rawUrl: string): string {
+export function extractShopeeIdsFromUrl(rawUrl: string): {shopId?: string; itemId: string} | null {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return null;
+
+  // Support shopee:// deep links (e.g., from af_dp)
+  const deepMatch = trimmed.match(/shopee:\/\/(?:product|item)\/(\d+)\/(\d+)/i);
+  if (deepMatch) {
+    return {shopId: deepMatch[1], itemId: deepMatch[2]};
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (!host.includes('shopee.')) return null;
+
+    const pathLower = parsed.pathname.toLowerCase();
+    if (pathLower === '/search' || pathLower.startsWith('/search/') || parsed.searchParams.has('keyword')) {
+      return null;
+    }
+
+    const opaanlpMatch = parsed.pathname.match(/^\/opaanlp\/(\d+)\/(\d+)(?:\/|$)/i);
+    if (opaanlpMatch) {
+      return {shopId: opaanlpMatch[1], itemId: opaanlpMatch[2]};
+    }
+
+    const productMatch = parsed.pathname.match(
+      /^\/(?:universal-link\/)?product\/(\d+)\/(\d+)(?:\/|$)/i,
+    );
+    if (productMatch) {
+      return {shopId: productMatch[1], itemId: productMatch[2]};
+    }
+
+    const slugItemMatch = parsed.pathname.match(
+      /^\/(?:universal-link\/)?[^/]*-i\.(\d+)\.(\d+)(?:\/|$)/i,
+    );
+    if (slugItemMatch) {
+      return {shopId: slugItemMatch[1], itemId: slugItemMatch[2]};
+    }
+
+    const bareItemPathMatch = parsed.pathname.match(/^\/(?:universal-link\/)?i\.(\d+)\.(\d+)(?:\/|$)/i);
+    if (bareItemPathMatch) {
+      return {shopId: bareItemPathMatch[1], itemId: bareItemPathMatch[2]};
+    }
+
+    const qShopId = (parsed.searchParams.get('shopid') || parsed.searchParams.get('shop_id') || '').trim();
+    const qItemId = (parsed.searchParams.get('itemid') || parsed.searchParams.get('item_id') || '').trim();
+    if (/^\d{4,}$/.test(qShopId) && /^\d{4,}$/.test(qItemId)) {
+      return {shopId: qShopId, itemId: qItemId};
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function canonicalizeShopeeProductUrl(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);
     const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
@@ -102,10 +158,164 @@ function canonicalizeShopeeProductUrl(rawUrl: string): string {
     if (slugItemMatch) {
       return `https://${cleanHost}/${slugItemMatch[1]}`;
     }
+    const ids = extractShopeeIdsFromUrl(rawUrl);
+    if (ids?.shopId && ids.itemId) {
+      return `https://${cleanHost}/product/${ids.shopId}/${ids.itemId}`;
+    }
     return rawUrl;
   } catch {
     return rawUrl;
   }
+}
+
+export function isDirectShopeeProductUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (
+      !host.includes('shopee.') ||
+      host === 's.shopee.com.br' ||
+      host === 'shp.ee' ||
+      host === 'shope.ee'
+    ) {
+      return false;
+    }
+    const pathLower = parsed.pathname.toLowerCase();
+    if (
+      pathLower === '/search' ||
+      pathLower.startsWith('/search/') ||
+      pathLower.startsWith('/coll/') ||
+      pathLower.startsWith('/buyer/login') ||
+      pathLower.startsWith('/verify/') ||
+      pathLower.startsWith('/universal-link') ||
+      parsed.searchParams.has('keyword')
+    ) {
+      return false;
+    }
+    return (
+      /-i\.\d+\.\d+/i.test(parsed.pathname) ||
+      /\/product\/\d+\/\d+/i.test(parsed.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isShopeeSearchUrl(rawUrl: string): boolean {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (host.includes('shopee.')) {
+      const pathLower = parsed.pathname.toLowerCase();
+      if (
+        pathLower === '/search' ||
+        pathLower.startsWith('/search/') ||
+        parsed.searchParams.has('keyword')
+      ) {
+        return true;
+      }
+    }
+  } catch {
+    // Fallback to regex check below
+  }
+  const lower = trimmed.toLowerCase();
+  if (/shopee\.[a-z.]+\/search(?:[/?#]|$)/i.test(lower)) return true;
+  if (/shopee\.[a-z.]+%2fsearch(?:%3f|%2f|$)/i.test(lower)) return true;
+  return false;
+}
+
+export function containsBlockedShopeeSearchUrl(textOrUrl: string | null | undefined): boolean {
+  const raw = String(textOrUrl || '').trim();
+  if (!raw) return false;
+  if (isShopeeSearchUrl(raw)) return true;
+  if (/shopee\.[a-z.]+\/search\b/i.test(raw)) return true;
+  if (/shopee\.[a-z.]+%2fsearch\b/i.test(raw)) return true;
+  if (/shopee\.[a-z.]+\/?\?[^\s]*\bkeyword=/i.test(raw)) return true;
+  const urls = raw.match(/https?:\/\/[^\s<>"'\])]+/gi) || [];
+  for (const u of urls) {
+    if (isShopeeSearchUrl(u.replace(/[.,;!?)]+$/, ''))) return true;
+  }
+  return false;
+}
+
+/**
+ * Normalizes Shopee image values returned by Open API or scrapers.
+ * Shopee sometimes returns bare image hashes (e.g. "br-11134207-7r98o-...") or
+ * protocol-relative URLs ("//cf.shopee.com.br/file/...").
+ */
+export function normalizeShopeeImageUrl(raw: unknown): string {
+  const val = String(raw || '').trim();
+  if (!val) return '';
+  if (/^https?:\/\//i.test(val)) return val;
+  if (val.startsWith('//')) return `https:${val}`;
+  // Bare Shopee image hash (no spaces, no protocol, typical prefixes like br-/sg-/cn-/my-/id- or hex hash)
+  if (
+    !/\s/.test(val) &&
+    !val.includes('/') &&
+    (/^(?:br|sg|cn|my|id|th|vn|ph|tw)-\d{5,}-[a-z0-9_-]{8,}$/i.test(val) ||
+      /^[a-f0-9]{20,40}(?:_tn)?(?:\.[a-z0-9]+)?$/i.test(val) ||
+      /^[a-z0-9]{20,48}$/i.test(val))
+  ) {
+    const cleanHash = val.replace(/_tn$/i, '');
+    return `https://down-br.img.susercontent.com/file/${cleanHash}`;
+  }
+  return '';
+}
+
+/**
+ * Builds an ordered list of Shopee CDN fallback URLs for resilient image downloads.
+ * Handles bare hashes, down-br.img.susercontent.com <-> cf.shopee.com.br fallback,
+ * and strips thumbnail/resize suffixes that often cause 403/404.
+ */
+export function buildShopeeImageFallbackUrls(raw: string): string[] {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return [];
+  const normalized = normalizeShopeeImageUrl(trimmed) || trimmed;
+
+  const isShopeeCdn =
+    /susercontent\.com|cf\.shopee\.|shopee\.com\.br\/file\//i.test(normalized);
+  if (!isShopeeCdn) {
+    return [normalized];
+  }
+
+  const candidates: string[] = [];
+  const add = (u: string) => {
+    const clean = u.trim();
+    if (clean && !candidates.includes(clean)) candidates.push(clean);
+  };
+
+  try {
+    const parsed = new URL(normalized);
+    const fileMatch = parsed.pathname.match(/\/file\/([^/?#]+)/i);
+    if (fileMatch?.[1]) {
+      const rawFileId = fileMatch[1];
+      const baseFileId = rawFileId
+        .replace(/@resize_w\d+[^/?#]*/i, '')
+        .replace(/_tn(?=\.[a-z0-9]+$|$)/i, '');
+
+      // Prefer primary full-res BR CDN, then classic cf.shopee.com.br, then ws-br CDN
+      add(`https://down-br.img.susercontent.com/file/${baseFileId}`);
+      add(`https://cf.shopee.com.br/file/${baseFileId}`);
+      add(`https://down-ws-br.img.susercontent.com/file/${baseFileId}`);
+      if (baseFileId !== rawFileId) {
+        add(`https://down-br.img.susercontent.com/file/${rawFileId}`);
+        add(`https://cf.shopee.com.br/file/${rawFileId}`);
+      }
+      // If fileId ends with .webp or .jpeg, also try without extension (Shopee serves JPEG by hash)
+      const noExt = baseFileId.replace(/\.(?:webp|jpe?g|png)$/i, '');
+      if (noExt && noExt !== baseFileId) {
+        add(`https://down-br.img.susercontent.com/file/${noExt}`);
+        add(`https://cf.shopee.com.br/file/${noExt}`);
+      }
+    }
+  } catch {
+    // Keep normalized fallback below
+  }
+
+  add(normalized);
+  return candidates;
 }
 
 export function normalizeKnownAffiliatePath(rawUrl: string): string {
@@ -169,10 +379,16 @@ export function isBlockedOrUnwrappedCompetitorUrl(urlStr: string): boolean {
 
     if (host.includes('shopee.')) {
       if (
+        pathLower === '/search' ||
+        pathLower.startsWith('/search/') ||
+        parsed.searchParams.has('keyword') ||
         pathLower.startsWith('/coll/') ||
         pathLower.startsWith('/buyer/login') ||
         pathLower.startsWith('/verify/') ||
-        pathLower.startsWith('/universal-link')
+        pathLower.startsWith('/universal-link') ||
+        pathLower.startsWith('/flash_sale') ||
+        pathLower.startsWith('/m/') ||
+        !isDirectShopeeProductUrl(urlStr)
       ) {
         return true;
       }
@@ -258,18 +474,28 @@ function tryExtractMlProductFromRefParam(parsed: URL): string | null {
 
 const REDIRECT_QUERY_PARAMS = [
   'ued', 'url', 'u', 'redirect', 'redirect_url', 'target', 'dest', 'destination',
-  'link', 'to', 'next', 'redir', 'murl', 'ulp', 'go', 'origin_link',
+  'link', 'to', 'next', 'redir', 'murl', 'ulp', 'go', 'origin_link', 'original_link',
+  'dl_target_url', 'deep_link_value', 'af_dp', 'af_web_dp', 'share_url', 'fallback_url',
 ];
 
 function extractEmbeddedRedirectTarget(parsed: URL): string | null {
   const mlFromRef = tryExtractMlProductFromRefParam(parsed);
   if (mlFromRef && mlFromRef !== parsed.toString()) return mlFromRef;
 
+  const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+  if (host.includes('shopee.')) {
+    const directIds = extractShopeeIdsFromUrl(parsed.toString());
+    if (directIds?.shopId && directIds.itemId && !isDirectShopeeProductUrl(parsed.toString())) {
+      const cleanHost = host.endsWith('shopee.com.br') ? 'shopee.com.br' : 'shopee.com.br';
+      return `https://${cleanHost}/product/${directIds.shopId}/${directIds.itemId}`;
+    }
+  }
+
   for (const key of REDIRECT_QUERY_PARAMS) {
     const val = parsed.searchParams.get(key);
     if (!val) continue;
     let decoded = val.trim();
-    for (let i = 0; i < 2; i++) {
+    for (let i = 0; i < 3; i++) {
       try {
         const nextDecoded = decodeURIComponent(decoded).trim();
         if (nextDecoded === decoded) break;
@@ -279,6 +505,19 @@ function extractEmbeddedRedirectTarget(parsed: URL): string | null {
       }
     }
     if (!decoded) continue;
+
+    // Handle shopee:// deep link params (af_dp / deep_link_value)
+    if (/^shopee:\/\//i.test(decoded)) {
+      const deepIds = extractShopeeIdsFromUrl(decoded);
+      if (deepIds?.shopId && deepIds.itemId) {
+        return `https://shopee.com.br/product/${deepIds.shopId}/${deepIds.itemId}`;
+      }
+      const deepShop = decoded.match(/[?&]shopid=(\d+)/i)?.[1];
+      const deepItem = decoded.match(/[?&]itemid=(\d+)/i)?.[1];
+      if (deepShop && deepItem) {
+        return `https://shopee.com.br/product/${deepShop}/${deepItem}`;
+      }
+    }
 
     let candidate: string | null = null;
     if (/^https?:\/\//i.test(decoded)) {
@@ -496,10 +735,10 @@ export async function unwrapPromoShortlinkUrl(rawUrl: string, hintTitle?: string
 
   const embedded = extractEmbeddedRedirectTarget(initialParsed);
   let currentUrl = normalizeKnownAffiliatePath(embedded || initialParsed.toString());
-  const signal = AbortSignal.timeout(9_000);
+  const signal = AbortSignal.timeout(12_000);
 
   try {
-    for (let hop = 0; hop < 8; hop++) {
+    for (let hop = 0; hop < 12; hop++) {
       const parsed = parseSafePublicHttpUrl(currentUrl);
       if (!parsed) break;
 
@@ -521,13 +760,9 @@ export async function unwrapPromoShortlinkUrl(rawUrl: string, hintTitle?: string
       const isDirectKabum = host.includes('kabum.com.br') && /\/produto\/\d+/i.test(parsed.pathname);
       const isDirectMagalu =
         host.includes('magazineluiza.com.br') && /\/p\/[a-z0-9]+/i.test(parsed.pathname);
-      const isDirectShopee =
-        host.includes('shopee.') &&
-        host !== 's.shopee.com.br' &&
-        !pathLower.startsWith('/universal-link') &&
-        (/-i\.\d+\.\d+/i.test(parsed.pathname) || /\/product\/\d+\/\d+/i.test(parsed.pathname));
+      const isDirectShopee = isDirectShopeeProductUrl(currentUrl);
       if (isDirectAmazon || isDirectMl || isDirectKabum || isDirectMagalu || isDirectShopee) {
-        return currentUrl;
+        return normalizeKnownAffiliatePath(currentUrl);
       }
 
       const headers: Record<string, string> = {
@@ -565,7 +800,7 @@ export async function unwrapPromoShortlinkUrl(rawUrl: string, hintTitle?: string
         const isMlSocialOrSec =
           (host.includes('mercadolivre.') || host === 'meli.la') &&
           (pathLower.startsWith('/social/') || pathLower.startsWith('/sec/') || host === 'meli.la');
-        const html = (await resp.text()).slice(0, isMlSocialOrSec ? 500_000 : 120_000);
+        const html = (await resp.text()).slice(0, isMlSocialOrSec ? 500_000 : 160_000);
 
         const metaRefresh = html.match(
           /<meta[^>]+http-equiv=["']?refresh["']?[^>]+content=["'][^"']*url=([^"'\s>]+)/i,
@@ -579,15 +814,49 @@ export async function unwrapPromoShortlinkUrl(rawUrl: string, hintTitle?: string
             : null;
 
         let shopeeEmbeddedProduct: string | null = null;
-        if (!mlEmbeddedProduct && (host.includes('shopee.') || host === 'shp.ee' || host === 'shope.ee')) {
+        let shopeeChainedShortlink: string | null = null;
+        if (
+          !mlEmbeddedProduct &&
+          (host.includes('shopee.') ||
+            host === 'shp.ee' ||
+            host === 'shope.ee' ||
+            host.includes('mycollection.shop') ||
+            host.includes('collshp.com') ||
+            BLOCKED_COMPETITOR_OR_SHORTENER_HOSTS.has(host))
+        ) {
           const unescapedHtml = html
             .replace(/\\u002[fF]/g, '/')
             .replace(/\\\//g, '/')
+            .replace(/\\u0026/g, '&')
             .replace(/&amp;/g, '&');
           const shopeeMatch = unescapedHtml.match(
             /https?:\/\/(?:www\.)?shopee\.com\.br\/(?:(?:universal-link\/)?(?:product\/\d+\/\d+|[^"'\s<>\\]+-i\.\d+\.\d+)|opaanlp\/\d+\/\d+)/i,
           );
-          if (shopeeMatch?.[0]) shopeeEmbeddedProduct = canonicalizeShopeeProductUrl(shopeeMatch[0]);
+          if (shopeeMatch?.[0]) {
+            shopeeEmbeddedProduct = canonicalizeShopeeProductUrl(shopeeMatch[0]);
+          } else {
+            // Try extracting shopid + itemid pair from Shopee JSON/inline state
+            const pairA = unescapedHtml.match(
+              /"(?:shopid|shop_id)"\s*:\s*"?(\d{4,})"?[^}]{0,220}"(?:itemid|item_id)"\s*:\s*"?(\d{4,})"?/i,
+            );
+            const pairB = pairA
+              ? null
+              : unescapedHtml.match(
+                  /"(?:itemid|item_id)"\s*:\s*"?(\d{4,})"?[^}]{0,220}"(?:shopid|shop_id)"\s*:\s*"?(\d{4,})"?/i,
+                );
+            if (pairA?.[1] && pairA?.[2]) {
+              shopeeEmbeddedProduct = `https://shopee.com.br/product/${pairA[1]}/${pairA[2]}`;
+            } else if (pairB?.[1] && pairB?.[2]) {
+              shopeeEmbeddedProduct = `https://shopee.com.br/product/${pairB[2]}/${pairB[1]}`;
+            } else if (!host.includes('shopee.')) {
+              const nestedShort = unescapedHtml.match(
+                /https?:\/\/(?:s\.shopee\.com\.br|shp\.ee|shope\.ee)\/[A-Za-z0-9_-]+/i,
+              );
+              if (nestedShort?.[0] && nestedShort[0] !== currentUrl) {
+                shopeeChainedShortlink = nestedShort[0];
+              }
+            }
+          }
         }
 
         let amazonEmbeddedProduct: string | null = null;
@@ -598,9 +867,9 @@ export async function unwrapPromoShortlinkUrl(rawUrl: string, hintTitle?: string
           if (amzMatch?.[0]) amazonEmbeddedProduct = amzMatch[0];
         }
 
-        const canonicalTag = html.match(
-          /<link[^>]+rel=["']canonical["'][^>]+href=["'](https?:\/\/[^"']+)["']/i,
-        );
+        const canonicalTag =
+          html.match(/<link[^>]+rel=["']canonical["'][^>]+href=["'](https?:\/\/[^"']+)["']/i) ||
+          html.match(/<meta[^>]+property=["']og:url["'][^>]+content=["'](https?:\/\/[^"']+)["']/i);
         const rawCanonical = canonicalTag?.[1]?.replace(/&amp;/g, '&').trim() || '';
         const safeCanonical =
           rawCanonical && !isBlockedOrUnwrappedCompetitorUrl(rawCanonical) ? rawCanonical : '';
@@ -612,6 +881,7 @@ export async function unwrapPromoShortlinkUrl(rawUrl: string, hintTitle?: string
           shopeeEmbeddedProduct ||
           amazonEmbeddedProduct ||
           safeCanonical ||
+          shopeeChainedShortlink ||
           ''
         )
           .replace(/&amp;/g, '&')
@@ -619,7 +889,12 @@ export async function unwrapPromoShortlinkUrl(rawUrl: string, hintTitle?: string
 
         if (nextCandidate && nextCandidate !== currentUrl && parseSafePublicHttpUrl(nextCandidate)) {
           currentUrl = normalizeKnownAffiliatePath(nextCandidate);
-          if (mlEmbeddedProduct || shopeeEmbeddedProduct || amazonEmbeddedProduct || nextCandidate === safeCanonical) {
+          if (
+            mlEmbeddedProduct ||
+            shopeeEmbeddedProduct ||
+            amazonEmbeddedProduct ||
+            nextCandidate === safeCanonical
+          ) {
             return currentUrl;
           }
           continue;
@@ -885,6 +1160,14 @@ export function validateSingleOfferMirroredMessage(message: string): {
   const clean = String(message || '').trim();
   if (!clean) {
     return {valid: false, reason: 'Mensagem espelhada vazia.'};
+  }
+
+  if (containsBlockedShopeeSearchUrl(clean)) {
+    return {
+      valid: false,
+      reason:
+        'Bloqueado pelo guard Shopee: mensagem contém link de pesquisa (/search?keyword=...) em vez de link direto do produto.',
+    };
   }
 
   const footerMatches = clean.match(/megaachados027\.onrender\.com/gi) || [];

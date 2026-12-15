@@ -90,11 +90,20 @@ import {
   type PechinchouPromoEntry,
   type StoreLivePriceCandidate,
 } from './storeScrapers.ts';
+import {
+  containsBlockedShopeeSearchUrl,
+  isDirectShopeeProductUrl,
+  isShopeeSearchUrl,
+  normalizeShopeeImageUrl,
+} from './mirrorUrlUtils.ts';
 import {fetchLiveMagaluDeals, fetchLiveMagaluSearchOffer} from './magaluPlaywrightScraper.ts';
 import {
+  convertShopeeUrlViaOpenApi,
   fetchLiveShopeeDeals,
   fetchLiveShopeeSearchOffer,
+  fetchShopeeProductImageByItemId,
   isOfficialShopeeAffiliateUrl,
+  isShopeeOpenApiConfigured,
 } from './shopeeOpenApi.ts';
 import {stripHtmlTags} from './textJsonUtils.ts';
 import {fetchSafeWhatsappImage} from './whatsappDirect.ts';
@@ -154,7 +163,8 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
     rawUrl: string;
     imageUrl?: string;
   }): Promise<{imageUrl: string; buffer: Buffer; mimetype: string} | null> {
-    const currentImg = String(deal.imageUrl || '').trim();
+    const currentImg =
+      normalizeShopeeImageUrl(deal.imageUrl) || String(deal.imageUrl || '').trim();
     const isKnownDeadAmazonImage = /61wP6R8e5UL|61\+1wW4yB4L|61I0sB7vHFL/i.test(currentImg);
 
     if (currentImg && !isKnownDeadAmazonImage) {
@@ -168,14 +178,34 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
       }
     }
 
+    // 0. For Shopee links, recover official product image via Shopee Open API (bypasses HTML bot wall)
+    if (deal.rawUrl && /shopee\.com\.br|s\.shopee\.|shp\.ee|shope\.ee/i.test(deal.rawUrl)) {
+      try {
+        const shopeeApiImg = await fetchShopeeProductImageByItemId(deal.rawUrl);
+        if (shopeeApiImg) {
+          const fetched = await fetchSafeWhatsappImage(shopeeApiImg);
+          if (fetched) {
+            return {
+              imageUrl: shopeeApiImg,
+              buffer: fetched.buffer,
+              mimetype: fetched.mimetype,
+            };
+          }
+        }
+      } catch {
+        // Fall through to Promobit / metadata lookup
+      }
+    }
+
     // 1. Recover product image via Promobit URL validator
     if (deal.rawUrl) {
       const promobitVal = await fetchPromobitUrlValidation(deal.rawUrl);
       if (promobitVal?.imageUrl) {
-        const fetched = await fetchSafeWhatsappImage(promobitVal.imageUrl);
+        const normalizedPbImg = normalizeShopeeImageUrl(promobitVal.imageUrl) || promobitVal.imageUrl;
+        const fetched = await fetchSafeWhatsappImage(normalizedPbImg);
         if (fetched) {
           return {
-            imageUrl: promobitVal.imageUrl,
+            imageUrl: normalizedPbImg,
             buffer: fetched.buffer,
             mimetype: fetched.mimetype,
           };
@@ -548,7 +578,28 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
           if (!exists) continue;
         }
 
-        let effectiveImage = deal.imageUrl;
+        let effectiveImage = normalizeShopeeImageUrl(deal.imageUrl) || deal.imageUrl;
+        let affUrl =
+          store.id === 'shopee' && isOfficialShopeeAffiliateUrl(deal.affiliateUrl)
+            ? deal.affiliateUrl
+            : buildAffiliateUrl(immediate, store);
+
+        if (store.id === 'shopee') {
+          if (containsBlockedShopeeSearchUrl(immediate) || !isDirectShopeeProductUrl(immediate)) {
+            continue;
+          }
+          if (!isOfficialShopeeAffiliateUrl(affUrl) && isShopeeOpenApiConfigured()) {
+            const converted = await convertShopeeUrlViaOpenApi(immediate, store);
+            if (converted?.affiliateUrl && !containsBlockedShopeeSearchUrl(converted.affiliateUrl)) {
+              affUrl = converted.affiliateUrl;
+              if (!effectiveImage && converted.imageUrl) {
+                effectiveImage = converted.imageUrl;
+              }
+            }
+          }
+          if (containsBlockedShopeeSearchUrl(affUrl)) continue;
+        }
+
         if (!effectiveImage || /61wP6R8e5UL|61\+1wW4yB4L|61I0sB7vHFL/i.test(effectiveImage)) {
           const resolvedImg = await resolveVerifiedImageForDeal({
             productName: deal.productName,
@@ -558,10 +609,6 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
           if (resolvedImg) effectiveImage = resolvedImg.imageUrl;
         }
 
-        let affUrl =
-          store.id === 'shopee' && isOfficialShopeeAffiliateUrl(deal.affiliateUrl)
-            ? deal.affiliateUrl
-            : buildAffiliateUrl(immediate, store);
         if (store.id === 'mercadolivre' && isMlSessionConnected() && !isOfficialMlShortUrl(affUrl)) {
           const mlGen = await generateMlAffiliateLinkWithSession(immediate);
           if (mlGen.ok && mlGen.shortUrl) affUrl = mlGen.shortUrl;
@@ -586,6 +633,9 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
       });
 
       if (directUrl && !isStoreSearchUrl(directUrl) && !isFakeProductUrl(directUrl)) {
+        if (store.id === 'shopee' && containsBlockedShopeeSearchUrl(directUrl)) {
+          continue;
+        }
         const exists = await verifyDealProductExistsOnStore({
           rawUrl: directUrl,
           storeId: store.id,
@@ -593,7 +643,25 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
         });
         if (!exists) continue;
 
-        let effectiveImage = deal.imageUrl;
+        let effectiveImage = normalizeShopeeImageUrl(deal.imageUrl) || deal.imageUrl;
+        let affUrl =
+          store.id === 'shopee' && isOfficialShopeeAffiliateUrl(directUrl)
+            ? directUrl
+            : buildAffiliateUrl(directUrl, store);
+
+        if (store.id === 'shopee' && !isOfficialShopeeAffiliateUrl(affUrl) && isShopeeOpenApiConfigured()) {
+          const converted = await convertShopeeUrlViaOpenApi(directUrl, store);
+          if (converted?.affiliateUrl && !containsBlockedShopeeSearchUrl(converted.affiliateUrl)) {
+            affUrl = converted.affiliateUrl;
+            if (!effectiveImage && converted.imageUrl) {
+              effectiveImage = converted.imageUrl;
+            }
+          }
+        }
+        if (store.id === 'shopee' && containsBlockedShopeeSearchUrl(affUrl)) {
+          continue;
+        }
+
         if (!effectiveImage || /61wP6R8e5UL|61\+1wW4yB4L|61I0sB7vHFL/i.test(effectiveImage)) {
           const resolvedImg = await resolveVerifiedImageForDeal({
             productName: deal.productName,
@@ -603,7 +671,6 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
           if (resolvedImg) effectiveImage = resolvedImg.imageUrl;
         }
 
-        let affUrl = buildAffiliateUrl(directUrl, store);
         if (store.id === 'mercadolivre' && isMlSessionConnected() && !isOfficialMlShortUrl(affUrl)) {
           const mlGen = await generateMlAffiliateLinkWithSession(directUrl);
           if (mlGen.ok && mlGen.shortUrl) affUrl = mlGen.shortUrl;
@@ -623,7 +690,12 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
   async function repairSearchUrlAnnouncedDeals(): Promise<void> {
     if (isRepairingSearchUrlDeals) return;
     const state = getState();
-    const needsRepair = state.announcedDeals.some((d) => isStoreSearchUrl(d.rawUrl));
+    const needsRepair = state.announcedDeals.some(
+      (d) =>
+        isStoreSearchUrl(d.rawUrl) ||
+        containsBlockedShopeeSearchUrl(d.rawUrl) ||
+        containsBlockedShopeeSearchUrl(d.affiliateUrl),
+    );
     if (!needsRepair) return;
 
     isRepairingSearchUrlDeals = true;
@@ -645,11 +717,32 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
           store,
           deal.productName,
         );
-        if (existingDirect) {
+        if (existingDirect && !(store.id === 'shopee' && containsBlockedShopeeSearchUrl(existingDirect))) {
+          let nextAffiliate =
+            store.id === 'shopee' &&
+            isOfficialShopeeAffiliateUrl(deal.affiliateUrl) &&
+            !containsBlockedShopeeSearchUrl(deal.affiliateUrl)
+              ? deal.affiliateUrl
+              : buildAffiliateUrl(existingDirect, store);
+          if (
+            store.id === 'shopee' &&
+            !isOfficialShopeeAffiliateUrl(nextAffiliate) &&
+            isShopeeOpenApiConfigured()
+          ) {
+            const converted = await convertShopeeUrlViaOpenApi(existingDirect, store);
+            if (converted?.affiliateUrl && !containsBlockedShopeeSearchUrl(converted.affiliateUrl)) {
+              nextAffiliate = converted.affiliateUrl;
+            }
+          }
+          if (store.id === 'shopee' && containsBlockedShopeeSearchUrl(nextAffiliate)) {
+            droppedCount++;
+            continue;
+          }
           upgraded.push({
             ...deal,
+            imageUrl: normalizeShopeeImageUrl(deal.imageUrl) || deal.imageUrl,
             rawUrl: existingDirect,
-            affiliateUrl: buildAffiliateUrl(existingDirect, store),
+            affiliateUrl: nextAffiliate,
           });
           continue;
         }
@@ -661,12 +754,35 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
           candidateUrl: deal.rawUrl,
         });
 
-        if (resolvedDirect && !isStoreSearchUrl(resolvedDirect)) {
+        if (
+          resolvedDirect &&
+          !isStoreSearchUrl(resolvedDirect) &&
+          !(store.id === 'shopee' && containsBlockedShopeeSearchUrl(resolvedDirect))
+        ) {
+          let nextAffiliate =
+            store.id === 'shopee' && isOfficialShopeeAffiliateUrl(resolvedDirect)
+              ? resolvedDirect
+              : buildAffiliateUrl(resolvedDirect, store);
+          if (
+            store.id === 'shopee' &&
+            !isOfficialShopeeAffiliateUrl(nextAffiliate) &&
+            isShopeeOpenApiConfigured()
+          ) {
+            const converted = await convertShopeeUrlViaOpenApi(resolvedDirect, store);
+            if (converted?.affiliateUrl && !containsBlockedShopeeSearchUrl(converted.affiliateUrl)) {
+              nextAffiliate = converted.affiliateUrl;
+            }
+          }
+          if (store.id === 'shopee' && containsBlockedShopeeSearchUrl(nextAffiliate)) {
+            droppedCount++;
+            continue;
+          }
           repairedCount++;
           upgraded.push({
             ...deal,
+            imageUrl: normalizeShopeeImageUrl(deal.imageUrl) || deal.imageUrl,
             rawUrl: resolvedDirect,
-            affiliateUrl: buildAffiliateUrl(resolvedDirect, store),
+            affiliateUrl: nextAffiliate,
             lastVerifiedAt: new Date().toISOString(),
           });
         } else {
@@ -1804,6 +1920,11 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
               typeof item.u === 'string'
                 ? canonicalizeDirectStoreProductUrl(item.u, store, cleanTitle || query)
                 : null;
+            const isShopeeStore =
+              store.id === 'shopee' || store.domain.toLowerCase().includes('shopee.');
+            if (isShopeeStore && (!canonicalGeminiUrl || isShopeeSearchUrl(canonicalGeminiUrl))) {
+              continue;
+            }
             const cleanUrl =
               canonicalGeminiUrl ||
               buildValidStoreSearchUrl(store, cleanProductTitleForStoreSearch(cleanTitle || query));
@@ -1979,12 +2100,22 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
       }),
     );
 
-    const storesToBuild = strictExactOnly
-      ? activeStores.filter((store) => {
-          const cand = candidatesByStore.get(store.id);
-          return Boolean(cand && cand.price > 0);
-        })
-      : activeStores;
+    const storesToBuild = (
+      strictExactOnly
+        ? activeStores.filter((store) => {
+            const cand = candidatesByStore.get(store.id);
+            return Boolean(cand && cand.price > 0);
+          })
+        : activeStores
+    ).filter((store) => {
+      const isShopeeStore =
+        store.id === 'shopee' || store.domain.toLowerCase().includes('shopee.');
+      if (!isShopeeStore) return true;
+      const cand = candidatesByStore.get(store.id);
+      if (!cand || !cand.rawUrl) return false;
+      if (isShopeeSearchUrl(cand.rawUrl)) return false;
+      return isDirectShopeeProductUrl(cand.rawUrl) || isOfficialShopeeAffiliateUrl(cand.rawUrl);
+    });
 
     const results: CrossStoreProductOffer[] = await Promise.all(
       storesToBuild.map(async (store) => {
@@ -1993,6 +2124,18 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
         const productTitle = candidate?.productTitle || query;
         const rawUrl = candidate?.rawUrl || buildValidStoreSearchUrl(store, query);
         let affiliateUrl = buildAffiliateUrl(rawUrl, store);
+
+        const isShopeeStore = store.id === 'shopee' || cleanDomain.includes('shopee.');
+        if (
+          isShopeeStore &&
+          !isOfficialShopeeAffiliateUrl(affiliateUrl) &&
+          isShopeeOpenApiConfigured()
+        ) {
+          const converted = await convertShopeeUrlViaOpenApi(rawUrl, store);
+          if (converted?.affiliateUrl && !containsBlockedShopeeSearchUrl(converted.affiliateUrl)) {
+            affiliateUrl = converted.affiliateUrl;
+          }
+        }
 
         const isMlStore =
           store.id === 'mercadolivre' ||

@@ -1,6 +1,6 @@
 {
   "targetGroupJid": "Ju140576@",
-  "targetGroupName": "Mega Achados 📢",
+  "targetGroupName": "Ju140576@",
   "whatsappTemplate": "[{loja}] {produto}\n\n🔥 De ~{preco_anterior}~ por *{preco}* ({desconto} OFF)\n💳 {pagamento}\n🎟️ Cupom: {cupom}\n\n👉 Conferir oferta: {link}\n\n________________\n\n🚨 Receba as melhores ofertas e cupons de desconto no Mega Achados 027 👇\nhttps://megaachados027.com.br/",
   "groupMirror": {
     "enabled": true,
@@ -48,5 +48,5 @@
     "appendFooter": true,
     "preserveImage": true
   },
-  "updatedAt": "2026-12-14T18:51:05.173Z"
+  "updatedAt": "2026-12-15T16:55:06.026Z"
 }

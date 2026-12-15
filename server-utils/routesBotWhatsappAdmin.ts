@@ -22,7 +22,12 @@ import {buildSignedAndroidApkForUrl} from './apkSigner.ts';
 import {extractProductMetadataFromAnyUrl} from './customerLinkCompare.ts';
 import {parseSafePublicWebhookUrl} from './emailWebhookAlerts.ts';
 import {
+  canonicalizeShopeeProductUrl,
+  containsBlockedShopeeSearchUrl,
+  isDirectShopeeProductUrl,
+  isShopeeSearchUrl,
   normalizeKnownAffiliatePath,
+  normalizeShopeeImageUrl,
   parseSafePublicHttpUrl,
   stripCompetitorAffiliateParams,
   unwrapPromoShortlinkUrl,
@@ -46,6 +51,11 @@ import {
   sanitizeWhatsappGroupMirrorConfig,
   syncDealsIntoRadarProducts,
 } from './radarStateUtils.ts';
+import {
+  convertShopeeUrlViaOpenApi,
+  isOfficialShopeeAffiliateUrl,
+  isShopeeOpenApiConfigured,
+} from './shopeeOpenApi.ts';
 import {resolveBotIntegrationEnvDefaults} from './statePersistence.ts';
 import {isFakeProductUrl, matchConfiguredStore} from './storeCatalogData.ts';
 import {
@@ -1472,6 +1482,19 @@ export function registerBotWhatsappAdminRoutes(
             ? await fetchPromobitUrlValidation(cleanProductUrl).catch(() => promobitVal)
             : promobitVal;
 
+      if (isShopeeHost) {
+        if (
+          isShopeeSearchUrl(cleanProductUrl) ||
+          !isDirectShopeeProductUrl(canonicalizeShopeeProductUrl(cleanProductUrl))
+        ) {
+          res.status(400).json({
+            error:
+              'Link da Shopee inválido ou apontando para página de pesquisa (/search). Informe um link direto de produto da Shopee.',
+          });
+          return;
+        }
+      }
+
       if (isShopeeHost && effectivePromobitVal && !effectivePromobitVal.productExists) {
         res.status(400).json({
           error:
@@ -1491,6 +1514,20 @@ export function registerBotWhatsappAdminRoutes(
         : cleanProductUrl;
       let usedMlOfficialShortlink = isOfficialMlShortUrl(affiliateUrl);
       let mlWarning: string | undefined;
+
+      if (isShopeeHost && isShopeeOpenApiConfigured()) {
+        try {
+          const shopeeConv = await convertShopeeUrlViaOpenApi(
+            cleanProductUrl,
+            matchedStore || undefined,
+          );
+          if (shopeeConv?.affiliateUrl && !containsBlockedShopeeSearchUrl(shopeeConv.affiliateUrl)) {
+            affiliateUrl = shopeeConv.affiliateUrl;
+          }
+        } catch {
+          // Keep direct affiliate link if Shopee Open API fails transiently
+        }
+      }
 
       if (isMlStore) {
         const cachedShort = getCachedMlShortUrl(cleanProductUrl);
@@ -1776,6 +1813,23 @@ export function registerBotWhatsappAdminRoutes(
       ? stripCompetitorAffiliateParams(rawUrlInput, matchedStore)
       : rawUrlInput;
 
+    const isShopeeStore =
+      matchedStore?.id === 'shopee' ||
+      /shopee\.com\.br|s\.shopee\.|shp\.ee\/|shope\.ee\//i.test(cleanProductUrl);
+
+    if (
+      isShopeeStore &&
+      (containsBlockedShopeeSearchUrl(cleanProductUrl) ||
+        (!isDirectShopeeProductUrl(canonicalizeShopeeProductUrl(cleanProductUrl)) &&
+          !isOfficialShopeeAffiliateUrl(cleanProductUrl)))
+    ) {
+      res.status(400).json({
+        error:
+          'Bloqueado: não é permitido publicar link de pesquisa da Shopee (/search). Use apenas link direto do produto.',
+      });
+      return;
+    }
+
     const productExists = await verifyDealProductExistsOnStore({
       rawUrl: cleanProductUrl,
       storeId: matchedStore?.id,
@@ -1795,6 +1849,25 @@ export function registerBotWhatsappAdminRoutes(
         : matchedStore
           ? buildAffiliateUrl(cleanProductUrl, matchedStore)
           : cleanProductUrl;
+
+    if (isShopeeStore && !isOfficialShopeeAffiliateUrl(affiliateUrl) && isShopeeOpenApiConfigured()) {
+      try {
+        const shopeeConv = await convertShopeeUrlViaOpenApi(cleanProductUrl, matchedStore);
+        if (shopeeConv?.affiliateUrl && !containsBlockedShopeeSearchUrl(shopeeConv.affiliateUrl)) {
+          affiliateUrl = shopeeConv.affiliateUrl;
+        }
+      } catch {
+        // Keep direct affiliate URL if Shopee Open API fails transiently
+      }
+    }
+
+    if (isShopeeStore && containsBlockedShopeeSearchUrl(affiliateUrl)) {
+      res.status(400).json({
+        error:
+          'Bloqueado: o link final da Shopee aponta para uma página de pesquisa (/search).',
+      });
+      return;
+    }
 
     const isMlStore =
       matchedStore?.id === 'mercadolivre' ||
@@ -1827,12 +1900,13 @@ export function registerBotWhatsappAdminRoutes(
       }
     }
 
+    const normalizedImageInput = normalizeShopeeImageUrl(imageUrl) || imageUrl;
     const verifiedImg = await radarEngine.resolveVerifiedImageForDeal({
       productName,
       rawUrl: cleanProductUrl,
-      imageUrl,
+      imageUrl: normalizedImageInput,
     });
-    const effectiveImageUrl = verifiedImg?.imageUrl || imageUrl;
+    const effectiveImageUrl = verifiedImg?.imageUrl || normalizedImageInput;
 
     const discountPercent =
       referencePrice > announcedPrice

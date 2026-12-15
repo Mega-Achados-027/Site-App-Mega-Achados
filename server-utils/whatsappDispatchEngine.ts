@@ -12,10 +12,15 @@ import {extractFooterFromWhatsAppTemplate} from '../src/utils/affiliate.ts';
 import {extractProductMetadataFromAnyUrl} from './customerLinkCompare.ts';
 import {parseSafePublicWebhookUrl} from './emailWebhookAlerts.ts';
 import {
+  canonicalizeShopeeProductUrl,
+  containsBlockedShopeeSearchUrl,
   extractHintTitleFromPromoMessage,
   isBlockedOrUnwrappedCompetitorUrl,
   isCompetitorInviteOrChannelUrl,
+  isDirectShopeeProductUrl,
+  isShopeeSearchUrl,
   normalizeKnownAffiliatePath,
+  normalizeShopeeImageUrl,
   splitMultiOfferPromoMessage,
   stripCompetitorAffiliateParams,
   stripCompetitorBrandingLines,
@@ -35,8 +40,17 @@ import {
   buildGroupDealMessage,
   isWithinBotSchedule,
 } from './radarStateUtils.ts';
+import {
+  convertShopeeUrlViaOpenApi,
+  fetchShopeeProductImageByItemId,
+  isOfficialShopeeAffiliateUrl,
+  isShopeeOpenApiConfigured,
+} from './shopeeOpenApi.ts';
 import {matchConfiguredStore} from './storeCatalogData.ts';
-import {verifyAndReconcileDealBeforeQueue} from './storeScrapers.ts';
+import {
+  fetchPromobitUrlValidation,
+  verifyAndReconcileDealBeforeQueue,
+} from './storeScrapers.ts';
 import {isTelegramGroupReady, sendToConfiguredTelegramGroup} from './telegramGroupSender.ts';
 import {
   canAutoHealWhatsappDirect,
@@ -435,11 +449,70 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       }
     }
 
+    if (
+      effectiveDeal.storeId === 'shopee' &&
+      !isOfficialShopeeAffiliateUrl(effectiveDeal.affiliateUrl) &&
+      isShopeeOpenApiConfigured()
+    ) {
+      const shopeeStore = state.stores.find((s) => s.id === 'shopee');
+      try {
+        const converted = await raceWithSendTimeout(
+          convertShopeeUrlViaOpenApi(effectiveDeal.rawUrl || effectiveDeal.affiliateUrl, shopeeStore),
+          10_000,
+          'geração de link de afiliado Shopee',
+        );
+        if (converted?.affiliateUrl && !containsBlockedShopeeSearchUrl(converted.affiliateUrl)) {
+          effectiveDeal = {
+            ...effectiveDeal,
+            rawUrl: converted.rawUrl || effectiveDeal.rawUrl,
+            affiliateUrl: converted.affiliateUrl,
+            imageUrl: effectiveDeal.imageUrl || converted.imageUrl || effectiveDeal.imageUrl,
+          };
+          const idx = state.announcedDeals.findIndex((item) => item.id === effectiveDeal.id);
+          if (idx !== -1) {
+            state.announcedDeals[idx] = {
+              ...state.announcedDeals[idx],
+              rawUrl: effectiveDeal.rawUrl,
+              affiliateUrl: effectiveDeal.affiliateUrl,
+              imageUrl: effectiveDeal.imageUrl,
+            };
+            broadcast('announcedDeals:synced', state.announcedDeals);
+          }
+        }
+      } catch {
+        // Keep existing direct product URL if Shopee Open API fails transiently
+      }
+    }
+
     const isUnshortenedMlDeal =
       effectiveDeal.storeId === 'mercadolivre' &&
       !isOfficialMlShortUrl(effectiveDeal.affiliateUrl);
 
     const baseMessage = buildGroupDealMessage(effectiveDeal, groupName, state.botConfig);
+    if (
+      containsBlockedShopeeSearchUrl(effectiveDeal.rawUrl) ||
+      containsBlockedShopeeSearchUrl(effectiveDeal.affiliateUrl) ||
+      containsBlockedShopeeSearchUrl(baseMessage)
+    ) {
+      console.warn(
+        `[${formatBrasiliaTimestamp()}] [Shopee Pre-Send Guard] Envio bloqueado e descartado (${effectiveDeal.productName}): link de pesquisa /search detectado.`,
+      );
+      state.announcedDeals = state.announcedDeals.filter((item) => item.id !== effectiveDeal.id);
+      state.groupForwardLog = (state.groupForwardLog || []).filter(
+        (e) => e.id !== entryId && e.dealId !== effectiveDeal.id,
+      );
+      saveState(state);
+      broadcast('announcedDeals:synced', state.announcedDeals);
+      broadcast('groupForwardLog:synced', state.groupForwardLog);
+      return {
+        whatsappConfigured: Boolean(groupJid || parsedWebhook),
+        whatsappSent: false,
+        whatsappError: 'Bloqueado: link de pesquisa da Shopee (/search?keyword=...).',
+        telegramSent: Boolean(options?.skipTelegram),
+        discardImmediately: true,
+      };
+    }
+
     const {message, periodKeyToCommit} = applyFirstPeriodGreeting(baseMessage);
     let status: GroupForwardEntry['status'] = 'ready_for_group';
     const hasDirectQrReady = canAutoHealWhatsappDirect() && Boolean(groupJid);
@@ -1232,6 +1305,17 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
 
       const entryId = `grp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const message = buildGroupDealMessage(deal, groupName, state.botConfig);
+      if (
+        containsBlockedShopeeSearchUrl(deal.rawUrl) ||
+        containsBlockedShopeeSearchUrl(deal.affiliateUrl) ||
+        containsBlockedShopeeSearchUrl(message)
+      ) {
+        console.warn(
+          `[${formatBrasiliaTimestamp()}] [Shopee Pre-Queue Guard] Oferta "${deal.productName}" bloqueada antes de entrar na fila por conter link de pesquisa /search.`,
+        );
+        discardedDealIds.add(deal.id);
+        continue;
+      }
       const lastAttemptDetail = canAutoDispatch
         ? `Na fila anti-banimento do WhatsApp (delay aleatório de ${WHATSAPP_QUEUE_MIN_DELAY_SEC}s–${WHATSAPP_QUEUE_MAX_DELAY_SEC}s)`
         : canAutoHealWhatsappDirect()
@@ -1334,9 +1418,64 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       matchedStore.id === 'mercadolivre' ||
       cleanDomain.includes('mercadolivre.') ||
       cleanDomain.includes('mercadolibre.');
+    const isShopeeStore =
+      matchedStore.id === 'shopee' ||
+      cleanDomain.includes('shopee.');
 
+    let finalProductUrl = cleanProductUrl;
     let convertedUrl = buildAffiliateUrl(cleanProductUrl, matchedStore);
     let usedMlLinkBuilder = isOfficialMlShortUrl(convertedUrl);
+
+    if (isShopeeStore) {
+      const canonicalShopee = canonicalizeShopeeProductUrl(cleanProductUrl);
+      if (
+        !canonicalShopee ||
+        isShopeeSearchUrl(canonicalShopee) ||
+        !isDirectShopeeProductUrl(canonicalShopee)
+      ) {
+        console.warn(
+          `[${formatBrasiliaTimestamp()}] [Shopee Mirror Guard] Link descartado (não resolveu para página direta de produto): ${rawUrl} -> ${canonicalShopee}`,
+        );
+        return null;
+      }
+
+      finalProductUrl = canonicalShopee;
+      let shopeeAffiliateUrl = '';
+
+      if (isShopeeOpenApiConfigured()) {
+        const converted = await convertShopeeUrlViaOpenApi(canonicalShopee, matchedStore);
+        if (
+          converted?.affiliateUrl &&
+          !containsBlockedShopeeSearchUrl(converted.affiliateUrl)
+        ) {
+          shopeeAffiliateUrl = converted.affiliateUrl;
+          if (converted.rawUrl && isDirectShopeeProductUrl(converted.rawUrl)) {
+            finalProductUrl = converted.rawUrl;
+          }
+        }
+      }
+
+      if (!shopeeAffiliateUrl) {
+        const hasTag = Boolean(String(matchedStore.affiliateTag || '').trim());
+        const fallbackTagged = hasTag ? buildAffiliateUrl(finalProductUrl, matchedStore) : '';
+        if (
+          fallbackTagged &&
+          !containsBlockedShopeeSearchUrl(fallbackTagged) &&
+          (isDirectShopeeProductUrl(fallbackTagged) || isOfficialShopeeAffiliateUrl(fallbackTagged))
+        ) {
+          shopeeAffiliateUrl = fallbackTagged;
+        }
+      }
+
+      if (!shopeeAffiliateUrl || containsBlockedShopeeSearchUrl(shopeeAffiliateUrl)) {
+        console.warn(
+          `[${formatBrasiliaTimestamp()}] [Shopee Mirror Guard] Não foi possível gerar link de afiliado direto da Shopee para ${finalProductUrl} — oferta descartada.`,
+        );
+        return null;
+      }
+
+      convertedUrl = shopeeAffiliateUrl;
+    }
 
     if (isMlStore && !usedMlLinkBuilder) {
       const cachedShort = getCachedMlShortUrl(cleanProductUrl);
@@ -1363,11 +1502,18 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       }
     }
 
+    if (containsBlockedShopeeSearchUrl(finalProductUrl) || containsBlockedShopeeSearchUrl(convertedUrl)) {
+      console.warn(
+        `[${formatBrasiliaTimestamp()}] [Shopee Mirror Guard] URL de pesquisa bloqueada na conversão: ${convertedUrl}`,
+      );
+      return null;
+    }
+
     return {
       storeId: matchedStore.id,
       storeName: matchedStore.name,
       originalUrl: rawUrl,
-      resolvedUrl: cleanProductUrl,
+      resolvedUrl: finalProductUrl,
       convertedUrl,
       usedMlLinkBuilder,
     };
@@ -1466,17 +1612,53 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     const primaryLink = convertedLinks[0];
     if (!primaryLink?.resolvedUrl) return null;
 
+    const tryDownloadImageUrl = async (
+      candidateUrl: string | null | undefined,
+    ): Promise<IncomingWhatsappMediaBuffer | null> => {
+      const normalized =
+        normalizeShopeeImageUrl(candidateUrl) || String(candidateUrl || '').trim();
+      if (!normalized) return null;
+      const directImg = await fetchSafeWhatsappImage(normalized);
+      if (!directImg) return null;
+      return {
+        buffer: Buffer.from(directImg.buffer),
+        mimetype: directImg.mimetype,
+        ownerMessageId,
+      };
+    };
+
+    const isShopeeLink =
+      primaryLink.storeId === 'shopee' ||
+      /shopee\.com\.br|s\.shopee\.|shp\.ee|shope\.ee/i.test(primaryLink.resolvedUrl);
+
+    // 1. For Shopee links, query Shopee Open API productOfferV2(itemId) first (HTML scraping is often blocked)
+    if (isShopeeLink) {
+      try {
+        const shopeeImgUrl = await fetchShopeeProductImageByItemId(primaryLink.resolvedUrl);
+        const downloaded = await tryDownloadImageUrl(shopeeImgUrl);
+        if (downloaded) return downloaded;
+      } catch {
+        // Continue to next fallback
+      }
+    }
+
+    // 2. Try Promobit URL validator (returns verified product image even when retailer blocks HTML)
+    try {
+      const pbVal = await fetchPromobitUrlValidation(primaryLink.resolvedUrl);
+      if (pbVal?.imageUrl) {
+        const downloaded = await tryDownloadImageUrl(pbVal.imageUrl);
+        if (downloaded) return downloaded;
+      }
+    } catch {
+      // Continue to direct page metadata fallback
+    }
+
+    // 3. Direct page metadata (og:image / product schema)
     try {
       const meta = await extractProductMetadataFromAnyUrl(primaryLink.resolvedUrl);
       if (meta.imageUrl) {
-        const directImg = await fetchSafeWhatsappImage(meta.imageUrl);
-        if (directImg) {
-          return {
-            buffer: Buffer.from(directImg.buffer),
-            mimetype: directImg.mimetype,
-            ownerMessageId,
-          };
-        }
+        const downloaded = await tryDownloadImageUrl(meta.imageUrl);
+        if (downloaded) return downloaded;
       }
     } catch {
       // Non-fatal: prefer text-only over attaching a potentially mismatched product photo
@@ -1775,6 +1957,37 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       ? opts.mediaOwnerMessageId || effectiveSourceMsgId
       : null;
 
+    const hasBlockedShopeeSearch =
+      containsBlockedShopeeSearchUrl(opts.convertedMessage) ||
+      opts.convertedLinks.some(
+        (l) =>
+          containsBlockedShopeeSearchUrl(l.resolvedUrl) ||
+          containsBlockedShopeeSearchUrl(l.convertedUrl),
+      );
+    if (hasBlockedShopeeSearch) {
+      const blockedReason =
+        'Bloqueado antes da fila: link de pesquisa da Shopee (/search?keyword=...) não é permitido.';
+      console.warn(
+        `[${formatBrasiliaTimestamp()}] [Shopee Pre-Queue Guard] ${blockedReason} (source=${opts.sourceGroupName}, msg=${effectiveSourceMsgId})`,
+      );
+      const blockedEntry: WhatsappMirrorLogEntry = {
+        id: entryId,
+        sourceType: opts.sourceType || 'group',
+        sourceGroupJid: opts.sourceGroupJid,
+        sourceGroupName: opts.sourceGroupName,
+        targetGroupName,
+        originalSnippet: opts.originalSnippet.slice(0, 140),
+        convertedMessage: opts.convertedMessage,
+        convertedLinks: opts.convertedLinks,
+        hasImage: Boolean(isolatedImageBuffer),
+        status: 'failed',
+        detail: blockedReason,
+        createdAt: new Date().toISOString(),
+      };
+      prependWhatsappMirrorLogEntry(blockedEntry);
+      return blockedEntry;
+    }
+
     const entry: WhatsappMirrorLogEntry = {
       id: entryId,
       sourceType: opts.sourceType || 'group',
@@ -1991,11 +2204,21 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     // we never copy a single ambiguous image onto multiple unrelated products.
     let nativeIncomingMedia: IncomingWhatsappMediaBuffer | null = null;
     if (opts.preserveImage !== false && opts.hasImage && !wasSplit) {
-      const downloaded = await opts.downloadImage();
-      if (downloaded && downloaded.ownerMessageId === opts.messageId) {
+      let downloaded = await opts.downloadImage();
+      if (!downloaded) {
+        // Retry once after short delay in case of transient WhatsApp media CDN hiccup
+        await new Promise((resolve) => setTimeout(resolve, 650));
+        downloaded = await opts.downloadImage();
+      }
+      if (
+        downloaded &&
+        downloaded.ownerMessageId === opts.messageId &&
+        Buffer.isBuffer(downloaded.buffer) &&
+        downloaded.buffer.length >= 300
+      ) {
         nativeIncomingMedia = {
           buffer: Buffer.from(downloaded.buffer),
-          mimetype: downloaded.mimetype,
+          mimetype: downloaded.mimetype || 'image/jpeg',
           ownerMessageId: opts.messageId,
         };
       }

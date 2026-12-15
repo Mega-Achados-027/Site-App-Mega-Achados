@@ -17,7 +17,13 @@ import {
   extractProductMetadataFromAnyUrl,
   type AmazonBuyBoxDetails,
 } from './customerLinkCompare.ts';
-import {stripCompetitorAffiliateParams} from './mirrorUrlUtils.ts';
+import {
+  canonicalizeShopeeProductUrl,
+  containsBlockedShopeeSearchUrl,
+  isDirectShopeeProductUrl,
+  isShopeeSearchUrl,
+  stripCompetitorAffiliateParams,
+} from './mirrorUrlUtils.ts';
 import {
   isMlSessionConnected,
   searchMlDirectProductsWithSession,
@@ -633,11 +639,10 @@ export function canonicalizeDirectStoreProductUrl(
     }
 
     if (host.includes('shopee.')) {
-      if (
-        /-i\.\d+\.\d+/i.test(parsed.pathname) ||
-        /\/product\/\d+\/\d+/i.test(parsed.pathname)
-      ) {
-        return `https://${parsed.hostname}${parsed.pathname}`;
+      if (isShopeeSearchUrl(parsed.toString())) return null;
+      const canonicalShopee = canonicalizeShopeeProductUrl(parsed.toString());
+      if (isDirectShopeeProductUrl(canonicalShopee)) {
+        return canonicalShopee;
       }
       return null;
     }
@@ -1151,8 +1156,37 @@ export async function verifyAndReconcileDealBeforeQueue(
   options?: {bypassCache?: boolean},
 ): Promise<PreQueueDealValidationResult> {
   const rawUrl = String(deal.rawUrl || '').trim();
+  const affiliateUrl = String(deal.affiliateUrl || '').trim();
   if (!rawUrl || isFakeProductUrl(rawUrl)) {
     return {valid: false, reason: 'URL de produto inválida'};
+  }
+
+  // STRICT SHOPEE PRE-QUEUE GUARD: never allow /search or non-product Shopee links into the queue
+  const isShopeeDeal =
+    deal.storeId === 'shopee' ||
+    /shopee\.com\.br|s\.shopee\.|shp\.ee\/|shope\.ee\//i.test(rawUrl) ||
+    /shopee\.com\.br|s\.shopee\.|shp\.ee\/|shope\.ee\//i.test(affiliateUrl);
+  if (isShopeeDeal) {
+    if (
+      containsBlockedShopeeSearchUrl(rawUrl) ||
+      containsBlockedShopeeSearchUrl(affiliateUrl)
+    ) {
+      const reason =
+        'Link de pesquisa da Shopee (/search?keyword=...) bloqueado antes da fila — permitido apenas link direto de produto.';
+      console.warn(
+        `[Shopee Pre-Queue Guard] Oferta descartada (${deal.productName}): ${reason} | rawUrl=${rawUrl} | affiliateUrl=${affiliateUrl}`,
+      );
+      return {valid: false, reason};
+    }
+    const isOfficialShort = /^https?:\/\/(?:s\.shopee\.com\.br|shp\.ee|shope\.ee)\//i.test(rawUrl);
+    if (!isDirectShopeeProductUrl(rawUrl) && !isOfficialShort) {
+      const reason =
+        'Link da Shopee não aponta para uma página direta de produto (/product/{shopId}/{itemId} ou -i.{shopId}.{itemId}).';
+      console.warn(
+        `[Shopee Pre-Queue Guard] Oferta descartada (${deal.productName}): ${reason} | rawUrl=${rawUrl}`,
+      );
+      return {valid: false, reason};
+    }
   }
 
   if (isAmazonStoreOrUrl(deal.storeId, rawUrl)) {
@@ -1250,7 +1284,12 @@ export async function verifyDealProductExistsOnStore(deal: {
   }
 
   const isShopee =
-    deal.storeId === 'shopee' || /shopee\.com\.br|shp\.ee/i.test(url);
+    deal.storeId === 'shopee' || /shopee\.com\.br|s\.shopee\.|shp\.ee|shope\.ee/i.test(url);
+  if (isShopee) {
+    if (containsBlockedShopeeSearchUrl(url)) return false;
+    const isOfficialShort = /^https?:\/\/(?:s\.shopee\.com\.br|shp\.ee|shope\.ee)\//i.test(url);
+    if (!isDirectShopeeProductUrl(url) && !isOfficialShort) return false;
+  }
 
   const promobitVal = await fetchPromobitUrlValidation(url);
   if (isShopee && promobitVal && !promobitVal.productExists) {
@@ -1712,7 +1751,22 @@ export async function fetchPromobitPageCouponOffers(opts: {
         : '';
 
       const searchTerm = cleanProductTitleForStoreSearch(rawTitle);
-      const rawUrl = buildValidStoreSearchUrl(store, searchTerm);
+      const isShopeeStore =
+        store.id === 'shopee' || store.domain.toLowerCase().includes('shopee.');
+      let rawUrl = '';
+      if (isShopeeStore) {
+        const directShopee = await resolveDirectProductUrlFromPromobit(
+          String(offerId),
+          store,
+          rawTitle,
+        );
+        if (!directShopee || isShopeeSearchUrl(directShopee) || !isDirectShopeeProductUrl(directShopee)) {
+          continue;
+        }
+        rawUrl = directShopee;
+      } else {
+        rawUrl = buildValidStoreSearchUrl(store, searchTerm);
+      }
       const category = mapRetailerCategory(
         rawTitle,
         fallbackCategory === 'Destaques' ? 'Ofertas' : fallbackCategory,
@@ -2544,6 +2598,7 @@ export async function fetchComparatorCrossStoreOffers(
       const cleanPrice = Math.round(Number(h.price) * 100) / 100;
       const title = String(h.name || query).trim();
       const isUsedSeed = USED_OFFER_REGEX.test(`${title} ${merchant}`);
+      const isShopeeStore = store.id === 'shopee' || store.domain.toLowerCase().includes('shopee.');
       recordPendingOffer(store, {
         offerId: h.bestOffer?.id ? String(h.bestOffer.id) : undefined,
         baseHost,
@@ -2555,7 +2610,9 @@ export async function fetchComparatorCrossStoreOffers(
           price: cleanPrice,
           installments: buildSafeStoreInstallments(store.installmentsInfo, cleanPrice),
           shipping: store.defaultShipping,
-          rawUrl: buildValidStoreSearchUrl(store, cleanProductTitleForStoreSearch(title)),
+          rawUrl: isShopeeStore
+            ? ''
+            : buildValidStoreSearchUrl(store, cleanProductTitleForStoreSearch(title)),
           sourceLabel: 'Preço ao vivo',
         },
       });
@@ -2645,6 +2702,8 @@ export async function fetchComparatorCrossStoreOffers(
                 : buildSafeStoreInstallments(store.installmentsInfo, cleanPrice);
             const installments = sanitizeCoherentInstallments(rawInst, cleanPrice);
 
+            const isShopeeStore =
+              store.id === 'shopee' || store.domain.toLowerCase().includes('shopee.');
             recordPendingOffer(store, {
               offerId: offerIdStr,
               baseHost,
@@ -2656,7 +2715,9 @@ export async function fetchComparatorCrossStoreOffers(
                 price: cleanPrice,
                 installments,
                 shipping: store.defaultShipping,
-                rawUrl: buildValidStoreSearchUrl(store, cleanProductTitleForStoreSearch(title)),
+                rawUrl: isShopeeStore
+                  ? ''
+                  : buildValidStoreSearchUrl(store, cleanProductTitleForStoreSearch(title)),
                 sourceLabel: 'Preço ao vivo',
               },
             });
@@ -2756,6 +2817,16 @@ export async function fetchBuscapeCrossStoreOffers(
 
   const byStoreId = new Map<string, StoreLivePriceCandidate>();
   for (const [storeId, entry] of pendingByStore.entries()) {
+    const isShopeeStore =
+      storeId === 'shopee' || entry.store.domain.toLowerCase().includes('shopee.');
+    if (
+      isShopeeStore &&
+      (!entry.candidate.rawUrl ||
+        isShopeeSearchUrl(entry.candidate.rawUrl) ||
+        !isDirectShopeeProductUrl(entry.candidate.rawUrl))
+    ) {
+      continue;
+    }
     byStoreId.set(storeId, entry.candidate);
   }
   return {byStoreId, bestImageUrl};
@@ -3124,6 +3195,22 @@ export async function resolveDirectProductUrlForDeal(opts: {
       const ml = await fetchLiveMercadoLivreSearchOffer(cleanQuery, store);
       if (ml?.rawUrl && isExactProductSpecMatch(productTitle, ml.productTitle)) {
         resolved = canonicalizeDirectStoreProductUrl(ml.rawUrl, store, productTitle);
+      }
+    } else if (storeDom.includes('shopee.')) {
+      try {
+        const shopeeMod = await import('./shopeeOpenApi.ts');
+        if (shopeeMod.isShopeeOpenApiConfigured()) {
+          const sp = await shopeeMod.fetchLiveShopeeSearchOffer(cleanQuery, store);
+          if (sp?.rawUrl && isExactProductSpecMatch(productTitle, sp.productTitle)) {
+            if (shopeeMod.isOfficialShopeeAffiliateUrl(sp.rawUrl)) {
+              resolved = sp.rawUrl;
+            } else {
+              resolved = canonicalizeDirectStoreProductUrl(sp.rawUrl, store, productTitle);
+            }
+          }
+        }
+      } catch {
+        // Ignore Shopee Open API lookup error
       }
     }
 

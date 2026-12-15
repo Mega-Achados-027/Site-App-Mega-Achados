@@ -24,6 +24,10 @@ import {
   type NewsletterMetadata,
   type WASocket,
 } from '@whiskeysockets/baileys';
+import {
+  buildShopeeImageFallbackUrls,
+  normalizeShopeeImageUrl,
+} from './mirrorUrlUtils.ts';
 import {isRealWhatsappChannelJid} from './whatsappMirrorConfigStore.ts';
 
 export type WhatsappDirectStatus =
@@ -3311,18 +3315,25 @@ export async function fetchSafeWhatsappImage(
     }
   }
 
-  // Build candidate URLs (ML .webp -> .jpg, Shopee susercontent resize/tn -> full-res JPEG)
+  // Normalize bare Shopee image hashes (e.g. "br-11134207-...") and protocol-relative URLs
+  const effectiveInput = normalizeShopeeImageUrl(input) || input;
+
+  // Build candidate URLs (ML .webp -> .jpg, Shopee multi-CDN fallbacks: down-br / cf.shopee / down-ws-br)
   const candidateUrls: string[] = [];
-  if (/mlstatic\.com\/.+\.webp(\?|$)/i.test(input)) {
-    candidateUrls.push(input.replace(/\.webp(\?|$)/i, '.jpg$1'));
+  const pushUnique = (u: string) => {
+    const clean = String(u || '').trim();
+    if (clean && !candidateUrls.includes(clean)) candidateUrls.push(clean);
+  };
+
+  if (/mlstatic\.com\/.+\.webp(\?|$)/i.test(effectiveInput)) {
+    pushUnique(effectiveInput.replace(/\.webp(\?|$)/i, '.jpg$1'));
   }
-  if (/susercontent\.com|cf\.shopee\./i.test(input)) {
-    const strippedResize = input.replace(/@resize_[^/?#]+$/i, '').replace(/_tn(\.[a-z]+)?$/i, '');
-    if (strippedResize !== input) {
-      candidateUrls.push(strippedResize);
+  if (/susercontent\.com|cf\.shopee\.|shopee\.com\.br\/file\//i.test(effectiveInput)) {
+    for (const shopeeCand of buildShopeeImageFallbackUrls(effectiveInput)) {
+      pushUnique(shopeeCand);
     }
   }
-  candidateUrls.push(input);
+  pushUnique(effectiveInput);
 
   for (const candidate of candidateUrls) {
     try {
@@ -3335,6 +3346,7 @@ export async function fetchSafeWhatsappImage(
       const extraHeaders: Record<string, string> = {};
       if (hostLower.includes('susercontent.com') || hostLower.includes('shopee.')) {
         extraHeaders.Referer = 'https://shopee.com.br/';
+        extraHeaders.Origin = 'https://shopee.com.br';
       } else if (hostLower.includes('promobit.com.br')) {
         extraHeaders.Referer = 'https://www.promobit.com.br/';
       }
@@ -3346,7 +3358,8 @@ export async function fetchSafeWhatsappImage(
         headers: {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          Accept: 'image/jpeg,image/png,image/webp;q=0.8,*/*;q=0.5',
+          Accept: 'image/avif,image/webp,image/apng,image/jpeg,image/png,*/*;q=0.8',
+          'Accept-Language': 'pt-BR,pt;q=0.9',
           ...extraHeaders,
         },
       });

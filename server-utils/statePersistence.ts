@@ -22,6 +22,10 @@ import {
   resolveSafeWhatsAppTemplate,
 } from '../src/utils/affiliate.ts';
 import {
+  containsBlockedShopeeSearchUrl,
+  normalizeShopeeImageUrl,
+} from './mirrorUrlUtils.ts';
+import {
   buildAffiliateUrl,
   buildCouponMeta,
   buildDealFeedMeta,
@@ -459,51 +463,93 @@ export function createStatePersistence(dataDir: string) {
           const products = parsed.products.map((prod) => ({
             ...prod,
             category: normalizeDealCategory(prod.category, prod.name),
-            offers: (prod.offers || []).map((offer) => {
-              const store = storeById.get(offer.storeId);
-              if (store && isFakeProductUrl(offer.rawUrl)) {
-                return {...offer, rawUrl: buildValidStoreSearchUrl(store, prod.name)};
-              }
-              return offer;
-            }),
-            history: (prod.history || []).map((pt) => {
-              const store = storeById.get(pt.storeId);
-              if (store && isFakeProductUrl(pt.rawUrl)) {
-                return {...pt, rawUrl: buildValidStoreSearchUrl(store, prod.name)};
-              }
-              return pt;
-            }),
+            offers: (prod.offers || [])
+              .filter(
+                (offer) =>
+                  !(
+                    offer.storeId === 'shopee' &&
+                    (isFakeProductUrl(offer.rawUrl) || containsBlockedShopeeSearchUrl(offer.rawUrl))
+                  ),
+              )
+              .map((offer) => {
+                const store = storeById.get(offer.storeId);
+                if (store && store.id !== 'shopee' && isFakeProductUrl(offer.rawUrl)) {
+                  return {...offer, rawUrl: buildValidStoreSearchUrl(store, prod.name)};
+                }
+                return offer;
+              }),
+            history: (prod.history || [])
+              .filter(
+                (pt) =>
+                  !(
+                    pt.storeId === 'shopee' &&
+                    (isFakeProductUrl(pt.rawUrl) || containsBlockedShopeeSearchUrl(pt.rawUrl))
+                  ),
+              )
+              .map((pt) => {
+                const store = storeById.get(pt.storeId);
+                if (store && store.id !== 'shopee' && isFakeProductUrl(pt.rawUrl)) {
+                  return {...pt, rawUrl: buildValidStoreSearchUrl(store, prod.name)};
+                }
+                return pt;
+              }),
           }));
 
-          const alerts = (parsed.alerts || []).map((a) => {
-            const store = storeById.get(a.storeId);
-            let rawUrl = a.rawUrl;
-            let affiliateUrl = a.affiliateUrl;
-            if (store && isFakeProductUrl(rawUrl)) {
-              rawUrl = buildValidStoreSearchUrl(store, a.productName);
-            }
-            if (store) {
-              affiliateUrl = buildAffiliateUrl(rawUrl, store);
-            }
-            const cleanedMsg = a.whatsappMessage
-              .replace(/OfertaRadar/g, 'Mega Achados 027')
-              .replace(a.affiliateUrl, affiliateUrl);
-            return {...a, rawUrl, affiliateUrl, whatsappMessage: cleanedMsg};
-          });
+          const alerts = (parsed.alerts || [])
+            .filter(
+              (a) =>
+                !(
+                  a.storeId === 'shopee' &&
+                  (containsBlockedShopeeSearchUrl(a.rawUrl) ||
+                    containsBlockedShopeeSearchUrl(a.affiliateUrl))
+                ),
+            )
+            .map((a) => {
+              const store = storeById.get(a.storeId);
+              let rawUrl = a.rawUrl;
+              let affiliateUrl = a.affiliateUrl;
+              if (store && store.id !== 'shopee' && isFakeProductUrl(rawUrl)) {
+                rawUrl = buildValidStoreSearchUrl(store, a.productName);
+              }
+              const keepOfficialShort =
+                /^https?:\/\/(?:s\.shopee\.com\.br|shp\.ee|shope\.ee|meli\.la)\//i.test(
+                  String(affiliateUrl || '').trim(),
+                );
+              if (store && !keepOfficialShort) {
+                affiliateUrl = buildAffiliateUrl(rawUrl, store);
+              }
+              const cleanedMsg = a.whatsappMessage
+                .replace(/OfertaRadar/g, 'Mega Achados 027')
+                .replace(a.affiliateUrl, affiliateUrl);
+              return {...a, rawUrl, affiliateUrl, whatsappMessage: cleanedMsg};
+            });
 
           const announcedDeals = Array.isArray(parsed.announcedDeals)
             ? parsed.announcedDeals
-                .filter((d) => !isFakeProductUrl(d.rawUrl))
+                .filter(
+                  (d) =>
+                    !isFakeProductUrl(d.rawUrl) &&
+                    !containsBlockedShopeeSearchUrl(d.rawUrl) &&
+                    !containsBlockedShopeeSearchUrl(d.affiliateUrl),
+                )
                 .map((d) => {
                   const store = storeById.get(d.storeId);
+                  const keepOfficialShort =
+                    /^https?:\/\/(?:s\.shopee\.com\.br|shp\.ee|shope\.ee|meli\.la)\//i.test(
+                      String(d.affiliateUrl || '').trim(),
+                    );
+                  const rawImg = (d.imageUrl || '').replace(
+                    /^https:\/\/i\.promobit\.com\.br\/520\//i,
+                    'https://i.promobit.com.br/300/',
+                  );
                   return {
                     ...d,
-                    affiliateUrl: store ? buildAffiliateUrl(d.rawUrl, store) : d.affiliateUrl,
+                    affiliateUrl:
+                      keepOfficialShort || !store
+                        ? d.affiliateUrl
+                        : buildAffiliateUrl(d.rawUrl, store),
                     category: normalizeDealCategory(d.category, d.productName),
-                    imageUrl: (d.imageUrl || '').replace(
-                      /^https:\/\/i\.promobit\.com\.br\/520\//i,
-                      'https://i.promobit.com.br/300/',
-                    ),
+                    imageUrl: normalizeShopeeImageUrl(rawImg) || rawImg,
                   };
                 })
             : [];

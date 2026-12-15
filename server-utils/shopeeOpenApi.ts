@@ -1,5 +1,13 @@
 import crypto from 'crypto';
 import type {AnnouncedDeal, StoreConfig} from '../src/types.ts';
+import {
+  canonicalizeShopeeProductUrl,
+  extractShopeeIdsFromUrl,
+  isDirectShopeeProductUrl,
+  isShopeeSearchUrl,
+  normalizeShopeeImageUrl,
+  unwrapPromoShortlinkUrl,
+} from './mirrorUrlUtils.ts';
 import {buildAffiliateUrl} from './radarStateUtils.ts';
 import {extractBrandFromProductTitle, mapRetailerCategory} from './storeCatalogData.ts';
 import {
@@ -100,7 +108,7 @@ function isShopeeCredentialAuthError(err: unknown): boolean {
 }
 
 export function isShopeeUrl(url: string): boolean {
-  return /(?:shopee\.com\.br|s\.shopee\.|shp\.ee\/)/i.test(url);
+  return /(?:shopee\.com\.br|s\.shopee\.|shp\.ee\/|shope\.ee\/)/i.test(url);
 }
 
 export function isOfficialShopeeAffiliateUrl(url: string): boolean {
@@ -203,11 +211,18 @@ function mapShopeeNodeToDeal(
 ): AnnouncedDeal | null {
   const itemId = String(node.itemId ?? '').trim();
   const title = String(node.productName || '').replace(/\s+/g, ' ').trim();
-  const rawUrl = String(node.productLink || '').trim();
+  const rawProductLink = canonicalizeShopeeProductUrl(String(node.productLink || '').trim());
   const offerLink = String(node.offerLink || '').trim();
   const price = parseShopeeNumber(node.priceMin);
 
-  if (!itemId || !title || !rawUrl || price <= 0) {
+  if (
+    !itemId ||
+    !title ||
+    !rawProductLink ||
+    isShopeeSearchUrl(rawProductLink) ||
+    !isDirectShopeeProductUrl(rawProductLink) ||
+    price <= 0
+  ) {
     return null;
   }
 
@@ -231,7 +246,13 @@ function mapShopeeNodeToDeal(
         : 0;
 
   const {store, fallbackCategory, nowIso, expiresIso} = opts;
-  const affiliateUrl = offerLink || buildAffiliateUrl(rawUrl, store);
+  const affiliateUrl =
+    offerLink && !isShopeeSearchUrl(offerLink)
+      ? offerLink
+      : buildAffiliateUrl(rawProductLink, store);
+  if (!affiliateUrl || isShopeeSearchUrl(affiliateUrl)) {
+    return null;
+  }
   const category = mapRetailerCategory(title, fallbackCategory);
   const brand = extractBrandFromProductTitle(title, node.shopName || store.name);
   const installments =
@@ -245,7 +266,7 @@ function mapShopeeNodeToDeal(
     productName: title.slice(0, 120),
     category,
     brand,
-    imageUrl: String(node.imageUrl || '').trim(),
+    imageUrl: normalizeShopeeImageUrl(node.imageUrl),
     storeId: store.id,
     storeName: store.name,
     announcedPrice: Math.round(price * 100) / 100,
@@ -253,7 +274,7 @@ function mapShopeeNodeToDeal(
     announcedDiscountPercent: discountPct,
     installments,
     shipping: store.defaultShipping,
-    rawUrl,
+    rawUrl: rawProductLink,
     affiliateUrl,
     verifiedByManualSearch: true,
     isLiveDiscovered: true,
@@ -377,8 +398,16 @@ export async function fetchLiveShopeeSearchOffer(
     for (const node of nodes) {
       const title = String(node.productName || '').replace(/\s+/g, ' ').trim();
       const price = parseShopeeNumber(node.priceMin);
-      const rawUrl = String(node.productLink || '').trim();
-      if (!title || price <= 5 || !rawUrl) continue;
+      const rawUrl = canonicalizeShopeeProductUrl(String(node.productLink || '').trim());
+      if (
+        !title ||
+        price <= 5 ||
+        !rawUrl ||
+        isShopeeSearchUrl(rawUrl) ||
+        !isDirectShopeeProductUrl(rawUrl)
+      ) {
+        continue;
+      }
       if (isUnwantedAccessoryTitle(cleanQuery, title)) continue;
 
       const relevance = scoreTitleMatch(qTokens, title);
@@ -391,17 +420,19 @@ export async function fetchLiveShopeeSearchOffer(
           ? Number((price / (1 - discountRate / 100)).toFixed(2))
           : null;
 
+      const offerLink = String(node.offerLink || '').trim();
+      const safeTargetUrl = offerLink && !isShopeeSearchUrl(offerLink) ? offerLink : rawUrl;
       const isUsed = /\b(usado|seminovo|recondicionado|renewed|vitrine)\b/i.test(title);
       const candidate: StoreLivePriceCandidate = {
         storeId: store.id,
         productTitle: title.slice(0, 120),
-        imageUrl: String(node.imageUrl || '').trim(),
+        imageUrl: normalizeShopeeImageUrl(node.imageUrl),
         price: Math.round(price * 100) / 100,
         referencePrice,
         discountPercent: discountRate > 0 && discountRate < 100 ? discountRate : null,
         installments: `${store.installmentsInfo} de R$ ${(price / 6).toFixed(2).replace('.', ',')}`,
         shipping: store.defaultShipping,
-        rawUrl: String(node.offerLink || '').trim() || rawUrl,
+        rawUrl: safeTargetUrl,
         sourceLabel: 'Open API Shopee BR',
       };
 
@@ -433,7 +464,38 @@ export async function fetchLiveShopeeSearchOffer(
 }
 
 /**
+ * Fetches and normalizes the official Shopee product image via Open API productOfferV2(itemId).
+ * Useful as a reliable fallback when Shopee blocks datacenter HTML scraping for og:image.
+ */
+export async function fetchShopeeProductImageByItemId(
+  itemIdOrUrl: string,
+): Promise<string | null> {
+  if (!isShopeeOpenApiConfigured()) return null;
+  const raw = String(itemIdOrUrl || '').trim();
+  if (!raw) return null;
+
+  let itemId: string | null = /^\d{4,}$/.test(raw) ? raw : null;
+  if (!itemId) {
+    const ids = extractShopeeIdsFromUrl(raw);
+    itemId = ids?.itemId || null;
+  }
+  if (!itemId || !/^\d{4,}$/.test(itemId)) return null;
+
+  try {
+    const nodes = await queryShopeeNodesCached(
+      `item:${itemId}`,
+      `{productOfferV2(itemId:${itemId}){nodes{${SHOPEE_PRODUCT_FIELDS}}}}`,
+    );
+    const img = normalizeShopeeImageUrl(nodes[0]?.imageUrl);
+    return img || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Converts a Shopee product/short URL into an official affiliate link using productOfferV2 / generateShortLink.
+ * STRICT RULE: Always unwraps redirects to a direct product URL and NEVER converts search/non-product pages.
  */
 export async function convertShopeeUrlViaOpenApi(
   inputUrl: string,
@@ -450,68 +512,134 @@ export async function convertShopeeUrlViaOpenApi(
 } | null> {
   if (!isShopeeOpenApiConfigured()) return null;
 
-  let resolvedUrl = inputUrl.trim();
-  if (/s\.shopee\.|shp\.ee\//i.test(resolvedUrl)) {
+  let resolvedUrl = canonicalizeShopeeProductUrl(inputUrl.trim());
+  if (!isDirectShopeeProductUrl(resolvedUrl)) {
     try {
-      const resp = await fetch(resolvedUrl, {
-        method: 'GET',
-        redirect: 'follow',
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (resp.url) resolvedUrl = resp.url;
+      const unwrapped = await unwrapPromoShortlinkUrl(resolvedUrl);
+      if (unwrapped) {
+        resolvedUrl = canonicalizeShopeeProductUrl(unwrapped);
+      }
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       console.warn(
-        `[${formatBrasiliaTimestamp()}] [Shopee OpenAPI] Não foi possível expandir link curto: ${errMsg}`,
+        `[${formatBrasiliaTimestamp()}] [Shopee OpenAPI] Não foi possível expandir link curto (${inputUrl}): ${errMsg}`,
       );
     }
   }
 
-  try {
-    const match = resolvedUrl.match(SHOPEE_RE_ITEM_IDS);
-    const itemId = match?.[2] || match?.[4] || null;
-
-    if (itemId && /^\d+$/.test(itemId)) {
-      const data = await callShopeeGraphql(
-        `{productOfferV2(itemId:${itemId}){nodes{${SHOPEE_PRODUCT_FIELDS}}}}`,
-      );
-      const node = data?.productOfferV2?.nodes?.[0];
-      if (node) {
-        const price = parseShopeeNumber(node.priceMin) || null;
-        const discount = Math.round(parseShopeeNumber(node.priceDiscountRate)) || null;
-        const referencePrice =
-          price && discount && discount < 100
-            ? Number((price / (1 - discount / 100)).toFixed(2))
-            : null;
-        return {
-          productId: String(node.itemId || itemId),
-          title: String(node.productName || 'Oferta Shopee').trim(),
-          affiliateUrl:
-            String(node.offerLink || '').trim() || buildAffiliateUrl(resolvedUrl, store),
-          rawUrl: String(node.productLink || resolvedUrl).trim(),
-          price,
-          referencePrice,
-          discountPercent: discount,
-          imageUrl: String(node.imageUrl || '').trim(),
-        };
+  // Fallback redirect follow if still on a shortener domain
+  if (/s\.shopee\.|shp\.ee\/|shope\.ee\//i.test(resolvedUrl)) {
+    try {
+      const resp = await fetch(resolvedUrl, {
+        method: 'GET',
+        redirect: 'follow',
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          'Accept-Language': 'pt-BR,pt;q=0.9',
+        },
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (resp.url) {
+        resolvedUrl = canonicalizeShopeeProductUrl(resp.url);
       }
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[${formatBrasiliaTimestamp()}] [Shopee OpenAPI] Falha ao seguir redirect final (${resolvedUrl}): ${errMsg}`,
+      );
     }
+  }
 
-    const originUrl = JSON.stringify(resolvedUrl.split('?')[0]);
+  // STRICT GUARD: Reject search pages, homepages, collections, or unexpanded shortlinks
+  const ids = extractShopeeIdsFromUrl(resolvedUrl);
+  const match = resolvedUrl.match(SHOPEE_RE_ITEM_IDS);
+  const itemId = ids?.itemId || match?.[2] || match?.[4] || null;
+
+  if (
+    !resolvedUrl ||
+    isShopeeSearchUrl(resolvedUrl) ||
+    !isDirectShopeeProductUrl(resolvedUrl) ||
+    !itemId ||
+    !/^\d+$/.test(itemId)
+  ) {
+    console.warn(
+      `[${formatBrasiliaTimestamp()}] [Shopee Guard] Link descartado na conversão OpenAPI (não resolveu para página direta de produto / possível link de pesquisa): ${inputUrl} -> ${resolvedUrl}`,
+    );
+    return null;
+  }
+
+  const canonicalProductUrl = canonicalizeShopeeProductUrl(resolvedUrl).split('?')[0];
+
+  const generateOfficialShortLink = async (originProductUrl: string): Promise<string | null> => {
+    const originUrl = JSON.stringify(originProductUrl);
     const shortData = await callShopeeGraphql(
       `mutation{generateShortLink(input:{originUrl:${originUrl},subIds:["megaachados027"]}){shortLink}}`,
     );
-    const shortLink = shortData?.generateShortLink?.shortLink;
-    if (!shortLink) return null;
+    const shortLink = String(shortData?.generateShortLink?.shortLink || '').trim();
+    if (!shortLink || isShopeeSearchUrl(shortLink)) return null;
+    return shortLink;
+  };
+
+  try {
+    const nodes = await queryShopeeNodesCached(
+      `item:${itemId}`,
+      `{productOfferV2(itemId:${itemId}){nodes{${SHOPEE_PRODUCT_FIELDS}}}}`,
+    );
+    const node = nodes[0];
+    if (node) {
+      const price = parseShopeeNumber(node.priceMin) || null;
+      const discount = Math.round(parseShopeeNumber(node.priceDiscountRate)) || null;
+      const referencePrice =
+        price && discount && discount < 100
+          ? Number((price / (1 - discount / 100)).toFixed(2))
+          : null;
+      const nodeDirectRaw = canonicalizeShopeeProductUrl(
+        String(node.productLink || canonicalProductUrl).trim(),
+      );
+      const safeRawUrl =
+        isDirectShopeeProductUrl(nodeDirectRaw) && !isShopeeSearchUrl(nodeDirectRaw)
+          ? nodeDirectRaw
+          : canonicalProductUrl;
+
+      let affiliateUrl = String(node.offerLink || '').trim();
+      if (!affiliateUrl || isShopeeSearchUrl(affiliateUrl)) {
+        affiliateUrl =
+          (await generateOfficialShortLink(safeRawUrl)) ||
+          (store?.affiliateTag ? buildAffiliateUrl(safeRawUrl, store) : '');
+      }
+      if (!affiliateUrl || isShopeeSearchUrl(affiliateUrl)) {
+        console.warn(
+          `[${formatBrasiliaTimestamp()}] [Shopee Guard] Não foi possível gerar link de afiliado válido para o produto ${itemId}.`,
+        );
+        return null;
+      }
+
+      return {
+        productId: String(node.itemId || itemId),
+        title: String(node.productName || 'Oferta Shopee').trim(),
+        affiliateUrl,
+        rawUrl: safeRawUrl,
+        price,
+        referencePrice,
+        discountPercent: discount,
+        imageUrl: normalizeShopeeImageUrl(node.imageUrl),
+      };
+    }
+
+    const shortLink = await generateOfficialShortLink(canonicalProductUrl);
+    if (!shortLink) {
+      console.warn(
+        `[${formatBrasiliaTimestamp()}] [Shopee Guard] generateShortLink não retornou link curto para ${canonicalProductUrl}.`,
+      );
+      return null;
+    }
 
     return {
-      productId:
-        itemId ||
-        resolvedUrl.split('?')[0].replace(/\/+$/, '').split('/').pop()?.slice(0, 60) ||
-        `shopee_${Date.now()}`,
+      productId: itemId,
       title: 'Oferta Shopee',
       affiliateUrl: shortLink,
-      rawUrl: resolvedUrl,
+      rawUrl: canonicalProductUrl,
       price: null,
       referencePrice: null,
       discountPercent: null,
