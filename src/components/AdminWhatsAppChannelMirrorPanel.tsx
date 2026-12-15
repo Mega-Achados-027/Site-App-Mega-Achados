@@ -662,13 +662,23 @@ export const AdminWhatsAppChannelMirrorPanel: React.FC<AdminWhatsAppChannelMirro
 
           {/* Add Channel by Invite Link / JID */}
           {whatsappConnected && (
-            <form onSubmit={(e) => void handleResolveAndAddChannel(e)} className="space-y-2">
+            <form
+              onSubmit={(e) => void handleResolveAndAddChannel(e)}
+              autoComplete="off"
+              className="space-y-2"
+            >
               <label className="block text-xs font-semibold text-zinc-900 dark:text-white">
                 Adicionar Canal do WhatsApp pelo Link
               </label>
               <div className="flex flex-col sm:flex-row gap-2">
                 <input
                   type="text"
+                  name="mirror_channel_invite_link_custom"
+                  autoComplete="off"
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                  data-bwignore="true"
+                  data-form-type="other"
                   value={channelLinkInput}
                   onChange={(e) => setChannelLinkInput(e.target.value)}
                   placeholder="Cole o link do canal: https://whatsapp.com/channel/0029Va..."
@@ -734,6 +744,12 @@ export const AdminWhatsAppChannelMirrorPanel: React.FC<AdminWhatsAppChannelMirro
                 <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
+                  name="mirror_channel_search_custom"
+                  autoComplete="off"
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                  data-bwignore="true"
+                  data-form-type="other"
                   value={channelSearch}
                   onChange={(e) => setChannelSearch(e.target.value)}
                   placeholder="Filtrar canais adicionados ou detectados..."
@@ -928,6 +944,12 @@ export const AdminWhatsAppChannelMirrorPanel: React.FC<AdminWhatsAppChannelMirro
 
           <textarea
             rows={4}
+            name="mirror_channel_test_message_custom"
+            autoComplete="off"
+            data-lpignore="true"
+            data-1p-ignore="true"
+            data-bwignore="true"
+            data-form-type="other"
             value={testInput}
             onChange={(e) => setTestInput(e.target.value)}
             placeholder="Ex: 🔥 Air Fryer Mondial 5L por R$ 289&#10;👉 https://mercadolivre.com/sec/abc123"

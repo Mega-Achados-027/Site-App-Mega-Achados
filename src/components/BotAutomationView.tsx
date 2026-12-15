@@ -36,6 +36,7 @@ import {MessagePerformanceMonitor} from './MessagePerformanceMonitor.tsx';
 import {WhatsAppConnectionHealthMonitor} from './WhatsAppConnectionHealthMonitor.tsx';
 import {WhatsAppWebhookTutorialPanel} from './WhatsAppWebhookTutorialPanel.tsx';
 import {useAuth} from '../contexts/AuthContext.tsx';
+import {useWhatsappAdmin} from '../contexts/WhatsappAdminContext.tsx';
 import {
   saveBotIntegrationToCloud,
   saveWhatsappMirrorToCloud,
@@ -181,74 +182,35 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   const [autoDispatchWA, setAutoDispatchWA] = useState(botConfig.autoDispatchWhatsApp);
   const [queueRemainingSec, setQueueRemainingSec] = useState<number | null>(null);
 
-  // Live server-side WhatsApp connection status & manual refresh state
-  const [waServerStatus, setWaServerStatus] = useState<
-    'disconnected' | 'connecting' | 'qr_ready' | 'connected' | 'error'
-  >('disconnected');
-  const [waServerConnected, setWaServerConnected] = useState<boolean>(false);
-  const [waConnectedPhone, setWaConnectedPhone] = useState<string | null>(null);
-  const [waLastError, setWaLastError] = useState<string | null>(null);
-  const [refreshingWaStatus, setRefreshingWaStatus] = useState<boolean>(false);
+  // Centralized live server-side WhatsApp state shared across all admin tabs/sections
+  const {
+    status: waAdminStatus,
+    activeGroupName: waBootstrapGroupName,
+    refreshingStatus: refreshingWaStatus,
+    refreshBootstrap: refreshWaBootstrap,
+  } = useWhatsappAdmin();
+
+  const waServerStatus = waAdminStatus?.status || 'disconnected';
+  const waServerConnected = Boolean(waAdminStatus?.connected);
+  const waConnectedPhone = waAdminStatus?.connectedPhone || null;
+  const waLastError = waServerConnected ? null : waAdminStatus?.lastError || null;
+
+  useEffect(() => {
+    if (!waFieldsDirty && waBootstrapGroupName && !groupName.trim()) {
+      setGroupName(waBootstrapGroupName);
+    }
+  }, [waBootstrapGroupName, waFieldsDirty, groupName]);
 
   const handleRefreshWhatsappStatus = useCallback(
     async (notifyChildren = true) => {
       if (!isAdmin) return;
-      setRefreshingWaStatus(true);
-      try {
-        const headers = await getAdminAuthHeaders();
-        const res = await fetch('/api/admin/whatsapp-direct/status', {headers});
-        if (res.ok) {
-          const data = (await res.json()) as {
-            status?: 'disconnected' | 'connecting' | 'qr_ready' | 'connected' | 'error';
-            connected?: boolean;
-            connectedPhone?: string | null;
-            lastError?: string | null;
-          };
-          setWaServerConnected(Boolean(data.connected));
-          setWaServerStatus(data.status || (data.connected ? 'connected' : 'disconnected'));
-          setWaConnectedPhone(data.connectedPhone || null);
-          setWaLastError(data.connected ? null : data.lastError || null);
-        }
-        if (notifyChildren) {
-          window.dispatchEvent(new CustomEvent('megaachados:whatsapp-session-restored'));
-        }
-      } catch {
-        // Ignore transient network errors
-      } finally {
-        setRefreshingWaStatus(false);
-      }
+      await refreshWaBootstrap({
+        forceRefreshGroups: waServerConnected,
+        notifyChildren,
+      });
     },
-    [isAdmin, getAdminAuthHeaders],
+    [isAdmin, refreshWaBootstrap, waServerConnected],
   );
-
-  useEffect(() => {
-    void handleRefreshWhatsappStatus(false);
-  }, [handleRefreshWhatsappStatus]);
-
-  useEffect(() => {
-    const onLiveStatus = (ev: Event) => {
-      const detail = (
-        ev as CustomEvent<{
-          status?: 'disconnected' | 'connecting' | 'qr_ready' | 'connected' | 'error';
-          connected?: boolean;
-          connectedPhone?: string | null;
-          lastError?: string | null;
-        }>
-      ).detail;
-      if (!detail) return;
-      const isConn = Boolean(detail.connected);
-      setWaServerConnected(isConn);
-      setWaServerStatus(detail.status || (isConn ? 'connected' : 'disconnected'));
-      if (detail.connectedPhone !== undefined) {
-        setWaConnectedPhone(detail.connectedPhone || null);
-      }
-      setWaLastError(isConn ? null : detail.lastError || null);
-    };
-    window.addEventListener('megaachados:whatsapp-status-changed', onLiveStatus);
-    return () => {
-      window.removeEventListener('megaachados:whatsapp-status-changed', onLiveStatus);
-    };
-  }, []);
 
   // Telegram Group/Channel auto-dispatch config (receives same offers as WhatsApp)
   const [tgGroupEnabled, setTgGroupEnabled] = useState(Boolean(botConfig.telegramGroupEnabled));
@@ -683,17 +645,6 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
         detail?: string;
         error?: string;
       };
-      if (data.status) {
-        setWaServerStatus(data.status);
-      }
-      if (typeof data.connected === 'boolean') {
-        setWaServerConnected(data.connected);
-      }
-      if (data.connected) {
-        setWaLastError(null);
-      } else if (data.lastError) {
-        setWaLastError(data.lastError);
-      }
       if (!resp.ok || !data.ok) {
         setQueueFeedback({
           ok: false,
@@ -708,7 +659,7 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
           text: data.detail || 'Fila reiniciada e WhatsApp reconectado com sucesso.',
         });
       }
-      await handleRefreshWhatsappStatus(true);
+      await refreshWaBootstrap({forceRefreshGroups: true, notifyChildren: true});
     } catch {
       setQueueFeedback({
         ok: false,
@@ -1209,16 +1160,6 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
       <AdminWhatsAppDirectQrPanel
         currentGroupJid={botConfig.whatsappGroupJid || ''}
         currentSenderPhone={phone || botConfig.whatsappPhone || ''}
-        onConnectionChange={(connected, connectedPhoneVal) => {
-          setWaServerConnected(connected);
-          setWaServerStatus(connected ? 'connected' : 'disconnected');
-          if (connected) {
-            setWaLastError(null);
-          }
-          if (connectedPhoneVal !== undefined) {
-            setWaConnectedPhone(connectedPhoneVal);
-          }
-        }}
         onSelectGroup={async (picked) => {
           setGroupName(picked.subject);
           setWaFieldsDirty(false);

@@ -29,6 +29,7 @@ import type {
   WhatsappQueueStatus,
 } from '../types.ts';
 import {useAuth} from '../contexts/AuthContext.tsx';
+import {useWhatsappAdmin} from '../contexts/WhatsappAdminContext.tsx';
 import {DEFAULT_WHATSAPP_TEMPLATE, formatWhatsAppPromoMessage} from '../utils/affiliate.ts';
 import {formatBRL, formatRelativeTime} from '../utils/format.ts';
 import {
@@ -122,8 +123,9 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
   const [welcomeMessage, setWelcomeMessage] = useState<string>(
     forwarderSettings?.welcomeMessage || DEFAULT_WELCOME_MESSAGE,
   );
+  const {status: waAdminStatus} = useWhatsappAdmin();
   const [webhookUrl, setWebhookUrl] = useState<string>(botConfig.whatsappWebhookUrl || '');
-  const [directQrConnected, setDirectQrConnected] = useState<boolean>(false);
+  const directQrConnected = Boolean(waAdminStatus?.connected);
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsFeedback, setSettingsFeedback] = useState<{
     type: 'success' | 'error';
@@ -561,7 +563,6 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
         currentGroupJid={groupJid}
         currentSenderPhone={senderPhone}
         onConnectionChange={(connected, connectedPhone) => {
-          setDirectQrConnected(connected);
           if (connected && connectedPhone && !senderPhone.trim()) {
             setSenderPhone(connectedPhone);
           }
@@ -1064,6 +1065,12 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
             </label>
             <input
               type="text"
+              name="forwarder_private_keyword_custom"
+              autoComplete="off"
+              data-lpignore="true"
+              data-1p-ignore="true"
+              data-bwignore="true"
+              data-form-type="other"
               value={customPrivateKeyword}
               onChange={(e) => {
                 setCustomPrivateKeyword(e.target.value);
@@ -1078,6 +1085,12 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
         <div>
           <textarea
             rows={4}
+            name="forwarder_private_composer_custom"
+            autoComplete="off"
+            data-lpignore="true"
+            data-1p-ignore="true"
+            data-bwignore="true"
+            data-form-type="other"
             maxLength={2000}
             value={composerMessage}
             onChange={(e) => setComposerMessage(e.target.value)}
@@ -1225,6 +1238,12 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
             <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
+              name="forwarder_subscriber_search_custom"
+              autoComplete="off"
+              data-lpignore="true"
+              data-1p-ignore="true"
+              data-bwignore="true"
+              data-form-type="other"
               value={subscriberSearch}
               onChange={(e) => setSubscriberSearch(e.target.value)}
               placeholder="Buscar cliente, telefone ou produto..."

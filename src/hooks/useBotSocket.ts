@@ -860,7 +860,12 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
                   status?: 'disconnected' | 'connecting' | 'qr_ready' | 'connected' | 'error';
                   connected?: boolean;
                   connectedPhone?: string | null;
+                  connectedName?: string | null;
+                  connectedAt?: string | null;
+                  groupsCount?: number;
                   lastError?: string | null;
+                  activeGroupJid?: string;
+                  activeGroupName?: string;
                 };
                 if (typeof window !== 'undefined') {
                   window.dispatchEvent(
@@ -869,6 +874,25 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
                   if (payload?.connected || payload?.status === 'disconnected') {
                     window.dispatchEvent(new CustomEvent('megaachados:whatsapp-session-restored'));
                   }
+                }
+                break;
+              }
+              case 'whatsappDirect:groups': {
+                const payload = msg.payload as {
+                  groups?: Array<{
+                    id: string;
+                    subject: string;
+                    size: number;
+                    announce?: boolean;
+                    isCommunityAnnounce?: boolean;
+                  }>;
+                  activeGroupJid?: string;
+                  activeGroupName?: string;
+                };
+                if (typeof window !== 'undefined') {
+                  window.dispatchEvent(
+                    new CustomEvent('megaachados:whatsapp-groups-updated', {detail: payload}),
+                  );
                 }
                 break;
               }

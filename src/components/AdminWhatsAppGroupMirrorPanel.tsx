@@ -23,19 +23,12 @@ import type {
   WhatsappMirrorLogEntry,
 } from '../types.ts';
 import {useAuth} from '../contexts/AuthContext.tsx';
+import {useWhatsappAdmin, type WhatsappDirectGroup} from '../contexts/WhatsappAdminContext.tsx';
 import {
   saveWhatsappMirrorToCloud,
   type CloudMirrorSnapshotInput,
 } from '../utils/cloudSessionVault.ts';
 import {formatRelativeTime} from '../utils/format.ts';
-
-interface WhatsappDirectGroup {
-  id: string;
-  subject: string;
-  size: number;
-  announce?: boolean;
-  isCommunityAnnounce?: boolean;
-}
 
 interface AdminWhatsAppGroupMirrorPanelProps {
   config?: WhatsappGroupMirrorConfig;
@@ -80,6 +73,13 @@ export const AdminWhatsAppGroupMirrorPanel: React.FC<AdminWhatsAppGroupMirrorPan
   mirrorLog,
 }) => {
   const {isAdmin, getAdminAuthHeaders} = useAuth();
+  const {
+    groups: availableGroups,
+    loadingGroups,
+    refreshGroups,
+    status: waAdminStatus,
+  } = useWhatsappAdmin();
+  const isWhatsappConnected = whatsappConnected || Boolean(waAdminStatus?.connected);
 
   const effectiveInitial = useMemo<WhatsappGroupMirrorConfig>(
     () => ({
@@ -105,8 +105,6 @@ export const AdminWhatsAppGroupMirrorPanel: React.FC<AdminWhatsAppGroupMirrorPan
   const [appendFooter, setAppendFooter] = useState<boolean>(effectiveInitial.appendFooter);
   const [preserveImage, setPreserveImage] = useState<boolean>(effectiveInitial.preserveImage);
 
-  const [availableGroups, setAvailableGroups] = useState<WhatsappDirectGroup[]>([]);
-  const [loadingGroups, setLoadingGroups] = useState(false);
   const [groupSearch, setGroupSearch] = useState('');
   const [saving, setSaving] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState<{type: 'success' | 'error'; text: string} | null>(
@@ -165,27 +163,15 @@ export const AdminWhatsAppGroupMirrorPanel: React.FC<AdminWhatsAppGroupMirrorPan
   }, [isAdmin, getAdminAuthHeaders]);
 
   const loadGroups = useCallback(async () => {
-    if (!isAdmin || !whatsappConnected) return;
-    setLoadingGroups(true);
-    try {
-      const headers = await getAdminAuthHeaders();
-      const res = await fetch('/api/admin/whatsapp-direct/groups', {headers});
-      if (res.ok) {
-        const data = (await res.json()) as {groups?: WhatsappDirectGroup[]};
-        setAvailableGroups(data.groups || []);
-      }
-    } catch {
-      // Ignore transient errors
-    } finally {
-      setLoadingGroups(false);
-    }
-  }, [isAdmin, whatsappConnected, getAdminAuthHeaders]);
+    if (!isAdmin || !isWhatsappConnected) return;
+    await refreshGroups();
+  }, [isAdmin, isWhatsappConnected, refreshGroups]);
 
   useEffect(() => {
-    if (whatsappConnected && availableGroups.length === 0) {
+    if (isWhatsappConnected && availableGroups.length === 0 && !loadingGroups) {
       void loadGroups();
     }
-  }, [whatsappConnected, availableGroups.length, loadGroups]);
+  }, [isWhatsappConnected, availableGroups.length, loadingGroups, loadGroups]);
 
   const selectedJids = useMemo(() => new Set(sourceGroups.map((g) => g.jid)), [sourceGroups]);
   const selectedNormNames = useMemo(
@@ -509,6 +495,12 @@ export const AdminWhatsAppGroupMirrorPanel: React.FC<AdminWhatsAppGroupMirrorPan
                 <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
+                  name="mirror_group_search_custom"
+                  autoComplete="off"
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                  data-bwignore="true"
+                  data-form-type="other"
                   value={groupSearch}
                   onChange={(e) => setGroupSearch(e.target.value)}
                   placeholder="Filtrar grupos de promoções que você participa..."
@@ -684,6 +676,12 @@ export const AdminWhatsAppGroupMirrorPanel: React.FC<AdminWhatsAppGroupMirrorPan
 
           <textarea
             rows={4}
+            name="mirror_group_test_message_custom"
+            autoComplete="off"
+            data-lpignore="true"
+            data-1p-ignore="true"
+            data-bwignore="true"
+            data-form-type="other"
             value={testInput}
             onChange={(e) => setTestInput(e.target.value)}
             placeholder="Ex: 🔥 PlayStation 5 Slim por R$ 3.499&#10;👉 https://www.amazon.com.br/dp/B0C6SPNVF5?tag=outro-20"

@@ -597,10 +597,72 @@ export interface WhatsappDiscoveredChannelLike {
   verified?: boolean;
 }
 
+export function normalizeMirrorNameLoose(raw: string | null | undefined): string {
+  return normalizeMirrorEntityName(raw)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[\p{Extended_Pictographic}\uFE0E\uFE0F]/gu, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function findRealWhatsappTargetGroup(
+  liveGroups: WhatsappDiscoveredGroupLike[],
+  params: {
+    targetGroupJid?: string;
+    targetGroupName?: string;
+    allowFallbackToDefault?: boolean;
+  },
+): {
+  group: WhatsappDiscoveredGroupLike | null;
+  matchedBy: 'jid' | 'name' | 'default_fallback' | 'none';
+} {
+  const realGroups = liveGroups.filter((g) => isRealWhatsappGroupJid(g?.id));
+  if (realGroups.length === 0) {
+    return {group: null, matchedBy: 'none'};
+  }
+
+  const cleanJid = String(params.targetGroupJid || '').trim();
+  if (isRealWhatsappGroupJid(cleanJid)) {
+    const byJid = realGroups.find((g) => g.id === cleanJid);
+    if (byJid) {
+      return {group: byJid, matchedBy: 'jid'};
+    }
+  }
+
+  const cleanName = String(params.targetGroupName || '').trim();
+  if (cleanName) {
+    const byExactName = realGroups.find((g) => mirrorNamesMatch(g.subject, cleanName));
+    if (byExactName) {
+      return {group: byExactName, matchedBy: 'name'};
+    }
+  }
+
+  if (params.allowFallbackToDefault !== false) {
+    const byDefaultExact = realGroups.find((g) =>
+      mirrorNamesMatch(g.subject, DEFAULT_MIRROR_TARGET_GROUP_NAME),
+    );
+    if (byDefaultExact) {
+      return {group: byDefaultExact, matchedBy: 'default_fallback'};
+    }
+    const defaultLoose = normalizeMirrorNameLoose(DEFAULT_MIRROR_TARGET_GROUP_NAME);
+    const byDefaultLoose =
+      realGroups.find((g) => normalizeMirrorNameLoose(g.subject) === defaultLoose) ||
+      realGroups.find((g) => normalizeMirrorNameLoose(g.subject).includes(defaultLoose));
+    if (byDefaultLoose) {
+      return {group: byDefaultLoose, matchedBy: 'default_fallback'};
+    }
+  }
+
+  return {group: null, matchedBy: 'none'};
+}
+
 /**
  * Reconciles saved mirror target group, source groups, and source channels against
  * live WhatsApp groups/channels: matches by JID first, then falls back to exact
- * (and normalized) name matching so auto-monitoring resumes immediately after restart/deploy.
+ * (and normalized) name matching and automatic fallback to "Mega Achados 📢"
+ * so auto-monitoring and dispatching resume immediately after restart/deploy.
  */
 export function reconcileMirrorConfigWithWhatsapp(params: {
   targetGroupJid: string;
@@ -616,6 +678,7 @@ export function reconcileMirrorConfigWithWhatsapp(params: {
   groupMirror: WhatsappGroupMirrorConfig;
   channelMirror: WhatsappChannelMirrorConfig;
   matchedTarget: boolean;
+  fallbackToDefaultTarget: boolean;
   matchedGroupCount: number;
   matchedChannelCount: number;
 } {
@@ -624,33 +687,33 @@ export function reconcileMirrorConfigWithWhatsapp(params: {
   let targetGroupName =
     String(params.targetGroupName || '').trim() || DEFAULT_MIRROR_TARGET_GROUP_NAME;
   let matchedTarget = false;
+  let fallbackToDefaultTarget = false;
   let matchedGroupCount = 0;
   let matchedChannelCount = 0;
 
   const liveGroups = Array.isArray(params.liveGroups) ? params.liveGroups : [];
   const liveChannels = Array.isArray(params.liveChannels) ? params.liveChannels : [];
 
-  // 1. Reconcile destination target group (e.g. "Mega Achados 📢")
+  // 1. Reconcile destination target group (must be a real group; falls back automatically to "Mega Achados 📢")
   if (liveGroups.length > 0) {
-    const byJid = isRealWhatsappGroupJid(targetGroupJid)
-      ? liveGroups.find((g) => g.id === targetGroupJid)
-      : undefined;
-    if (byJid) {
-      if (byJid.subject && byJid.subject !== targetGroupName) {
-        targetGroupName = byJid.subject.slice(0, 120);
-        changed = true;
-      }
-    } else {
-      const byExactName =
-        liveGroups.find((g) => mirrorNamesMatch(g.subject, targetGroupName)) ||
-        liveGroups.find((g) => mirrorNamesMatch(g.subject, DEFAULT_MIRROR_TARGET_GROUP_NAME));
-      if (byExactName && isRealWhatsappGroupJid(byExactName.id)) {
-        if (targetGroupJid !== byExactName.id || targetGroupName !== byExactName.subject) {
-          targetGroupJid = byExactName.id;
-          targetGroupName = byExactName.subject.slice(0, 120);
-          changed = true;
+    const resolved = findRealWhatsappTargetGroup(liveGroups, {
+      targetGroupJid,
+      targetGroupName,
+      allowFallbackToDefault: true,
+    });
+    if (resolved.group) {
+      const nextJid = resolved.group.id;
+      const nextName = (resolved.group.subject || DEFAULT_MIRROR_TARGET_GROUP_NAME).slice(0, 120);
+      if (targetGroupJid !== nextJid || targetGroupName !== nextName) {
+        if (targetGroupJid !== nextJid) {
           matchedTarget = true;
         }
+        if (resolved.matchedBy === 'default_fallback') {
+          fallbackToDefaultTarget = true;
+        }
+        targetGroupJid = nextJid;
+        targetGroupName = nextName;
+        changed = true;
       }
     }
   }
@@ -804,6 +867,7 @@ export function reconcileMirrorConfigWithWhatsapp(params: {
       sourceChannels: nextSourceChannels,
     },
     matchedTarget,
+    fallbackToDefaultTarget,
     matchedGroupCount,
     matchedChannelCount,
   };

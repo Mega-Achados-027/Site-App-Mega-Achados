@@ -18,36 +18,17 @@ import {
 } from 'lucide-react';
 import {useAuth} from '../contexts/AuthContext.tsx';
 import {
+  useWhatsappAdmin,
+  type WhatsappDirectStatusPayload,
+} from '../contexts/WhatsappAdminContext.tsx';
+import {
   clearWhatsappSessionFromCloud,
   readWhatsappSessionFromCloud,
   restoreWhatsappSessionFromCloud,
   saveWhatsappSessionToCloud,
 } from '../utils/cloudSessionVault.ts';
 
-export interface WhatsappDirectStatusPayload {
-  status: 'disconnected' | 'connecting' | 'qr_ready' | 'connected' | 'error';
-  connected: boolean;
-  qrDataUrl: string | null;
-  pairingCode: string | null;
-  connectedPhone: string | null;
-  connectedName: string | null;
-  connectedAt: string | null;
-  lastError: string | null;
-  groupsCount: number;
-  hasLocalSession?: boolean;
-  sessionRevision?: number;
-  serverBootId?: string;
-  envBackupConfigured?: boolean;
-  persistentAuthDirConfigured?: boolean;
-}
-
-interface WhatsappDirectGroup {
-  id: string;
-  subject: string;
-  size: number;
-  announce?: boolean;
-  isCommunityAnnounce?: boolean;
-}
+export type {WhatsappDirectStatusPayload};
 
 async function parseSafeJson<T>(res: Response): Promise<{data: T | null; rawText: string}> {
   const rawText = await res.text();
@@ -73,18 +54,28 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
   onConnectionChange,
 }) => {
   const {isAdmin, getAdminAuthHeaders} = useAuth();
-  const [status, setStatus] = useState<WhatsappDirectStatusPayload | null>(null);
-  const [loadingInitial, setLoadingInitial] = useState(true);
-  const [refreshingStatus, setRefreshingStatus] = useState(false);
+  const {
+    status,
+    groups,
+    activeGroupJid,
+    loadingInitial,
+    refreshingStatus,
+    loadingGroups,
+    groupsError,
+    refreshBootstrap,
+    refreshGroups,
+    applyStatusUpdate,
+    setActiveGroupLocal,
+  } = useWhatsappAdmin();
+
   const [busyConnect, setBusyConnect] = useState(false);
   const [busyDisconnect, setBusyDisconnect] = useState(false);
 
   const [mode, setMode] = useState<'qr' | 'code'>('qr');
   const [pairingPhone, setPairingPhone] = useState(currentSenderPhone || '');
 
-  const [groups, setGroups] = useState<WhatsappDirectGroup[]>([]);
-  const [loadingGroups, setLoadingGroups] = useState(false);
-  const [selectedGroupId, setSelectedGroupId] = useState(currentGroupJid || '');
+  const effectiveActiveGroupJid = currentGroupJid || activeGroupJid || '';
+  const [selectedGroupId, setSelectedGroupId] = useState(effectiveActiveGroupJid);
   const [savingGroup, setSavingGroup] = useState(false);
 
   const [sendingTestMode, setSendingTestMode] = useState<'group' | 'self' | null>(null);
@@ -99,8 +90,8 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
   const [feedback, setFeedback] = useState<{type: 'success' | 'error'; text: string} | null>(null);
 
   useEffect(() => {
-    if (currentGroupJid) setSelectedGroupId(currentGroupJid);
-  }, [currentGroupJid]);
+    if (effectiveActiveGroupJid) setSelectedGroupId(effectiveActiveGroupJid);
+  }, [effectiveActiveGroupJid]);
 
   useEffect(() => {
     if (currentSenderPhone && !pairingPhone) {
@@ -108,59 +99,25 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
     }
   }, [currentSenderPhone, pairingPhone]);
 
-  const fetchStatus = useCallback(async () => {
-    if (!isAdmin) return;
-    try {
-      const headers = await getAdminAuthHeaders();
-      const res = await fetch('/api/admin/whatsapp-direct/status', {headers});
-      if (!res.ok) return;
-      const data = (await res.json()) as WhatsappDirectStatusPayload;
-      setStatus(data);
-      onConnectionChange?.(data.connected, data.connectedPhone);
-    } catch {
-      // Ignore transient poll errors
-    } finally {
-      setLoadingInitial(false);
+  useEffect(() => {
+    if (status) {
+      onConnectionChange?.(status.connected, status.connectedPhone);
     }
-  }, [isAdmin, getAdminAuthHeaders, onConnectionChange]);
+  }, [status?.connected, status?.connectedPhone, onConnectionChange]);
+
+  const fetchStatus = useCallback(async () => {
+    await refreshBootstrap();
+  }, [refreshBootstrap]);
 
   const handleManualRefreshStatus = useCallback(async () => {
     if (!isAdmin || refreshingStatus) return;
-    setRefreshingStatus(true);
-    try {
-      await fetchStatus();
-    } finally {
-      setRefreshingStatus(false);
-    }
-  }, [isAdmin, refreshingStatus, fetchStatus]);
+    await refreshBootstrap({forceRefreshGroups: Boolean(status?.connected)});
+  }, [isAdmin, refreshingStatus, refreshBootstrap, status?.connected]);
 
   const loadGroups = useCallback(async () => {
     if (!isAdmin) return;
-    setLoadingGroups(true);
-    try {
-      const headers = await getAdminAuthHeaders();
-      const res = await fetch('/api/admin/whatsapp-direct/groups', {headers});
-      if (res.ok) {
-        const data = (await res.json()) as {groups?: WhatsappDirectGroup[]};
-        setGroups(data.groups || []);
-      }
-    } catch {
-      // Ignore transient errors
-    } finally {
-      setLoadingGroups(false);
-    }
-  }, [isAdmin, getAdminAuthHeaders]);
-
-  useEffect(() => {
-    void fetchStatus();
-    const handleRestoredEvent = () => {
-      void fetchStatus();
-    };
-    window.addEventListener('megaachados:whatsapp-session-restored', handleRestoredEvent);
-    return () => {
-      window.removeEventListener('megaachados:whatsapp-session-restored', handleRestoredEvent);
-    };
-  }, [fetchStatus]);
+    await refreshGroups();
+  }, [isAdmin, refreshGroups]);
 
   // Check if a cloud backup exists in Firestore when disconnected so we can offer 1-click recovery
   useEffect(() => {
@@ -237,7 +194,7 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
             });
             const {data} = await parseSafeJson<WhatsappDirectStatusPayload>(res);
             if (res.ok && data) {
-              setStatus(data);
+              applyStatusUpdate(data);
               onConnectionChange?.(data.connected, data.connectedPhone);
               if (data.connected || data.status === 'connecting') {
                 return;
@@ -286,15 +243,16 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
     restoringFromCloud,
     getAdminAuthHeaders,
     fetchStatus,
+    applyStatusUpdate,
     onConnectionChange,
   ]);
 
-  // Auto-load real WhatsApp groups as soon as connected
+  // Ensure groups are loaded if connected and still empty (shared across all tabs via WhatsappAdminContext)
   useEffect(() => {
-    if (status?.connected && groups.length === 0) {
+    if (status?.connected && groups.length === 0 && !loadingGroups) {
       void loadGroups();
     }
-  }, [status?.connected, groups.length, loadGroups]);
+  }, [status?.connected, groups.length, loadingGroups, loadGroups]);
 
   // Immediately save session to Firestore cloud vault whenever connected or revision advances
   useEffect(() => {
@@ -329,18 +287,16 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
     } catch {
       // Ignore storage error
     }
-    setStatus((prev) =>
-      prev
-        ? {
-            ...prev,
-            status: 'connecting',
-            connected: false,
-            qrDataUrl: null,
-            pairingCode: null,
-            lastError: null,
-          }
-        : prev,
-    );
+    if (status) {
+      applyStatusUpdate({
+        ...status,
+        status: 'connecting',
+        connected: false,
+        qrDataUrl: null,
+        pairingCode: null,
+        lastError: null,
+      });
+    }
     try {
       if (forceFresh) {
         setCloudSavedRev(0);
@@ -367,7 +323,7 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
         });
         return;
       }
-      setStatus(data);
+      applyStatusUpdate(data);
       onConnectionChange?.(data.connected, data.connectedPhone);
       if (data.lastError) {
         setFeedback({type: 'error', text: data.lastError});
@@ -401,8 +357,7 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
       });
       const {data} = await parseSafeJson<WhatsappDirectStatusPayload & {error?: string}>(res);
       if (res.ok && data) {
-        setStatus(data);
-        setGroups([]);
+        applyStatusUpdate(data);
         setCloudSavedRev(0);
         setHasCloudBackup(false);
         onConnectionChange?.(false, null);
@@ -508,6 +463,7 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
     setFeedback(null);
     try {
       await onSelectGroup({id: picked.id, subject: picked.subject});
+      setActiveGroupLocal(picked.id, picked.subject);
       const headers = await getAdminAuthHeaders();
       const cloudSaved = await saveWhatsappSessionToCloud(headers, {
         groupJid: picked.id,
@@ -517,8 +473,14 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
         type: 'success',
         text: `Grupo "${picked.subject}" vinculado${cloudSaved.ok ? ' e salvo na nuvem' : ''}! Todas as novas promoções (com imagem) e cupons a cada 2h serão enviados automaticamente.`,
       });
-    } catch {
-      setFeedback({type: 'error', text: 'Erro ao salvar o grupo selecionado.'});
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text:
+          err instanceof Error && err.message
+            ? err.message
+            : 'Erro ao salvar o grupo selecionado.',
+      });
     } finally {
       setSavingGroup(false);
     }
@@ -743,11 +705,17 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
                   </button>
                 </div>
 
-                {currentGroupJid && (
+                {groupsError && (
+                  <p className="text-[11px] font-medium text-red-600 dark:text-red-400">
+                    {groupsError}
+                  </p>
+                )}
+
+                {effectiveActiveGroupJid && (
                   <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
                     Grupo ativo no servidor:{' '}
                     <span className="font-mono text-zinc-800 dark:text-zinc-200">
-                      {currentGroupJid}
+                      {effectiveActiveGroupJid}
                     </span>
                   </p>
                 )}
@@ -947,6 +915,12 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
                       <Phone className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
                       <input
                         type="tel"
+                        name="whatsapp_pairing_phone_custom"
+                        autoComplete="off"
+                        data-lpignore="true"
+                        data-1p-ignore="true"
+                        data-bwignore="true"
+                        data-form-type="other"
                         value={pairingPhone}
                         onChange={(e) => setPairingPhone(e.target.value)}
                         placeholder="(27) 99842-7710"

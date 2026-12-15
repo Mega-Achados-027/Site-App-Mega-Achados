@@ -70,6 +70,7 @@ import {
   ensureWhatsappDirectConnected,
   exportWhatsappDirectSessionBundle,
   formatBrasiliaTimestamp,
+  getCachedWhatsappDirectGroups,
   getWhatsappConnectionHealth,
   getWhatsappDirectStatus,
   importWhatsappDirectSessionBundle,
@@ -88,8 +89,11 @@ import {
 import type {WhatsappDispatchEngine} from './whatsappDispatchEngine.ts';
 import {
   DEFAULT_MIRROR_TARGET_GROUP_NAME,
+  findRealWhatsappTargetGroup,
   isPendingMirrorJid,
   isRealWhatsappChannelJid,
+  isRealWhatsappGroupJid,
+  mirrorNamesMatch,
   saveMirrorConfigToDisk,
   type WhatsappDiscoveredChannelLike,
   type WhatsappDiscoveredGroupLike,
@@ -400,6 +404,90 @@ export function registerBotWhatsappAdminRoutes(
       validatedIncomingTemplate = String(body.whatsappTemplate).slice(0, 4000);
     }
 
+    let validatedIncomingGroupJid: string | undefined;
+    let validatedIncomingGroupName: string | undefined;
+    const hasIncomingGroupJid = typeof body.whatsappGroupJid === 'string';
+    const hasIncomingGroupName = typeof body.whatsappGroupName === 'string';
+
+    if (hasIncomingGroupJid || hasIncomingGroupName) {
+      const rawIncomingJid = hasIncomingGroupJid
+        ? String(body.whatsappGroupJid).trim().slice(0, 120)
+        : '';
+      const rawIncomingName = hasIncomingGroupName
+        ? String(body.whatsappGroupName).trim().slice(0, 100)
+        : '';
+
+      if (hasIncomingGroupJid && rawIncomingJid && !isRealWhatsappGroupJid(rawIncomingJid)) {
+        console.warn(
+          `[BotConfig] Rejeitando whatsappGroupJid inválido (não é um JID @g.us real): "${rawIncomingJid.slice(0, 60)}"`,
+        );
+        res.status(400).json({
+          error:
+            'Grupo de destino bloqueado: o ID/JID informado não é um grupo real do WhatsApp. Clique em "Atualizar grupos" e selecione um grupo da conta conectada.',
+          errorCode: 'INVALID_WHATSAPP_TARGET_GROUP',
+        });
+        return;
+      }
+
+      let realGroups = getCachedWhatsappDirectGroups();
+      if (realGroups.length === 0 && isWhatsappDirectConnected()) {
+        realGroups = await listWhatsappDirectGroups({forceRefresh: true}).catch(() => []);
+      }
+
+      if (realGroups.length > 0) {
+        if (hasIncomingGroupJid && rawIncomingJid) {
+          const matchedByJid = realGroups.find((g) => g.id === rawIncomingJid);
+          if (!matchedByJid) {
+            console.warn(
+              `[BotConfig] Rejeitando whatsappGroupJid inexistente na conta conectada: "${rawIncomingJid}"`,
+            );
+            res.status(400).json({
+              error:
+                'Grupo de destino bloqueado: este grupo não existe na conta do WhatsApp conectada. Clique em "Atualizar grupos" e escolha um grupo real.',
+              errorCode: 'INVALID_WHATSAPP_TARGET_GROUP',
+            });
+            return;
+          }
+          validatedIncomingGroupJid = matchedByJid.id;
+          validatedIncomingGroupName = (matchedByJid.subject || rawIncomingName).slice(0, 100);
+        } else if (hasIncomingGroupName && rawIncomingName) {
+          const currentJidIsReal =
+            isRealWhatsappGroupJid(state.botConfig.whatsappGroupJid) &&
+            realGroups.some((g) => g.id === state.botConfig.whatsappGroupJid);
+          const sameAsCurrentActiveName =
+            currentJidIsReal && mirrorNamesMatch(rawIncomingName, state.botConfig.whatsappGroupName);
+
+          if (sameAsCurrentActiveName) {
+            validatedIncomingGroupName = state.botConfig.whatsappGroupName;
+          } else {
+            const matchedByName = findRealWhatsappTargetGroup(realGroups, {
+              targetGroupName: rawIncomingName,
+              allowFallbackToDefault: false,
+            });
+            if (!matchedByName.group) {
+              console.warn(
+                `[BotConfig] Rejeitando whatsappGroupName inexistente na conta conectada (possível autofill/texto inválido): "${rawIncomingName.slice(0, 60)}"`,
+              );
+              res.status(400).json({
+                error: `Grupo de destino bloqueado: "${rawIncomingName}" não corresponde a nenhum grupo real da conta do WhatsApp conectada. Selecione um grupo real na lista ou clique em "Atualizar grupos".`,
+                errorCode: 'INVALID_WHATSAPP_TARGET_GROUP',
+              });
+              return;
+            }
+            validatedIncomingGroupJid = matchedByName.group.id;
+            validatedIncomingGroupName = matchedByName.group.subject.slice(0, 100);
+          }
+        }
+      } else {
+        if (hasIncomingGroupJid) {
+          validatedIncomingGroupJid = rawIncomingJid;
+        }
+        if (hasIncomingGroupName && rawIncomingName) {
+          validatedIncomingGroupName = rawIncomingName;
+        }
+      }
+    }
+
     state.botConfig = {
       ...state.botConfig,
       enabled: typeof body.enabled === 'boolean' ? body.enabled : state.botConfig.enabled,
@@ -412,16 +500,16 @@ export function registerBotWhatsappAdminRoutes(
           ? body.whatsappPhone
           : state.botConfig.whatsappPhone,
       whatsappGroupName:
-        typeof body.whatsappGroupName === 'string'
-          ? body.whatsappGroupName.slice(0, 100)
+        validatedIncomingGroupName !== undefined
+          ? validatedIncomingGroupName
           : state.botConfig.whatsappGroupName,
       whatsappGroupInviteUrl:
         typeof body.whatsappGroupInviteUrl === 'string'
           ? body.whatsappGroupInviteUrl.trim().slice(0, 300)
           : state.botConfig.whatsappGroupInviteUrl || '',
       whatsappGroupJid:
-        typeof body.whatsappGroupJid === 'string'
-          ? body.whatsappGroupJid.trim().slice(0, 120)
+        validatedIncomingGroupJid !== undefined
+          ? validatedIncomingGroupJid
           : state.botConfig.whatsappGroupJid || '',
       autoForwardAllDealsToGroup:
         typeof body.autoForwardAllDealsToGroup === 'boolean'
@@ -1949,6 +2037,60 @@ export function registerBotWhatsappAdminRoutes(
     });
   });
 
+  // Unified initial admin WhatsApp bootstrap endpoint (status + active group + live groups + template in 1 call)
+  app.get('/api/admin/whatsapp-direct/bootstrap', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    try {
+      const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      let groups = getCachedWhatsappDirectGroups();
+      if (isWhatsappDirectConnected() && (forceRefresh || groups.length === 0)) {
+        groups = await listWhatsappDirectGroups({forceRefresh: true});
+        if (groups.length > 0) {
+          await reconcileMirrorSourcesWithWhatsapp({liveGroups: groups});
+        }
+      }
+      const state = getState();
+      const activeGroupJid = String(state.botConfig.whatsappGroupJid || '').trim();
+      const activeGroupName =
+        String(state.botConfig.whatsappGroupName || '').trim() || DEFAULT_MIRROR_TARGET_GROUP_NAME;
+      const directStatus = {
+        ...getWhatsappDirectStatus(),
+        groupJid: activeGroupJid,
+        groupName: activeGroupName,
+        serverBootId,
+      };
+      res.json({
+        ok: true,
+        status: directStatus,
+        groups,
+        activeGroup: {
+          jid: activeGroupJid,
+          name: activeGroupName,
+        },
+        whatsappTemplate: resolveSafeWhatsAppTemplate(
+          state.botConfig.whatsappTemplate,
+          'whatsapp-direct/bootstrap',
+        ),
+        whatsappPhone: state.botConfig.whatsappPhone || '',
+        whatsappWebhookUrl: state.botConfig.whatsappWebhookUrl || '',
+        groupMirror: state.botConfig.whatsappGroupMirror,
+        channelMirror: state.botConfig.whatsappChannelMirror,
+        serverBootId,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error:
+          err instanceof Error
+            ? `Erro ao carregar estado do WhatsApp: ${err.message}`
+            : 'Erro interno ao carregar estado do WhatsApp.',
+      });
+    }
+  });
+
   app.post('/api/admin/whatsapp-direct/health-check', async (req, res) => {
     if (!(await verifyAdminRequest(req))) {
       res.status(403).json({error: 'Acesso restrito ao administrador.'});
@@ -2027,9 +2169,24 @@ export function registerBotWhatsappAdminRoutes(
       return;
     }
     try {
-      const groups = await listWhatsappDirectGroups();
+      const groups = await listWhatsappDirectGroups({forceRefresh: true});
       await reconcileMirrorSourcesWithWhatsapp({liveGroups: groups});
-      res.json({groups});
+      const state = getState();
+      const activeGroupJid = String(state.botConfig.whatsappGroupJid || '').trim();
+      const activeGroupName =
+        String(state.botConfig.whatsappGroupName || '').trim() || DEFAULT_MIRROR_TARGET_GROUP_NAME;
+      broadcast('whatsappDirect:groups', {
+        groups,
+        activeGroupJid,
+        activeGroupName,
+      });
+      res.json({
+        groups,
+        activeGroup: {
+          jid: activeGroupJid,
+          name: activeGroupName,
+        },
+      });
     } catch (err) {
       res.status(500).json({
         error:
@@ -2707,11 +2864,27 @@ export function registerBotWhatsappAdminRoutes(
       String(state.botConfig.whatsappPhone || '').trim() ||
       envDefaults.whatsappPhone ||
       DEFAULT_WHATSAPP_PHONE;
+    const cachedRealGroups = getCachedWhatsappDirectGroups();
+    const currentGroupStillReal =
+      cachedRealGroups.length > 0 &&
+      isRealWhatsappGroupJid(state.botConfig.whatsappGroupJid) &&
+      cachedRealGroups.some((g) => g.id === state.botConfig.whatsappGroupJid);
+    const incomingGroupMatchesReal =
+      cachedRealGroups.length === 0 ||
+      Boolean(
+        findRealWhatsappTargetGroup(cachedRealGroups, {
+          targetGroupName: incomingGroupName,
+          allowFallbackToDefault: false,
+        }).group,
+      );
+
     const nextWhatsappGroupName =
-      incomingGroupName ||
-      String(state.botConfig.whatsappGroupName || '').trim() ||
-      envDefaults.whatsappGroupName ||
-      DEFAULT_WHATSAPP_GROUP_NAME;
+      currentGroupStillReal && !incomingGroupMatchesReal
+        ? String(state.botConfig.whatsappGroupName || '').trim() || DEFAULT_WHATSAPP_GROUP_NAME
+        : (incomingGroupMatchesReal ? incomingGroupName : '') ||
+          String(state.botConfig.whatsappGroupName || '').trim() ||
+          envDefaults.whatsappGroupName ||
+          DEFAULT_WHATSAPP_GROUP_NAME;
     const nextWhatsappWebhookUrl =
       incomingWebhookUrl ||
       String(state.botConfig.whatsappWebhookUrl || '').trim() ||

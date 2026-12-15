@@ -2381,8 +2381,8 @@ export async function startWhatsappDirectConnection(options?: {
         );
         bumpSessionRevisionDebounced(true);
         signalReady();
-        // Preload groups & group metadata cache right after connecting
-        void listWhatsappDirectGroups().catch(() => {});
+        // Preload groups & group metadata cache right after connecting (server.ts also orchestrates group resolution + queue startup)
+        void listWhatsappDirectGroups({forceRefresh: true}).catch(() => {});
       }
 
       if (connection === 'close') {
@@ -2725,37 +2725,79 @@ export async function autoRestoreWhatsappDirectSession(): Promise<{
   return {};
 }
 
-export async function listWhatsappDirectGroups(): Promise<WhatsappDirectGroup[]> {
+export function getCachedWhatsappDirectGroups(): WhatsappDirectGroup[] {
+  return [...cachedGroups];
+}
+
+export async function listWhatsappDirectGroups(options?: {
+  forceRefresh?: boolean;
+}): Promise<WhatsappDirectGroup[]> {
   if (!isWhatsappDirectConnected() || !activeSock) {
     return [];
   }
-  try {
-    const participating = await withTimeout(
-      activeSock.groupFetchAllParticipating(),
-      15_000,
-      'Tempo esgotado ao listar grupos do WhatsApp.',
-    );
-    const values = Object.values(participating);
-    for (const meta of values) {
-      if (meta?.id) {
-        setGroupMetadataCache(meta.id, meta);
-      }
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const maxAttempts = forceRefresh ? 2 : 1;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (!isWhatsappDirectConnected() || !activeSock) {
+      return [];
     }
-    const list: WhatsappDirectGroup[] = values
-      .map((g) => ({
-        id: g.id,
-        subject: g.subject || g.id,
-        size: Array.isArray(g.participants) ? g.participants.length : 0,
-        announce: Boolean(g.announce),
-        isCommunityAnnounce: Boolean(g.isCommunityAnnounce),
-      }))
-      .sort((a, b) => a.subject.localeCompare(b.subject, 'pt-BR'));
-    cachedGroups = list;
-    notifyStatusChange();
-    return list;
-  } catch {
-    return cachedGroups;
+    try {
+      const participating = await withTimeout(
+        activeSock.groupFetchAllParticipating(),
+        15_000,
+        'Tempo esgotado ao listar grupos do WhatsApp.',
+      );
+      const values = Object.values(participating || {});
+      for (const meta of values) {
+        if (meta?.id) {
+          setGroupMetadataCache(meta.id, meta);
+        }
+      }
+      const list: WhatsappDirectGroup[] = values
+        .filter((g) => Boolean(g?.id && String(g.id).endsWith('@g.us')))
+        .map((g) => ({
+          id: g.id,
+          subject: g.subject || g.id,
+          size: Array.isArray(g.participants) ? g.participants.length : 0,
+          announce: Boolean(g.announce),
+          isCommunityAnnounce: Boolean(g.isCommunityAnnounce),
+        }))
+        .sort((a, b) => a.subject.localeCompare(b.subject, 'pt-BR'));
+
+      if (list.length === 0 && attempt < maxAttempts) {
+        logWa(
+          'warn',
+          'groups-sync',
+          `groupFetchAllParticipating retornou 0 grupos na tentativa ${attempt}/${maxAttempts}; tentando novamente em 1.5s...`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 1_500));
+        continue;
+      }
+
+      cachedGroups = list;
+      logWa(
+        'info',
+        'groups-sync',
+        `${list.length} grupo(s) carregado(s) diretamente do WhatsApp conectado.`,
+      );
+      notifyStatusChange();
+      return list;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      logWa(
+        'warn',
+        'groups-sync',
+        `Falha ao consultar grupos no WhatsApp (tentativa ${attempt}/${maxAttempts}): ${msg}`,
+      );
+      if (attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 1_500));
+        continue;
+      }
+      return [...cachedGroups];
+    }
   }
+  return [...cachedGroups];
 }
 
 export function extractChannelInviteCode(

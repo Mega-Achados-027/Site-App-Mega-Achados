@@ -350,6 +350,12 @@ export const WhatsAppWebhookTutorialPanel: React.FC<WhatsAppWebhookTutorialPanel
                     </label>
                     <input
                       type="url"
+                      name="tutorial_whatsapp_webhook_custom"
+                      autoComplete="off"
+                      data-lpignore="true"
+                      data-1p-ignore="true"
+                      data-bwignore="true"
+                      data-form-type="other"
                       value={testWebhookUrl}
                       onChange={(e) => {
                         setTestWebhookUrl(e.target.value);
@@ -366,6 +372,12 @@ export const WhatsAppWebhookTutorialPanel: React.FC<WhatsAppWebhookTutorialPanel
                     </label>
                     <input
                       type="text"
+                      name="tutorial_whatsapp_group_jid_custom"
+                      autoComplete="off"
+                      data-lpignore="true"
+                      data-1p-ignore="true"
+                      data-bwignore="true"
+                      data-form-type="other"
                       value={testGroupJid}
                       onChange={(e) => setTestGroupJid(e.target.value)}
                       placeholder="120363012345678901@g.us"

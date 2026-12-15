@@ -28,6 +28,7 @@ import {
   autoRestoreWhatsappDirectSession,
   canAutoHealWhatsappDirect,
   formatBrasiliaTimestamp,
+  getCachedWhatsappDirectGroups,
   gracefulShutdownWhatsappDirect,
   isWhatsappDirectConnected,
   listWhatsappDirectChannels,
@@ -220,6 +221,46 @@ async function startServer() {
     dispatchTargetPriceEmailAlert,
   });
 
+  function broadcastLiveWhatsappGroupsSnapshot(
+    fallbackGroups?: WhatsappDiscoveredGroupLike[],
+  ): void {
+    const cached = getCachedWhatsappDirectGroups();
+    const groupsPayload =
+      cached.length > 0
+        ? cached
+        : (fallbackGroups || []).map((g) => ({
+            id: g.id,
+            subject: g.subject,
+            size: 0,
+          }));
+    broadcast('whatsappDirect:groups', {
+      groups: groupsPayload,
+      activeGroupJid: String(state.botConfig.whatsappGroupJid || '').trim(),
+      activeGroupName:
+        String(state.botConfig.whatsappGroupName || '').trim() || DEFAULT_MIRROR_TARGET_GROUP_NAME,
+    });
+  }
+
+  function kickstartWhatsappQueueIfReady(): void {
+    if (!isWhatsappDirectConnected()) return;
+    if (!state.botConfig.whatsappGroupJid) return;
+    if (state.botConfig.autoForwardAllDealsToGroup !== false) {
+      const fifteenMinAgo = Date.now() - 15 * 60 * 1000;
+      const existingIds = new Set((state.groupForwardLog || []).map((e) => e.dealId));
+      const recentUnforwarded = state.announcedDeals
+        .filter((d) => !existingIds.has(d.id) && new Date(d.announcedAt).getTime() >= fifteenMinAgo)
+        .slice(0, 3);
+      if (recentUnforwarded.length > 0) {
+        void whatsappEngine.forwardDealsToWhatsappGroup(recentUnforwarded);
+      }
+      whatsappEngine.requeuePendingGroupDealsOnReady({forceResetRetries: true});
+    }
+    const qMeta = whatsappEngine.getQueueRuntimeMeta();
+    if (qMeta.pendingCount > 0 && !qMeta.isWorkerRunning) {
+      void whatsappEngine.runWhatsappGroupQueueWorker();
+    }
+  }
+
   let isReconcilingMirrors = false;
   async function reconcileMirrorSourcesWithWhatsapp(opts?: {
     liveGroups?: WhatsappDiscoveredGroupLike[];
@@ -240,7 +281,7 @@ async function startServer() {
         opts?.liveGroups !== undefined
           ? opts.liveGroups
           : isWhatsappDirectConnected()
-            ? await listWhatsappDirectGroups().catch(() => [])
+            ? await listWhatsappDirectGroups({forceRefresh: true}).catch(() => [])
             : [];
       const liveChannels =
         opts?.liveChannels !== undefined
@@ -270,16 +311,26 @@ async function startServer() {
         saveMirrorConfigToDisk(DATA_DIR, {
           targetGroupJid: result.targetGroupJid,
           targetGroupName: result.targetGroupName,
+          whatsappTemplate: state.botConfig.whatsappTemplate,
           groupMirror: result.groupMirror,
           channelMirror: result.channelMirror,
         });
-        broadcast('bot:updated', state.botConfig);
+        broadcast('bot:updated', sanitizeBotConfigForClient(state.botConfig));
+        if (result.fallbackToDefaultTarget) {
+          console.warn(
+            `[${formatBrasiliaTimestamp()}] [WhatsApp Bootstrap] Grupo salvo estava vazio ou inválido; fallback automático ativado para "${result.targetGroupName}" (${result.targetGroupJid}).`,
+          );
+        }
         console.log(
           `[${formatBrasiliaTimestamp()}] [MirrorSync] Auto-reconciliação concluída: destino="${result.targetGroupName}" (${result.targetGroupJid ? 'OK' : 'aguardando'}) · grupos vinculados=+${result.matchedGroupCount} · canais vinculados=+${result.matchedChannelCount}`,
         );
         if (result.matchedTarget && result.targetGroupJid) {
-          whatsappEngine.requeuePendingGroupDealsOnReady({forceResetRetries: true});
+          kickstartWhatsappQueueIfReady();
         }
+      }
+
+      if (liveGroups.length > 0) {
+        broadcastLiveWhatsappGroupsSnapshot(liveGroups);
       }
 
       const activeChannelJids = (
@@ -389,43 +440,79 @@ async function startServer() {
 
   // WhatsApp direct connection lifecycle, mirror listeners & fatal watchdog exit handler
   let lastWaConnectedState = false;
+  let waConnectRetryTimers: NodeJS.Timeout[] = [];
+
+  function clearWaConnectRetryTimers(): void {
+    for (const t of waConnectRetryTimers) {
+      clearTimeout(t);
+    }
+    waConnectRetryTimers = [];
+  }
+
+  async function runBackendWhatsappBootstrapOnConnect(attemptLabel: string): Promise<void> {
+    if (!isWhatsappDirectConnected()) return;
+    await reconcileMirrorSourcesWithWhatsapp();
+    const cachedGroups = getCachedWhatsappDirectGroups();
+    if (cachedGroups.length > 0) {
+      broadcastLiveWhatsappGroupsSnapshot(cachedGroups);
+    }
+    if (state.botConfig.whatsappGroupJid) {
+      kickstartWhatsappQueueIfReady();
+    } else {
+      console.warn(
+        `[${formatBrasiliaTimestamp()}] [WhatsApp Bootstrap] (${attemptLabel}) Nenhum grupo de destino resolvido ainda (grupos carregados=${cachedGroups.length}).`,
+      );
+    }
+    const chCfg = state.botConfig.whatsappChannelMirror || DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG;
+    const realChannelJids = chCfg.sourceChannels
+      .map((c) => c.jid)
+      .filter((jid) => isRealWhatsappChannelJid(jid));
+    if (chCfg.enabled && realChannelJids.length > 0) {
+      void subscribeWhatsappDirectChannels(realChannelJids);
+    }
+  }
+
   setWhatsappDirectStatusListener((waStatus) => {
     broadcast('whatsappDirect:status', {
       status: waStatus.status,
       connected: waStatus.connected,
       connectedPhone: waStatus.connectedPhone,
+      connectedName: waStatus.connectedName,
+      connectedAt: waStatus.connectedAt,
+      groupsCount: waStatus.groupsCount,
       lastError: waStatus.lastError,
+      activeGroupJid: String(state.botConfig.whatsappGroupJid || '').trim(),
+      activeGroupName:
+        String(state.botConfig.whatsappGroupName || '').trim() || DEFAULT_MIRROR_TARGET_GROUP_NAME,
     });
     const justConnected = waStatus.connected && !lastWaConnectedState;
     lastWaConnectedState = waStatus.connected;
-    if (
-      justConnected &&
-      state.botConfig.whatsappGroupJid &&
-      state.botConfig.autoForwardAllDealsToGroup !== false
-    ) {
-      const fifteenMinAgo = Date.now() - 15 * 60 * 1000;
-      const existingIds = new Set((state.groupForwardLog || []).map((e) => e.dealId));
-      const recentUnforwarded = state.announcedDeals
-        .filter((d) => !existingIds.has(d.id) && new Date(d.announcedAt).getTime() >= fifteenMinAgo)
-        .slice(0, 3);
-      if (recentUnforwarded.length > 0) {
-        void whatsappEngine.forwardDealsToWhatsappGroup(recentUnforwarded);
-      }
-      whatsappEngine.requeuePendingGroupDealsOnReady({forceResetRetries: true});
+
+    if (!waStatus.connected) {
+      clearWaConnectRetryTimers();
+      return;
     }
+
     if (justConnected) {
-      void reconcileMirrorSourcesWithWhatsapp();
-      setTimeout(() => {
-        if (isWhatsappDirectConnected()) {
-          void reconcileMirrorSourcesWithWhatsapp();
-        }
-      }, 8_000);
-      const chCfg = state.botConfig.whatsappChannelMirror || DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG;
-      const realChannelJids = chCfg.sourceChannels
-        .map((c) => c.jid)
-        .filter((jid) => isRealWhatsappChannelJid(jid));
-      if (chCfg.enabled && realChannelJids.length > 0) {
-        void subscribeWhatsappDirectChannels(realChannelJids);
+      clearWaConnectRetryTimers();
+      console.log(
+        `[${formatBrasiliaTimestamp()}] [WhatsApp Bootstrap] Conexão aberta no backend — carregando grupos automaticamente e resolvendo destino sem depender do frontend...`,
+      );
+      void runBackendWhatsappBootstrapOnConnect('imediato');
+
+      // Automatic backend retries if Baileys is still finishing app-state sync right after socket open
+      for (const delayMs of [3_000, 8_000, 18_000]) {
+        const timer = setTimeout(() => {
+          if (!isWhatsappDirectConnected()) return;
+          const cached = getCachedWhatsappDirectGroups();
+          const hasValidTarget =
+            Boolean(state.botConfig.whatsappGroupJid) &&
+            cached.some((g) => g.id === state.botConfig.whatsappGroupJid);
+          if (cached.length === 0 || !hasValidTarget) {
+            void runBackendWhatsappBootstrapOnConnect(`retry+${delayMs / 1000}s`);
+          }
+        }, delayMs);
+        waConnectRetryTimers.push(timer);
       }
     }
   });
