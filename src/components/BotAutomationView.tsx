@@ -173,7 +173,9 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
     text: string;
     preview?: string;
   } | null>(null);
-  const [queueActionBusy, setQueueActionBusy] = useState<'refresh' | 'clear' | null>(null);
+  const [queueActionBusy, setQueueActionBusy] = useState<'refresh' | 'clear' | 'restart' | null>(
+    null,
+  );
   const [queueFeedback, setQueueFeedback] = useState<{ok: boolean; text: string} | null>(null);
   const [scanInterval, setScanInterval] = useState(String(botConfig.scanIntervalSec));
   const [autoDispatchWA, setAutoDispatchWA] = useState(botConfig.autoDispatchWhatsApp);
@@ -185,6 +187,7 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   >('disconnected');
   const [waServerConnected, setWaServerConnected] = useState<boolean>(false);
   const [waConnectedPhone, setWaConnectedPhone] = useState<string | null>(null);
+  const [waLastError, setWaLastError] = useState<string | null>(null);
   const [refreshingWaStatus, setRefreshingWaStatus] = useState<boolean>(false);
 
   const handleRefreshWhatsappStatus = useCallback(
@@ -199,10 +202,12 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
             status?: 'disconnected' | 'connecting' | 'qr_ready' | 'connected' | 'error';
             connected?: boolean;
             connectedPhone?: string | null;
+            lastError?: string | null;
           };
           setWaServerConnected(Boolean(data.connected));
           setWaServerStatus(data.status || (data.connected ? 'connected' : 'disconnected'));
           setWaConnectedPhone(data.connectedPhone || null);
+          setWaLastError(data.connected ? null : data.lastError || null);
         }
         if (notifyChildren) {
           window.dispatchEvent(new CustomEvent('megaachados:whatsapp-session-restored'));
@@ -219,6 +224,31 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   useEffect(() => {
     void handleRefreshWhatsappStatus(false);
   }, [handleRefreshWhatsappStatus]);
+
+  useEffect(() => {
+    const onLiveStatus = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{
+          status?: 'disconnected' | 'connecting' | 'qr_ready' | 'connected' | 'error';
+          connected?: boolean;
+          connectedPhone?: string | null;
+          lastError?: string | null;
+        }>
+      ).detail;
+      if (!detail) return;
+      const isConn = Boolean(detail.connected);
+      setWaServerConnected(isConn);
+      setWaServerStatus(detail.status || (isConn ? 'connected' : 'disconnected'));
+      if (detail.connectedPhone !== undefined) {
+        setWaConnectedPhone(detail.connectedPhone || null);
+      }
+      setWaLastError(isConn ? null : detail.lastError || null);
+    };
+    window.addEventListener('megaachados:whatsapp-status-changed', onLiveStatus);
+    return () => {
+      window.removeEventListener('megaachados:whatsapp-status-changed', onLiveStatus);
+    };
+  }, []);
 
   // Telegram Group/Channel auto-dispatch config (receives same offers as WhatsApp)
   const [tgGroupEnabled, setTgGroupEnabled] = useState(Boolean(botConfig.telegramGroupEnabled));
@@ -629,6 +659,60 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
       setQueueFeedback({
         ok: false,
         text: 'Erro de comunicação ao limpar a fila pendente.',
+      });
+    } finally {
+      setQueueActionBusy(null);
+    }
+  };
+
+  const handleRestartQueueAndReconnect = async () => {
+    if (!isAdmin) return;
+    setQueueActionBusy('restart');
+    setQueueFeedback(null);
+    try {
+      const headers = await getAdminAuthHeaders();
+      const resp = await fetch('/api/admin/whatsapp-queue/restart-and-reconnect', {
+        method: 'POST',
+        headers,
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        connected?: boolean;
+        status?: 'disconnected' | 'connecting' | 'qr_ready' | 'connected' | 'error';
+        lastError?: string | null;
+        detail?: string;
+        error?: string;
+      };
+      if (data.status) {
+        setWaServerStatus(data.status);
+      }
+      if (typeof data.connected === 'boolean') {
+        setWaServerConnected(data.connected);
+      }
+      if (data.connected) {
+        setWaLastError(null);
+      } else if (data.lastError) {
+        setWaLastError(data.lastError);
+      }
+      if (!resp.ok || !data.ok) {
+        setQueueFeedback({
+          ok: false,
+          text:
+            data.detail ||
+            data.error ||
+            'Fila destravada, mas o WhatsApp ainda não reconectou. Verifique o QR Code acima.',
+        });
+      } else {
+        setQueueFeedback({
+          ok: true,
+          text: data.detail || 'Fila reiniciada e WhatsApp reconectado com sucesso.',
+        });
+      }
+      await handleRefreshWhatsappStatus(true);
+    } catch {
+      setQueueFeedback({
+        ok: false,
+        text: 'Erro de comunicação ao reiniciar a fila e reconectar o WhatsApp.',
       });
     } finally {
       setQueueActionBusy(null);
@@ -1128,6 +1212,9 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
         onConnectionChange={(connected, connectedPhoneVal) => {
           setWaServerConnected(connected);
           setWaServerStatus(connected ? 'connected' : 'disconnected');
+          if (connected) {
+            setWaLastError(null);
+          }
           if (connectedPhoneVal !== undefined) {
             setWaConnectedPhone(connectedPhoneVal);
           }
@@ -1230,6 +1317,19 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
               {testingWA ? 'Testando...' : 'Disparar Teste'}
             </button>
           </div>
+
+          {!waServerConnected && waLastError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-red-500/40 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300 flex items-start gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+              <div className="space-y-0.5">
+                <p className="font-semibold">WhatsApp desconectado — motivo registrado:</p>
+                <p className="leading-relaxed">{waLastError}</p>
+              </div>
+            </div>
+          )}
 
           {waTestFeedback && (
             <div
@@ -1462,6 +1562,24 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                 <span className="text-[11px] font-mono-num font-semibold text-amber-700 dark:text-yellow-400">
                   {whatsappQueueStatus?.pendingCount ?? 0} aguardando envio
                 </span>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    disabled={queueActionBusy !== null}
+                    onClick={() => void handleRestartQueueAndReconnect()}
+                    title="Destrava a fila anti-banimento, encerra o socket travado e força reconexão imediata do WhatsApp"
+                    className="px-2.5 py-1 rounded-lg border border-amber-400/50 dark:border-yellow-400/40 bg-amber-50 dark:bg-yellow-400/10 text-[11px] font-semibold text-amber-800 dark:text-yellow-300 hover:bg-amber-100 dark:hover:bg-yellow-400/20 inline-flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`w-3 h-3 ${queueActionBusy === 'restart' ? 'animate-spin' : ''}`}
+                    />
+                    <span>
+                      {queueActionBusy === 'restart'
+                        ? 'Reiniciando...'
+                        : 'Reiniciar Fila / Reconectar WhatsApp'}
+                    </span>
+                  </button>
+                )}
                 {isAdmin && (whatsappQueueStatus?.pendingCount ?? 0) > 0 && (
                   <>
                     <button

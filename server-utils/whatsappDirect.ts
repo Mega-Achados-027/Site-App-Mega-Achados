@@ -203,7 +203,6 @@ let lastHealthCheckAt: string | null = null;
 let lastHealthyConfirmAt: string | null = null;
 let consecutiveHealthyChecks = 0;
 let autoHealCount = 0;
-let loggedOutRecoveryAttempts = 0;
 let lastInboundFrameAtMs = 0;
 let lastActivePingOkAtMs = 0;
 let lastSuccessfulSendAtMs = 0;
@@ -1083,19 +1082,46 @@ function closeSocketSilently() {
   }
   clearConnectingWatchdog();
   if (activeSock) {
-    try {
-      activeSock.ev.removeAllListeners('connection.update');
-      activeSock.ev.removeAllListeners('creds.update');
-      activeSock.ev.removeAllListeners('groups.update');
-      activeSock.ev.removeAllListeners('group-participants.update');
-      activeSock.ev.removeAllListeners('chats.upsert');
-      activeSock.ev.removeAllListeners('messaging-history.set');
-      activeSock.ev.removeAllListeners('messages.upsert');
-      activeSock.end(undefined);
-    } catch {
-      // Ignore close error
-    }
+    const sockToClose = activeSock;
     activeSock = null;
+    try {
+      sockToClose.ev.removeAllListeners('connection.update');
+      sockToClose.ev.removeAllListeners('creds.update');
+      sockToClose.ev.removeAllListeners('groups.update');
+      sockToClose.ev.removeAllListeners('group-participants.update');
+      sockToClose.ev.removeAllListeners('chats.upsert');
+      sockToClose.ev.removeAllListeners('messaging-history.set');
+      sockToClose.ev.removeAllListeners('messages.upsert');
+    } catch {
+      // Ignore listener cleanup error
+    }
+    try {
+      sockToClose.end(undefined);
+    } catch {
+      // Ignore end error
+    }
+    // Also terminate the underlying raw WebSocket so half-open / zombie TCP sockets never linger
+    try {
+      const wsAny = sockToClose.ws as unknown as {
+        close?: () => void;
+        terminate?: () => void;
+        socket?: {close?: () => void; terminate?: () => void};
+      } | null;
+      if (wsAny) {
+        if (typeof wsAny.terminate === 'function') {
+          wsAny.terminate();
+        } else if (typeof wsAny.close === 'function') {
+          wsAny.close();
+        }
+        if (typeof wsAny.socket?.terminate === 'function') {
+          wsAny.socket.terminate();
+        } else if (typeof wsAny.socket?.close === 'function') {
+          wsAny.socket.close();
+        }
+      }
+    } catch {
+      // Ignore raw socket teardown error
+    }
   }
 }
 
@@ -1246,6 +1272,67 @@ export function recoverWhatsappDirectAfterSocketError(
       forceRefreshVersion: consecutiveRecoveryFailures >= 3,
     });
   }, Math.round(backoffDelayMs));
+}
+
+/**
+ * Forces immediate termination of the current WhatsApp socket and starts a clean reconnection
+ * without wiping saved credentials or restarting the server. Used by the 2-minute stall watchdog
+ * and the admin "Reiniciar Fila / Reconectar WhatsApp" button.
+ */
+export async function forceReconnectWhatsappDirect(
+  reason = 'manual-force-reconnect',
+): Promise<WhatsappDirectPublicStatus> {
+  manualDisconnectFlag = false;
+  hasTriggeredFatalExit = false;
+  lastNoiseRecoveryMs = 0;
+  consecutiveReconnectFailures = 0;
+  consecutiveRecoveryFailures = 0;
+  consecutiveSendFailures = 0;
+  consecutivePingFailures = 0;
+  firstUnhealthyAtMs = 0;
+
+  logWa(
+    'warn',
+    'force-reconnect',
+    `Forçando encerramento do socket atual e reconexão limpa do WhatsApp (motivo: ${reason}).`,
+  );
+  recordWhatsappHealthLog(
+    'reconnecting',
+    'Reconexão forçada acionada',
+    `Encerrando socket atual e reconectando automaticamente (${reason}).`,
+  );
+
+  socketGeneration += 1;
+  isStartingSocket = false;
+  closeSocketSilently();
+
+  if (!hasSavedWhatsappAuthCreds() && loadLastKnownGoodBundle()) {
+    restoreAuthFilesFromLastKnownGoodBundle();
+  }
+
+  if (!hasSavedWhatsappAuthCreds()) {
+    currentStatus = 'disconnected';
+    lastError =
+      'Nenhuma sessão do WhatsApp salva no servidor. Escaneie o QR Code para conectar novamente.';
+    notifyStatusChange();
+    return getWhatsappDirectStatus();
+  }
+
+  currentStatus = 'connecting';
+  connectingSinceMs = Date.now();
+  lastError = null;
+  notifyStatusChange();
+
+  try {
+    return await startWhatsappDirectConnection({
+      forceFresh: false,
+      forceRefreshVersion: true,
+    });
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err || 'erro ao reconectar');
+    logWa('error', 'force-reconnect-failed', `Erro na reconexão forçada (${reason}): ${errMsg}`);
+    return getWhatsappDirectStatus();
+  }
 }
 
 export async function runWhatsappDirectHealthCheck(options?: {
@@ -1907,7 +1994,6 @@ export async function importWhatsappDirectSessionBundle(
 
     manualDisconnectFlag = false;
     consecutiveReconnectFailures = 0;
-    loggedOutRecoveryAttempts = 0;
     groupMetadataCache.clear();
     // Save snapshot in portable WAZ1 format
     saveLastKnownGoodBundleSnapshot();
@@ -2265,7 +2351,6 @@ export async function startWhatsappDirectConnection(options?: {
         consecutiveSendFailures = 0;
         firstUnhealthyAtMs = 0;
         connectingSinceMs = 0;
-        loggedOutRecoveryAttempts = 0;
         lastInboundFrameAtMs = openNowMs;
         lastActivePingOkAtMs = openNowMs;
         consecutivePingFailures = 0;
@@ -2341,34 +2426,17 @@ export async function startWhatsappDirectConnection(options?: {
         const isBadSession = statusCode === DisconnectReason.badSession;
 
         if (isLoggedOut) {
-          // Before assuming a permanent device unlink, try restoring the last-known-good snapshot
-          // up to 2 times in case a transient handshake race or corrupted creds file triggered 401!
-          if (loggedOutRecoveryAttempts < 2 && Boolean(loadLastKnownGoodBundle())) {
-            loggedOutRecoveryAttempts += 1;
-            autoHealCount += 1;
-            consecutiveReconnectFailures = 0;
-            consecutiveHealthyChecks = 0;
-            signalReady();
-            restoreAuthFilesFromLastKnownGoodBundle();
-            currentStatus = 'connecting';
-            lastError = null;
-            recordWhatsappHealthLog(
-              'auto_healed',
-              'Restaurando última sincronização automaticamente',
-              `Recuperando sessão a partir do snapshot íntegro (tentativa #${loggedOutRecoveryAttempts}).`,
-            );
-            notifyStatusChange();
-            reconnectTimer = setTimeout(() => {
-              reconnectTimer = null;
-              if (manualDisconnectFlag) return;
-              void startWhatsappDirectConnection({forceFresh: false});
-            }, 2200);
-            return;
-          }
-
+          const reasonCode = statusCode ?? 401;
+          logWa(
+            'error',
+            'logged-out-401',
+            `Sessão do WhatsApp deslogada no celular (código ${reasonCode}${errMessage ? ` — ${errMessage}` : ''}). Atualizando status imediatamente para Desconectado.`,
+          );
           consecutiveReconnectFailures = 0;
+          consecutiveRecoveryFailures = 0;
+          consecutiveSendFailures = 0;
           consecutiveHealthyChecks = 0;
-          loggedOutRecoveryAttempts = 0;
+          firstUnhealthyAtMs = 0;
           clearAuthDir();
           clearLastKnownGoodBundleSnapshot();
           currentStatus = 'disconnected';
@@ -2379,12 +2447,11 @@ export async function startWhatsappDirectConnection(options?: {
           connectedAt = null;
           cachedGroups = [];
           groupMetadataCache.clear();
-          lastError =
-            'Sessão do WhatsApp desconectada no aparelho. Clique em "Gerar QR Code Agora" para vincular novamente.';
+          lastError = `Sessão deslogada no celular (erro ${reasonCode}). Escaneie um novo QR Code para reconectar o WhatsApp.`;
           recordWhatsappHealthLog(
             'disconnected',
-            'Sessão desvinculada no aparelho WhatsApp',
-            'Requer leitura de novo QR Code para reconectar.',
+            `Sessão deslogada no celular (erro ${reasonCode})`,
+            'Dispositivo desconectado pelo WhatsApp no aparelho. Escaneie um novo QR Code para reconectar.',
           );
           notifyStatusChange();
           signalReady();
@@ -2394,7 +2461,23 @@ export async function startWhatsappDirectConnection(options?: {
         // Release initial wait BEFORE scheduling reconnect so reconnectTimer never hits an isStartingSocket deadlock
         signalReady();
 
-        const isRestartRequired = statusCode === DisconnectReason.restartRequired;
+        const isRestartRequired =
+          statusCode === DisconnectReason.restartRequired || statusCode === 515;
+        const isSilentDropCode =
+          statusCode === DisconnectReason.timedOut ||
+          statusCode === DisconnectReason.connectionClosed ||
+          statusCode === DisconnectReason.connectionLost ||
+          statusCode === 408 ||
+          statusCode === 428 ||
+          statusCode === 515 ||
+          /connection closed|timed out|408|428|515/i.test(errMessage);
+        if (isSilentDropCode) {
+          logWa(
+            'warn',
+            'silent-drop-reconnect',
+            `Queda silenciosa / erro de transporte detectado (código=${statusCode ?? 'n/a'}, detalhe="${errMessage || 'Connection Closed'}"). Forçando fechamento do socket e reconexão automática.`,
+          );
+        }
         const isClientRejected405 = statusCode === 405;
         const isConnectionReplaced = statusCode === DisconnectReason.connectionReplaced;
         if (isClientRejected405) {
@@ -3214,15 +3297,69 @@ function formatWhatsappSendError(err: unknown, meta?: GroupMetadata): string {
   return `Falha no envio direto: ${rawMessage}`;
 }
 
+function extractWhatsappErrorCode(err: unknown): number | null {
+  if (!err || typeof err !== 'object') {
+    const m = String(err || '').match(/\b(401|403|404|408|428|515)\b/);
+    return m ? Number(m[1]) : null;
+  }
+  const rec = err as {
+    output?: {statusCode?: unknown};
+    data?: {statusCode?: unknown};
+    statusCode?: unknown;
+    message?: unknown;
+  };
+  const direct = Number(rec.output?.statusCode ?? rec.data?.statusCode ?? rec.statusCode);
+  if (Number.isFinite(direct) && direct > 0) return direct;
+  const msg = String(rec.message || '');
+  const m = msg.match(/\b(401|403|404|408|428|515)\b/);
+  return m ? Number(m[1]) : null;
+}
+
+function handleLoggedOut401Error(context: string, detailMsg: string): void {
+  logWa(
+    'error',
+    'logged-out-401',
+    `Erro 401 detectado em ${context} (${detailMsg}). Encerrando socket e marcando painel como Desconectado.`,
+  );
+  closeSocketSilently();
+  clearAuthDir();
+  clearLastKnownGoodBundleSnapshot();
+  consecutiveReconnectFailures = 0;
+  consecutiveRecoveryFailures = 0;
+  consecutiveSendFailures = 0;
+  consecutiveHealthyChecks = 0;
+  firstUnhealthyAtMs = 0;
+  currentStatus = 'disconnected';
+  currentQrDataUrl = null;
+  currentPairingCode = null;
+  connectedPhone = null;
+  connectedName = null;
+  connectedAt = null;
+  cachedGroups = [];
+  groupMetadataCache.clear();
+  lastError =
+    'Sessão deslogada no celular (erro 401). Escaneie um novo QR Code para reconectar o WhatsApp.';
+  recordWhatsappHealthLog(
+    'disconnected',
+    'Sessão deslogada no celular (erro 401)',
+    `Detectado durante ${context}. Escaneie um novo QR Code para reconectar.`,
+  );
+  notifyStatusChange();
+}
+
+const WHATSAPP_SEND_MESSAGE_TIMEOUT_MS = 25_000;
+
 export async function sendWhatsappDirectToGroup(
   groupJid: string,
   message: string,
   options?: WhatsappSendMediaOptions,
-): Promise<{ok: boolean; detail: string; withImage?: boolean}> {
+): Promise<{ok: boolean; detail: string; withImage?: boolean; errorCode?: number | null}> {
   if (!isWhatsappDirectConnected() || !activeSock) {
-    const healed = await ensureWhatsappDirectConnected(15_000);
+    const healed = await ensureWhatsappDirectConnected(12_000);
     if (!healed || !activeSock) {
-      return {ok: false, detail: 'WhatsApp direto (QR Code) não está conectado.'};
+      const reason = lastError || 'WhatsApp direto (QR Code) não está conectado.';
+      logWa('error', 'send-group-offline', `Envio abortado para ${groupJid}: ${reason}`);
+      return {ok: false, detail: reason, errorCode: null};
     }
   }
   const cleanJid = groupJid.trim();
@@ -3230,25 +3367,38 @@ export async function sendWhatsappDirectToGroup(
     return {
       ok: false,
       detail: 'Selecione o seu Grupo do WhatsApp no painel de conexão QR Code primeiro.',
+      errorCode: null,
     };
   }
   const targetJid = cleanJid.includes('@') ? cleanJid : `${cleanJid}@g.us`;
   if (!targetJid.endsWith('@g.us')) {
-    return {ok: false, detail: 'ID de grupo inválido (deve terminar em @g.us).'};
+    return {ok: false, detail: 'ID de grupo inválido (deve terminar em @g.us).', errorCode: null};
   }
 
-  let meta = await getCachedGroupMetadata(targetJid);
-  const directBuf =
-    options?.imageBuffer && Buffer.isBuffer(options.imageBuffer) && options.imageBuffer.length >= 300
-      ? {
-          buffer: options.imageBuffer,
-          mimetype:
-            detectImageMimeFromBuffer(options.imageBuffer, options.imageMimetype || '') ||
-            options.imageMimetype ||
-            'image/jpeg',
-        }
-      : null;
-  const media = directBuf || (options?.imageUrl ? await fetchSafeWhatsappImage(options.imageUrl) : null);
+  let meta: GroupMetadata | undefined;
+  let media: {buffer: Buffer; mimetype: string} | null = null;
+  try {
+    meta = await getCachedGroupMetadata(targetJid);
+    const directBuf =
+      options?.imageBuffer && Buffer.isBuffer(options.imageBuffer) && options.imageBuffer.length >= 300
+        ? {
+            buffer: options.imageBuffer,
+            mimetype:
+              detectImageMimeFromBuffer(options.imageBuffer, options.imageMimetype || '') ||
+              options.imageMimetype ||
+              'image/jpeg',
+          }
+        : null;
+    media = directBuf || (options?.imageUrl ? await fetchSafeWhatsappImage(options.imageUrl) : null);
+  } catch (prepErr) {
+    const prepMsg = prepErr instanceof Error ? prepErr.message : String(prepErr || 'prep-error');
+    logWa(
+      'warn',
+      'send-group-media-prep',
+      `Falha ao preparar imagem/metadados para ${targetJid} (prosseguindo com texto): ${prepMsg}`,
+    );
+    media = null;
+  }
 
   const sendPayload = async (useMedia: boolean, timeoutMs: number) => {
     const currentSock = activeSock;
@@ -3267,13 +3417,22 @@ export async function sendWhatsappDirectToGroup(
     storeSentMessage(sent?.key?.remoteJid || targetJid, sent?.key?.id, sent?.message);
   };
 
-  const isSocketOrZombieSendError = (errMsgLower: string): boolean =>
+  const isSocketOrZombieSendError = (errMsgLower: string, code: number | null): boolean =>
     !isWhatsappDirectConnected() ||
+    code === 408 ||
+    code === 428 ||
+    code === 515 ||
+    errMsgLower.includes('408') ||
+    errMsgLower.includes('428') ||
+    errMsgLower.includes('515') ||
     errMsgLower.includes('connection closed') ||
+    errMsgLower.includes('connection lost') ||
+    errMsgLower.includes('restart required') ||
     errMsgLower.includes('not open') ||
     errMsgLower.includes('closed') ||
     errMsgLower.includes('timed out') ||
     errMsgLower.includes('tempo esgotado') ||
+    errMsgLower.includes('timeout') ||
     errMsgLower.includes('stream errored') ||
     errMsgLower.includes('socket') ||
     errMsgLower.includes('econnreset') ||
@@ -3288,125 +3447,111 @@ export async function sendWhatsappDirectToGroup(
     lastInboundFrameAtMs = okNow;
   };
 
-  const MAX_GROUP_SEND_ATTEMPTS = 3;
-  const GROUP_RETRY_BACKOFFS_MS = [1_500, 3_500, 7_000];
-  let lastSendErr: unknown = null;
+  try {
+    await sendPayload(Boolean(media), WHATSAPP_SEND_MESSAGE_TIMEOUT_MS);
+    markSendSuccess();
+    return {
+      ok: true,
+      withImage: Boolean(media),
+      detail: media
+        ? 'Enviado com imagem direto pelo WhatsApp conectado (QR Code)'
+        : 'Enviado direto pelo WhatsApp conectado (QR Code)',
+    };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err || 'send-error');
+    const errMsgLower = errMsg.toLowerCase();
+    const errCode = extractWhatsappErrorCode(err);
 
-  for (let attempt = 1; attempt <= MAX_GROUP_SEND_ATTEMPTS; attempt += 1) {
-    const attemptTimeoutMs =
-      attempt === 1 ? (media ? 18_000 : 14_000) : media ? 15_000 : 12_000;
-    const prevErrLower =
-      lastSendErr instanceof Error ? lastSendErr.message.toLowerCase() : '';
-    const fallbackToTextOnly =
-      attempt > 1 &&
-      Boolean(media) &&
-      (prevErrLower.includes('upload') ||
-        prevErrLower.includes('media') ||
-        prevErrLower.includes('mime') ||
-        attempt === MAX_GROUP_SEND_ATTEMPTS);
-
-    try {
-      await sendPayload(!fallbackToTextOnly && Boolean(media), attemptTimeoutMs);
-      markSendSuccess();
-      if (attempt > 1) {
-        logWa(
-          'info',
-          'send-group-recovered',
-          `Envio ao grupo ${targetJid} concluído com sucesso na tentativa #${attempt}/${MAX_GROUP_SEND_ATTEMPTS}.`,
-        );
-      }
-      return {
-        ok: true,
-        withImage: !fallbackToTextOnly && Boolean(media),
-        detail:
-          !fallbackToTextOnly && media
-            ? 'Enviado com imagem direto pelo WhatsApp conectado (QR Code)'
-            : 'Enviado direto pelo WhatsApp conectado (QR Code)',
-      };
-    } catch (err) {
-      lastSendErr = err;
-      const errMsg = err instanceof Error ? err.message : String(err || 'send-error');
-      const errMsgLower = errMsg.toLowerCase();
-      const isPermissionError =
-        errMsgLower.includes('not-authorized') ||
-        errMsgLower.includes('forbidden') ||
-        errMsgLower.includes('403') ||
-        errMsgLower.includes('item-not-found');
-
-      if (isPermissionError) {
-        logWa('warn', 'send-group-permission', `Sem permissão ao enviar para ${targetJid}: ${errMsg}`);
-        return {ok: false, detail: formatWhatsappSendError(err, meta)};
-      }
-
-      consecutiveSendFailures += 1;
-      if (!firstUnhealthyAtMs) {
-        firstUnhealthyAtMs = Date.now();
-      }
-      const isZombieOrDrop =
-        isSocketOrZombieSendError(errMsgLower) ||
-        consecutiveSendFailures >= CONSECUTIVE_SEND_FAILURES_FOR_RECONNECT;
-
+    // If media upload specifically failed while socket is still open, attempt 1 fast text-only fallback
+    if (
+      media &&
+      isWhatsappDirectConnected() &&
+      errCode !== 401 &&
+      errCode !== 403 &&
+      (errMsgLower.includes('upload') ||
+        errMsgLower.includes('media') ||
+        errMsgLower.includes('mime'))
+    ) {
       logWa(
         'warn',
-        'send-group-fail',
-        `Falha ao enviar para grupo ${targetJid} (tentativa ${attempt}/${MAX_GROUP_SEND_ATTEMPTS}, falhas consecutivas=${consecutiveSendFailures}, zombie/queda=${isZombieOrDrop}): ${errMsg}`,
+        'send-group-media-fallback',
+        `Falha ao enviar imagem para ${targetJid} (${errMsg}); tentando envio somente texto (timeout 25s).`,
       );
-
-      if (isZombieOrDrop) {
-        // CRITICAL: Always force teardown & reconnect on send timeout / zombie socket,
-        // even if isWhatsappDirectConnected() still reports true!
-        recoverWhatsappDirectAfterSocketError(
-          `send-group-attempt-${attempt}:${errMsg.slice(0, 80)}`,
-          {force: true},
-        );
-      }
-
-      if (maybeEscalateFatalRecovery('send-group-consecutive-failures')) {
-        return {ok: false, detail: formatWhatsappSendError(err, meta)};
-      }
-
-      if (attempt >= MAX_GROUP_SEND_ATTEMPTS) {
-        break;
-      }
-
-      const backoffMs =
-        GROUP_RETRY_BACKOFFS_MS[Math.min(attempt - 1, GROUP_RETRY_BACKOFFS_MS.length - 1)];
-      logWa(
-        'info',
-        'send-group-retry',
-        `Aguardando ${Math.round(backoffMs / 1000)}s (backoff exponencial) e validando conexão antes da tentativa #${attempt + 1}...`,
-      );
-      await new Promise((resolve) => setTimeout(resolve, backoffMs));
-
-      const healed = await ensureWhatsappDirectConnected(18_000);
-      if (!healed || !activeSock) {
-        logWa(
-          'warn',
-          'send-group-unhealed',
-          `Conexão ainda indisponível antes da tentativa #${attempt + 1} para ${targetJid}.`,
-        );
-        continue;
-      }
-
-      // Refresh group metadata sync after reconnect before retrying
-      groupMetadataCache.delete(targetJid);
       try {
-        const refreshed = await withTimeout(
-          activeSock.groupMetadata(targetJid),
-          7_000,
-          'Tempo esgotado ao atualizar participantes do grupo.',
+        await sendPayload(false, WHATSAPP_SEND_MESSAGE_TIMEOUT_MS);
+        markSendSuccess();
+        return {
+          ok: true,
+          withImage: false,
+          detail: 'Enviado direto pelo WhatsApp conectado (QR Code · fallback texto)',
+        };
+      } catch (fallbackErr) {
+        const fbMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr || 'fallback-error');
+        const fbCode = extractWhatsappErrorCode(fallbackErr);
+        logWa(
+          'error',
+          'send-group-fail',
+          `Falha no fallback texto para grupo ${targetJid} (código=${fbCode ?? 'n/a'}): ${fbMsg}`,
         );
-        if (refreshed) {
-          setGroupMetadataCache(targetJid, refreshed);
-          meta = refreshed;
+        if (fbCode === 401) {
+          handleLoggedOut401Error('send-group-fallback', fbMsg);
+          return {ok: false, detail: lastError || fbMsg, errorCode: 401};
         }
-      } catch {
-        // Proceed with retry even if metadata refresh failed
+        if (isSocketOrZombieSendError(fbMsg.toLowerCase(), fbCode)) {
+          recoverWhatsappDirectAfterSocketError(
+            `send-group-fallback:${fbCode ?? fbMsg.slice(0, 80)}`,
+            {force: true},
+          );
+        }
+        return {ok: false, detail: formatWhatsappSendError(fallbackErr, meta), errorCode: fbCode};
       }
     }
-  }
 
-  return {ok: false, detail: formatWhatsappSendError(lastSendErr, meta)};
+    if (errCode === 401) {
+      handleLoggedOut401Error('send-group', errMsg);
+      return {ok: false, detail: lastError || errMsg, errorCode: 401};
+    }
+
+    const isPermissionError =
+      errCode === 403 ||
+      errCode === 404 ||
+      errMsgLower.includes('not-authorized') ||
+      errMsgLower.includes('forbidden') ||
+      errMsgLower.includes('item-not-found');
+
+    if (isPermissionError) {
+      logWa(
+        'error',
+        'send-group-permission',
+        `Sem permissão/grupo inválido ao enviar para ${targetJid} (código=${errCode ?? 'n/a'}): ${errMsg}`,
+      );
+      return {ok: false, detail: formatWhatsappSendError(err, meta), errorCode: errCode};
+    }
+
+    consecutiveSendFailures += 1;
+    if (!firstUnhealthyAtMs) {
+      firstUnhealthyAtMs = Date.now();
+    }
+    const isZombieOrDrop =
+      isSocketOrZombieSendError(errMsgLower, errCode) ||
+      consecutiveSendFailures >= CONSECUTIVE_SEND_FAILURES_FOR_RECONNECT;
+
+    logWa(
+      'error',
+      'send-group-fail',
+      `Falha ao enviar para grupo ${targetJid} (código=${errCode ?? 'n/a'}, falhas consecutivas=${consecutiveSendFailures}, zombie/queda=${isZombieOrDrop}): ${errMsg}`,
+    );
+
+    if (isZombieOrDrop) {
+      recoverWhatsappDirectAfterSocketError(
+        `send-group:${errCode ?? errMsg.slice(0, 80)}`,
+        {force: true},
+      );
+    }
+
+    maybeEscalateFatalRecovery('send-group-consecutive-failures');
+    return {ok: false, detail: formatWhatsappSendError(err, meta), errorCode: errCode};
+  }
 }
 
 export async function sendWhatsappDirectToPhone(
@@ -3465,8 +3610,8 @@ export async function sendWhatsappDirectToPhone(
             : {text: message};
         const sent = await withTimeout(
           currentSock.sendMessage(targetJid, content),
-          useMedia ? 18_000 : 14_000,
-          'Tempo esgotado ao enviar mensagem no privado.',
+          WHATSAPP_SEND_MESSAGE_TIMEOUT_MS,
+          'Tempo esgotado (25s) ao enviar mensagem no privado.',
         );
         storeSentMessage(sent?.key?.remoteJid || targetJid, sent?.key?.id, sent?.message);
         const okNow = Date.now();
@@ -3486,12 +3631,23 @@ export async function sendWhatsappDirectToPhone(
         lastPhoneErr = err;
         const errMsg = err instanceof Error ? err.message : String(err || 'send-phone-error');
         const errLower = errMsg.toLowerCase();
+        const errCode = extractWhatsappErrorCode(err);
+        if (errCode === 401) {
+          handleLoggedOut401Error('send-phone', errMsg);
+          return {ok: false, detail: lastError || errMsg};
+        }
         consecutiveSendFailures += 1;
         if (!firstUnhealthyAtMs) {
           firstUnhealthyAtMs = Date.now();
         }
         const isZombieOrDrop =
           !isWhatsappDirectConnected() ||
+          errCode === 408 ||
+          errCode === 428 ||
+          errCode === 515 ||
+          errLower.includes('408') ||
+          errLower.includes('428') ||
+          errLower.includes('515') ||
           errLower.includes('connection closed') ||
           errLower.includes('not open') ||
           errLower.includes('closed') ||
@@ -3500,13 +3656,16 @@ export async function sendWhatsappDirectToPhone(
           consecutiveSendFailures >= CONSECUTIVE_SEND_FAILURES_FOR_RECONNECT;
 
         logWa(
-          'warn',
+          'error',
           'send-phone-fail',
-          `Falha ao enviar privado para ${normalizedDigits} (tentativa ${attempt}/${MAX_PHONE_ATTEMPTS}, falhas consecutivas=${consecutiveSendFailures}): ${errMsg}`,
+          `Falha ao enviar privado para ${normalizedDigits} (tentativa ${attempt}/${MAX_PHONE_ATTEMPTS}, código=${errCode ?? 'n/a'}, falhas consecutivas=${consecutiveSendFailures}): ${errMsg}`,
         );
 
         if (isZombieOrDrop) {
-          recoverWhatsappDirectAfterSocketError(`send-phone-attempt-${attempt}`, {force: true});
+          recoverWhatsappDirectAfterSocketError(
+            `send-phone-attempt-${attempt}:${errCode ?? errMsg.slice(0, 60)}`,
+            {force: true},
+          );
         }
         if (maybeEscalateFatalRecovery('send-phone-consecutive-failures')) {
           break;

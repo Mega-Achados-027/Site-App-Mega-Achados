@@ -653,6 +653,30 @@ export function registerBotWhatsappAdminRoutes(
     });
   });
 
+  app.post('/api/admin/whatsapp-queue/restart-and-reconnect', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({ok: false, error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    try {
+      const result = await whatsappEngine.restartQueueAndReconnectWhatsapp();
+      res.json({
+        ...result,
+        whatsappQueueStatus: whatsappEngine.getWhatsappQueueStatus(),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({
+        ok: false,
+        connected: false,
+        status: 'error',
+        lastError: msg,
+        error: `Falha ao reiniciar fila e reconectar WhatsApp: ${msg}`,
+        whatsappQueueStatus: whatsappEngine.getWhatsappQueueStatus(),
+      });
+    }
+  });
+
   app.post('/api/admin/telegram-group/test', async (req, res) => {
     if (!(await verifyAdminRequest(req))) {
       res.status(401).json({

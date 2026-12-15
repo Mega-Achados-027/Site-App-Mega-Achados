@@ -855,6 +855,23 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
                 setState((prev) => (prev ? {...prev, whatsappQueueStatus} : prev));
                 break;
               }
+              case 'whatsappDirect:status': {
+                const payload = msg.payload as {
+                  status?: 'disconnected' | 'connecting' | 'qr_ready' | 'connected' | 'error';
+                  connected?: boolean;
+                  connectedPhone?: string | null;
+                  lastError?: string | null;
+                };
+                if (typeof window !== 'undefined') {
+                  window.dispatchEvent(
+                    new CustomEvent('megaachados:whatsapp-status-changed', {detail: payload}),
+                  );
+                  if (payload?.connected || payload?.status === 'disconnected') {
+                    window.dispatchEvent(new CustomEvent('megaachados:whatsapp-session-restored'));
+                  }
+                }
+                break;
+              }
               default:
                 unhandledType = true;
                 break;

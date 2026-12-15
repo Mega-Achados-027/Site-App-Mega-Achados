@@ -390,6 +390,12 @@ async function startServer() {
   // WhatsApp direct connection lifecycle, mirror listeners & fatal watchdog exit handler
   let lastWaConnectedState = false;
   setWhatsappDirectStatusListener((waStatus) => {
+    broadcast('whatsappDirect:status', {
+      status: waStatus.status,
+      connected: waStatus.connected,
+      connectedPhone: waStatus.connectedPhone,
+      lastError: waStatus.lastError,
+    });
     const justConnected = waStatus.connected && !lastWaConnectedState;
     lastWaConnectedState = waStatus.connected;
     if (
