@@ -41,6 +41,7 @@ import {
   isMlSessionConnected,
   isOfficialMlShortUrl,
 } from './mlLinkBuilder.ts';
+import {recordProductPosted} from './postedProductDedupStore.ts';
 import type {RadarDealsEngine} from './radarDealsEngine.ts';
 import {
   buildAffiliateUrl,
@@ -2162,6 +2163,16 @@ export function registerBotWhatsappAdminRoutes(
       } else {
         lastAttemptDetail = `${lastAttemptDetail} • ${tgResult.detail}`;
       }
+    }
+
+    if (status === 'webhook_sent') {
+      await recordProductPosted({
+        url: cleanProductUrl,
+        fallbackUrl: affiliateUrl,
+        store: matchedStore?.id || deal.storeId,
+        title: deal.productName,
+        price: deal.announcedPrice,
+      });
     }
 
     const entry: GroupForwardEntry = {

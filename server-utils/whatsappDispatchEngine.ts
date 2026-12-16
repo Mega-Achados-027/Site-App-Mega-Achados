@@ -70,6 +70,12 @@ import {
   type IncomingWhatsappGroupMessage,
   type IncomingWhatsappMediaBuffer,
 } from './whatsappDirect.ts';
+import {
+  checkAndReserveProductForPost,
+  extractLowestBrlPriceFromPromoText,
+  initPostedProductDedupStore,
+  recordProductPosted,
+} from './postedProductDedupStore.ts';
 import {isPendingMirrorJid, mirrorNamesMatch} from './whatsappMirrorConfigStore.ts';
 
 export interface WhatsappDispatchEngineDeps {
@@ -235,6 +241,8 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     minDelaySec: WHATSAPP_QUEUE_MIN_DELAY_SEC,
     maxDelaySec: WHATSAPP_QUEUE_MAX_DELAY_SEC,
   };
+
+  initPostedProductDedupStore();
 
   function rollWhatsappQueueDelaySec(): number {
     return (
@@ -663,6 +671,16 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       if (telegramSent) {
         status = 'webhook_sent';
       }
+    }
+
+    if (waSentOk || telegramSent) {
+      await recordProductPosted({
+        url: effectiveDeal.rawUrl,
+        fallbackUrl: effectiveDeal.affiliateUrl,
+        store: effectiveDeal.storeId || effectiveDeal.storeName,
+        title: effectiveDeal.productName,
+        price: effectiveDeal.announcedPrice,
+      });
     }
 
     const currentLog = Array.isArray(state.groupForwardLog) ? state.groupForwardLog : [];
@@ -1406,6 +1424,20 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         discardedDealIds.add(deal.id);
         continue;
       }
+
+      // External persistent deduplication (Upstash Redis / local fallback) before queueing/dispatching
+      const dedupCheck = await checkAndReserveProductForPost({
+        url: deal.rawUrl,
+        fallbackUrl: deal.affiliateUrl,
+        store: deal.storeId || deal.storeName,
+        title: deal.productName,
+        price: deal.announcedPrice,
+        forceAllow: Boolean(options?.force),
+      });
+      if (!dedupCheck.allowed) {
+        continue;
+      }
+
       const lastAttemptDetail = canAutoDispatch
         ? `Na fila anti-banimento do WhatsApp (delay aleatório de ${WHATSAPP_QUEUE_MIN_DELAY_SEC}s–${WHATSAPP_QUEUE_MAX_DELAY_SEC}s)`
         : canAutoHealWhatsappDirect()
@@ -2393,6 +2425,21 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
           .split('\n')
           .map((l) => l.trim())
           .find((l) => l.length > 3) || isolatedBlockText.trim();
+
+      if (conversion.convertedLinks.length > 0) {
+        const primaryLink = conversion.convertedLinks[0];
+        const mirrorPrice = extractLowestBrlPriceFromPromoText(conversion.convertedMessage);
+        const mirrorDedup = await checkAndReserveProductForPost({
+          url: primaryLink.resolvedUrl,
+          fallbackUrl: primaryLink.originalUrl || primaryLink.convertedUrl,
+          store: primaryLink.storeName,
+          title: firstLine,
+          price: mirrorPrice,
+        });
+        if (!mirrorDedup.allowed) {
+          continue;
+        }
+      }
 
       enqueueMirroredPromoMessage({
         sourceType: opts.sourceType,
