@@ -770,15 +770,11 @@ async function startServer() {
   );
 
   setWhatsappFatalExitHandler((reason) => {
-    console.error(
-      `[${formatBrasiliaTimestamp()}] [Server:Watchdog] Encerrando processo com exit(1) para reinício automático no Render. Motivo: ${reason}`,
+    console.warn(
+      `[${formatBrasiliaTimestamp()}] [Server:Watchdog] Reconexão do WhatsApp pausada por proteção anti-loop/OOM (servidor HTTP mantido online sem exit(1)). Motivo: ${reason}`,
     );
-    gracefulShutdownWhatsappDirect();
     flushStateSync();
     flushCustomerWatchesSync();
-    setTimeout(() => {
-      process.exit(1);
-    }, 250);
   });
 
   void autoRestoreWhatsappDirectSession()

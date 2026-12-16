@@ -85,6 +85,7 @@ import {
   getWhatsappDirectStatus,
   importWhatsappDirectSessionBundle,
   isWhatsappDirectConnected,
+  isWhatsappDirectReconnecting,
   listWhatsappDirectChannels,
   listWhatsappDirectGroups,
   pollWhatsappDirectChannels,
@@ -439,9 +440,10 @@ export function registerBotWhatsappAdminRoutes(
         return;
       }
 
-      let realGroups = getCachedWhatsappDirectGroups();
-      if (realGroups.length === 0 && isWhatsappDirectConnected()) {
-        realGroups = await listWhatsappDirectGroups({forceRefresh: true}).catch(() => []);
+      // Never block HTTP config save waiting on live Baileys socket/group queries (prevents Render HTTP 502)
+      const realGroups = getCachedWhatsappDirectGroups();
+      if (realGroups.length === 0 && isWhatsappDirectConnected() && !isWhatsappDirectReconnecting()) {
+        void listWhatsappDirectGroups({forceRefresh: false}).catch(() => {});
       }
 
       if (realGroups.length > 0) {
@@ -2173,7 +2175,13 @@ export function registerBotWhatsappAdminRoutes(
     try {
       const autoHeal = req.body?.autoHeal !== false;
       const source = req.body?.source === 'manual' ? 'manual' : 'periodic';
-      await runWhatsappDirectHealthCheck({autoHeal, source});
+      // Non-blocking ceiling: never let health-check hang admin HTTP calls (prevents 502)
+      if (!isWhatsappDirectReconnecting()) {
+        await Promise.race([
+          runWhatsappDirectHealthCheck({autoHeal, source}),
+          new Promise<void>((resolve) => setTimeout(resolve, 4_000)),
+        ]);
+      }
       const state = getState();
       res.json({
         ...getWhatsappDirectStatus(),
@@ -2200,10 +2208,19 @@ export function registerBotWhatsappAdminRoutes(
       const pairingPhone =
         typeof req.body?.pairingPhone === 'string' ? req.body.pairingPhone.trim() : '';
       const forceFresh = Boolean(req.body?.forceFresh);
-      const status = await startWhatsappDirectConnection({
-        pairingPhone: pairingPhone || undefined,
-        forceFresh,
-      });
+      if (!forceFresh && isWhatsappDirectReconnecting()) {
+        res.json(getWhatsappDirectStatus());
+        return;
+      }
+      const status = await Promise.race([
+        startWhatsappDirectConnection({
+          pairingPhone: pairingPhone || undefined,
+          forceFresh,
+        }),
+        new Promise<ReturnType<typeof getWhatsappDirectStatus>>((resolve) =>
+          setTimeout(() => resolve(getWhatsappDirectStatus()), 12_000),
+        ),
+      ]);
       res.json(status);
     } catch (err) {
       res.status(500).json({

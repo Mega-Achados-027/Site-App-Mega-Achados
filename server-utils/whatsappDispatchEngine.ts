@@ -60,7 +60,9 @@ import {
   formatBrasiliaTimestamp,
   getWhatsappDirectStatus,
   getWhatsappGroupSubjectFromCache,
+  isSignalOrSenderKeyError,
   isWhatsappDirectConnected,
+  isWhatsappDirectReconnecting,
   recoverWhatsappDirectAfterSocketError,
   runWhatsappDirectHealthCheck,
   sendWhatsappDirectToGroup,
@@ -122,6 +124,7 @@ interface SingleDispatchOutcome {
   whatsappErrorCode?: number | null;
   telegramSent: boolean;
   discardImmediately?: boolean;
+  isCryptoGroupError?: boolean;
 }
 
 const WHATSAPP_QUEUE_MIN_DELAY_SEC = 30;
@@ -530,6 +533,7 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
             ? 'WhatsApp conectado via QR Code — selecione o Grupo no painel acima para envio automático'
             : 'Pronto na fila do grupo (conecte o WhatsApp via QR Code ou Webhook para envio automático)';
 
+    let waIsCryptoGroupError = false;
     if (!isUnshortenedMlDeal && hasDirectQrReady) {
       try {
         const directRes = await raceWithSendTimeout(
@@ -549,20 +553,25 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         } else {
           waErrorMsg = directRes.detail || 'Falha desconhecida no envio direto do WhatsApp.';
           waErrorCode = directRes.errorCode ?? null;
+          waIsCryptoGroupError =
+            Boolean(directRes.isCryptoGroupError) || isSignalOrSenderKeyError(waErrorMsg);
           lastAttemptDetail = waErrorMsg;
           console.error(
-            `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Falha no envio WhatsApp (tentativa ${attemptNumber}/${MAX_CONSECUTIVE_ITEM_FAILURES}) para "${effectiveDeal.productName}": ${waErrorMsg}`,
+            `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Falha no envio WhatsApp (tentativa ${attemptNumber}/${MAX_CONSECUTIVE_ITEM_FAILURES}, cryptoSignal=${waIsCryptoGroupError}) para "${effectiveDeal.productName}": ${waErrorMsg}`,
           );
         }
       } catch (waErr) {
         waErrorMsg = waErr instanceof Error ? waErr.message : String(waErr || 'Timeout 25s no envio WhatsApp');
+        waIsCryptoGroupError = isSignalOrSenderKeyError(waErrorMsg);
         lastAttemptDetail = waErrorMsg;
         console.error(
-          `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Erro/Timeout no envio WhatsApp (tentativa ${attemptNumber}/${MAX_CONSECUTIVE_ITEM_FAILURES}) para "${effectiveDeal.productName}": ${waErrorMsg}`,
+          `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Erro/Timeout no envio WhatsApp (tentativa ${attemptNumber}/${MAX_CONSECUTIVE_ITEM_FAILURES}, cryptoSignal=${waIsCryptoGroupError}) para "${effectiveDeal.productName}": ${waErrorMsg}`,
         );
-        recoverWhatsappDirectAfterSocketError(`deal-send-timeout:${waErrorMsg.slice(0, 60)}`, {
-          force: true,
-        });
+        if (!waIsCryptoGroupError) {
+          recoverWhatsappDirectAfterSocketError(`deal-send-timeout:${waErrorMsg.slice(0, 60)}`, {
+            force: true,
+          });
+        }
       }
     }
 
@@ -699,8 +708,13 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       whatsappError: waErrorMsg || undefined,
       whatsappErrorCode: waErrorCode,
       telegramSent,
+      isCryptoGroupError: waIsCryptoGroupError,
       discardImmediately:
-        isUnshortenedMlDeal || waErrorCode === 401 || waErrorCode === 403 || waErrorCode === 404,
+        isUnshortenedMlDeal ||
+        waIsCryptoGroupError ||
+        waErrorCode === 401 ||
+        waErrorCode === 403 ||
+        waErrorCode === 404,
     };
   }
 
@@ -920,7 +934,10 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
           console.error(
             `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Exceção/timeout ao processar "${itemTitle}" (tentativa ${attemptNumber}/${MAX_CONSECUTIVE_ITEM_FAILURES}): ${thrownErrorMsg}`,
           );
-          if (/timeout|tempo esgotado|connection closed|408|428|515/i.test(thrownErrorMsg)) {
+          if (
+            !isSignalOrSenderKeyError(thrownErrorMsg) &&
+            /timeout|tempo esgotado|connection closed|408|428|515/i.test(thrownErrorMsg)
+          ) {
             recoverWhatsappDirectAfterSocketError(
               `queue-item-timeout:${thrownErrorMsg.slice(0, 60)}`,
               {force: true},
@@ -962,8 +979,14 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         } else {
           const failureReason =
             thrownErrorMsg || itemOutcome?.whatsappError || 'Falha no envio do WhatsApp sem confirmação.';
+          const isCryptoGroupError =
+            Boolean(itemOutcome?.isCryptoGroupError) || isSignalOrSenderKeyError(failureReason);
           const nextFailures = item.consecutiveFailures + 1;
-          consecutiveWhatsappQueueFailures += 1;
+
+          // Signal/sender-key errors are isolated to that item/group — never poison socket failure counters!
+          if (!isCryptoGroupError) {
+            consecutiveWhatsappQueueFailures += 1;
+          }
 
           // If Telegram succeeded on attempt 1 while WhatsApp failed, remember it so retry #2 never duplicates Telegram!
           if (tgSucceeded) {
@@ -971,19 +994,24 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
           }
 
           console.error(
-            `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Falha no WhatsApp para "${itemTitle}" (tentativa ${nextFailures}/${MAX_CONSECUTIVE_ITEM_FAILURES}, falhas seguidas na fila=${consecutiveWhatsappQueueFailures}, telegramOk=${tgSucceeded}): ${failureReason}`,
+            `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Falha no WhatsApp para "${itemTitle}" (tentativa ${nextFailures}/${MAX_CONSECUTIVE_ITEM_FAILURES}, falhas seguidas na fila=${consecutiveWhatsappQueueFailures}, cryptoSignal=${isCryptoGroupError}, telegramOk=${tgSucceeded}): ${failureReason}`,
           );
 
           const shouldDiscard =
+            isCryptoGroupError ||
             Boolean(itemOutcome?.discardImmediately) ||
             nextFailures >= MAX_CONSECUTIVE_ITEM_FAILURES;
 
           if (shouldDiscard) {
             console.warn(
-              `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Oferta "${itemTitle}" falhou ${nextFailures} vez(es) e foi descartada da fila para não travar as próximas (motivo: ${failureReason}).`,
+              `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Oferta "${itemTitle}" marcada com erro e removida da fila para avançar imediatamente ao próximo item (motivo: ${failureReason}).`,
             );
             if (item.kind === 'deal') {
               whatsappDealAutoRetryCount.set(item.deal.id, MAX_CONSECUTIVE_ITEM_FAILURES);
+            }
+            // Refresh queuePendingSinceMs so remaining items aren't falsely flagged as stalled
+            if (whatsappGroupQueue.length > 0) {
+              queuePendingSinceMs = Date.now();
             }
           } else {
             // Re-enqueue once at the tail so the next item isn't blocked and this item gets 1 clean retry
@@ -999,10 +1027,15 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
             }
           }
 
-          if (itemOutcome?.whatsappErrorCode !== 401 && consecutiveWhatsappQueueFailures >= 2) {
+          if (
+            !isCryptoGroupError &&
+            itemOutcome?.whatsappErrorCode !== 401 &&
+            consecutiveWhatsappQueueFailures >= 2 &&
+            !isWhatsappDirectReconnecting()
+          ) {
             consecutiveWhatsappQueueFailures = 0;
             console.warn(
-              `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] 2+ falhas seguidas no WhatsApp — acionando verificação de saúde e reconexão automática do socket.`,
+              `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] 2+ falhas seguidas no WhatsApp — acionando verificação de saúde do socket.`,
             );
             await runWhatsappDirectHealthCheck({autoHeal: true, source: 'watchdog'});
           }
@@ -1053,10 +1086,45 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     }
   }
 
+  function discardStuckHeadQueueItem(reason: string): WhatsappQueuedGroupItem | null {
+    const stuck = whatsappGroupQueue.shift();
+    if (!stuck) return null;
+    whatsappGroupQueueIds.delete(stuck.queueKey);
+    const stuckTitle = stuck.kind === 'deal' ? stuck.deal.productName : stuck.title;
+    console.warn(
+      `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Descartando item travado no topo da fila ("${stuckTitle}"): ${reason}`,
+    );
+    if (stuck.kind === 'deal') {
+      whatsappDealAutoRetryCount.set(stuck.deal.id, MAX_CONSECUTIVE_ITEM_FAILURES);
+      const state = getState();
+      const existingLog = Array.isArray(state.groupForwardLog) ? state.groupForwardLog : [];
+      const logIdx = existingLog.findIndex(
+        (e) => e.id === stuck.entryId || e.dealId === stuck.deal.id,
+      );
+      if (logIdx !== -1) {
+        const nextLog = [...existingLog];
+        nextLog[logIdx] = {
+          ...nextLog[logIdx],
+          lastAttemptDetail: `${reason} (item removido da fila para destravar próximos envios)`,
+        };
+        state.groupForwardLog = nextLog;
+        saveState(state);
+        broadcast('groupForwardLog:synced', state.groupForwardLog);
+      }
+    } else {
+      updateWhatsappMirrorLogEntry(stuck.mirrorEntryId, {
+        status: stuck.telegramAlreadySent ? 'sent' : 'failed',
+        detail: `${reason} (item removido da fila para destravar próximos envios)`,
+      });
+    }
+    return stuck;
+  }
+
   /**
    * 2-minute Watchdog: verifies if the queue has pending items for >5 minutes without any
-   * successful WhatsApp send, or if the WhatsApp socket is unresponsive/zombie.
-   * Forces clean socket teardown + automatic reconnect + queue unlock without restarting the server.
+   * successful WhatsApp send, or if an item is hung >60s, or if the socket is genuinely unresponsive.
+   * Unlocks and discards the stuck item FIRST; only triggers non-blocking socket recovery if the
+   * WebSocket is actually disconnected/unhealthy (never tears down a healthy open WebSocket!).
    */
   async function runWhatsappQueueStallWatchdog(): Promise<void> {
     if (isQueueWatchdogRunning) return;
@@ -1096,12 +1164,16 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
 
       const health = await runWhatsappDirectHealthCheck({autoHeal: true, source: 'watchdog'});
       const socketUnresponsive =
-        canAutoHealWhatsappDirect() && (!health.healthy || Boolean(health.isZombieSuspected));
+        canAutoHealWhatsappDirect() &&
+        (!isWhatsappDirectConnected() || !health.healthy || Boolean(health.isZombieSuspected));
 
-      if (queueStalledOver5Min || itemHungOver60s || (pendingCount > 0 && socketUnresponsive)) {
+      if (queueStalledOver5Min || itemHungOver60s) {
         const stalledMin = Math.round(pendingDurationMs / 60_000);
+        const reason = queueStalledOver5Min
+          ? `watchdog-queue-stalled-${stalledMin}min`
+          : 'watchdog-item-hung-60s';
         console.warn(
-          `[${formatBrasiliaTimestamp()}] [Watchdog 2min] Travamento/queda silenciosa detectada (pendentes=${pendingCount}, aguardando=${stalledMin}min, itemPreso=${itemHungOver60s}, socketHealthy=${health.healthy}, zombie=${Boolean(health.isZombieSuspected)}). Encerrando socket atual, reconectando WhatsApp e destravando fila.`,
+          `[${formatBrasiliaTimestamp()}] [Watchdog 2min] Fila travada (${reason}, pendentes=${pendingCount}, itemPreso=${itemHungOver60s}, socketHealthy=${health.healthy}, zombie=${Boolean(health.isZombieSuspected)}). Destravando worker e descartando item preso.`,
         );
 
         activeQueueWorkerToken += 1;
@@ -1110,6 +1182,9 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         whatsappQueueWorkerStartedAtMs = 0;
         whatsappQueueItemStartedAtMs = 0;
         consecutiveWhatsappQueueFailures = 0;
+
+        discardStuckHeadQueueItem(`Watchdog detectou travamento (${reason})`);
+
         whatsappQueueStatus = {
           ...whatsappQueueStatus,
           isProcessing: false,
@@ -1120,19 +1195,24 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         };
         broadcastWhatsappQueueStatus();
 
-        await forceReconnectWhatsappDirect(
-          queueStalledOver5Min
-            ? `watchdog-queue-stalled-${stalledMin}min`
-            : itemHungOver60s
-              ? 'watchdog-item-hung-60s'
-              : 'watchdog-socket-unresponsive',
-        );
+        // ONLY trigger non-blocking reconnect if the socket is ACTUALLY disconnected or unhealthy!
+        if (socketUnresponsive && !isWhatsappDirectReconnecting()) {
+          recoverWhatsappDirectAfterSocketError(reason, {force: true});
+        } else {
+          console.log(
+            `[${formatBrasiliaTimestamp()}] [Watchdog 2min] Socket WhatsApp está saudável/conectado — mantendo conexão ativa sem reconexão forçada.`,
+          );
+        }
 
-        // Reset stall baseline after recovery so it doesn't loop immediately on next tick
+        queuePendingSinceMs = whatsappGroupQueue.length > 0 ? Date.now() : 0;
         if (whatsappGroupQueue.length > 0) {
-          queuePendingSinceMs = Date.now();
           void runWhatsappGroupQueueWorker();
         }
+      } else if (pendingCount > 0 && socketUnresponsive && !isWhatsappDirectReconnecting()) {
+        console.warn(
+          `[${formatBrasiliaTimestamp()}] [Watchdog 2min] Socket WhatsApp indisponível com ${pendingCount} item(ns) pendente(s) — acionando reconexão não-bloqueante.`,
+        );
+        recoverWhatsappDirectAfterSocketError('watchdog-socket-unresponsive', {force: true});
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1155,8 +1235,8 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
 
   /**
    * Manual admin action ("Reiniciar Fila / Reconectar WhatsApp"):
-   * Force-releases any stuck queue locks, terminates and reconnects the WhatsApp socket,
-   * re-queues eligible pending deals, and restarts the worker immediately.
+   * Force-releases any stuck queue locks immediately and kicks off socket reconnection
+   * asynchronously in the background so the HTTP admin request NEVER blocks or times out (no 502).
    */
   async function restartQueueAndReconnectWhatsapp(): Promise<{
     ok: boolean;
@@ -1181,7 +1261,7 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     lastWhatsappQueueDispatchMs = 0;
     queuePendingSinceMs = whatsappGroupQueue.length > 0 ? Date.now() : 0;
 
-    // Reset per-item retry counters so queued items get a fresh shot on the new socket
+    // Reset per-item retry counters so queued items get a fresh shot
     for (let i = 0; i < whatsappGroupQueue.length; i++) {
       whatsappGroupQueue[i] = {
         ...whatsappGroupQueue[i],
@@ -1200,19 +1280,25 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     };
     broadcastWhatsappQueueStatus();
 
-    const waStatus = await forceReconnectWhatsappDirect('manual-admin-restart-queue');
     const requeuedCount = requeuePendingGroupDealsOnReady({forceResetRetries: true});
 
-    if (whatsappGroupQueue.length > 0) {
+    // Fire reconnect in background so admin HTTP endpoint responds immediately without 502!
+    if (!isWhatsappDirectReconnecting()) {
+      void forceReconnectWhatsappDirect('manual-admin-restart-queue')
+        .then(() => {
+          if (whatsappGroupQueue.length > 0 && !isWhatsappQueueWorkerRunning) {
+            queuePendingSinceMs = Date.now();
+            void runWhatsappGroupQueueWorker();
+          }
+        })
+        .catch(() => {});
+    } else if (whatsappGroupQueue.length > 0 && !isWhatsappQueueWorkerRunning) {
       queuePendingSinceMs = Date.now();
       void runWhatsappGroupQueueWorker();
     }
 
-    const detail = waStatus.connected
-      ? `WhatsApp reconectado e fila destravada com sucesso (${whatsappGroupQueue.length} item(ns) na fila${requeuedCount > 0 ? `, +${requeuedCount} reenfileirado(s)` : ''}).`
-      : waStatus.lastError
-        ? `Fila destravada, porém WhatsApp está ${waStatus.status}: ${waStatus.lastError}`
-        : `Fila destravada e reconexão do WhatsApp iniciada (status: ${waStatus.status}, ${whatsappGroupQueue.length} item(ns) na fila).`;
+    const waStatus = getWhatsappDirectStatus();
+    const detail = `Fila destravada e reconexão do WhatsApp iniciada em segundo plano (${whatsappGroupQueue.length} item(ns) na fila${requeuedCount > 0 ? `, +${requeuedCount} reenfileirado(s)` : ''}).`;
 
     return {
       ok: true,
@@ -1234,20 +1320,24 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       now - whatsappQueueItemStartedAtMs > 70_000
     ) {
       console.warn(
-        `[${formatBrasiliaTimestamp()}] [Scheduler Watchdog] Worker da fila travado em um item há >70s — invalidando lock e forçando recuperação da conexão WhatsApp.`,
+        `[${formatBrasiliaTimestamp()}] [Scheduler Watchdog] Worker da fila travado em um item há >70s — liberando lock e descartando item travado.`,
       );
       activeQueueWorkerToken += 1;
       isWhatsappQueueWorkerRunning = false;
       isSendingCurrentItem = false;
       whatsappQueueWorkerStartedAtMs = 0;
       whatsappQueueItemStartedAtMs = 0;
+      discardStuckHeadQueueItem('Timeout >70s no processamento do item');
       whatsappQueueStatus = {
         ...whatsappQueueStatus,
         isProcessing: false,
         currentDealTitle: null,
+        pendingCount: whatsappGroupQueue.length,
       };
       broadcastWhatsappQueueStatus();
-      recoverWhatsappDirectAfterSocketError('scheduler-queue-stall', {force: true});
+      if (!isWhatsappDirectConnected() && !isWhatsappDirectReconnecting()) {
+        recoverWhatsappDirectAfterSocketError('scheduler-queue-stall', {force: true});
+      }
     }
     if (whatsappGroupQueue.length > 0 && !isWhatsappQueueWorkerRunning) {
       void runWhatsappGroupQueueWorker();
@@ -1812,6 +1902,7 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     let waSentOk = false;
     let waDetail = '';
     let waErrorCode: number | null = null;
+    let waIsCryptoGroupError = false;
 
     if (canAutoHealWhatsappDirect() && groupJid) {
       try {
@@ -1830,20 +1921,26 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
             ? `Enviado com imagem para "${groupName}"`
             : `Enviado para "${groupName}"`
           : directRes.detail;
+        waIsCryptoGroupError =
+          !directRes.ok &&
+          (Boolean(directRes.isCryptoGroupError) || isSignalOrSenderKeyError(waDetail));
         if (!directRes.ok) {
           console.error(
-            `[${formatBrasiliaTimestamp()}] [Mirror Queue] Falha no envio WhatsApp (tentativa ${attemptNumber}/${MAX_CONSECUTIVE_ITEM_FAILURES}, msg=${opts.sourceMessageId}): ${waDetail}`,
+            `[${formatBrasiliaTimestamp()}] [Mirror Queue] Falha no envio WhatsApp (tentativa ${attemptNumber}/${MAX_CONSECUTIVE_ITEM_FAILURES}, cryptoSignal=${waIsCryptoGroupError}, msg=${opts.sourceMessageId}): ${waDetail}`,
           );
         }
       } catch (waErr) {
         waDetail =
           waErr instanceof Error ? waErr.message : String(waErr || 'Timeout 25s no envio WhatsApp');
+        waIsCryptoGroupError = isSignalOrSenderKeyError(waDetail);
         console.error(
-          `[${formatBrasiliaTimestamp()}] [Mirror Queue] Erro/Timeout no envio WhatsApp (tentativa ${attemptNumber}/${MAX_CONSECUTIVE_ITEM_FAILURES}, msg=${opts.sourceMessageId}): ${waDetail}`,
+          `[${formatBrasiliaTimestamp()}] [Mirror Queue] Erro/Timeout no envio WhatsApp (tentativa ${attemptNumber}/${MAX_CONSECUTIVE_ITEM_FAILURES}, cryptoSignal=${waIsCryptoGroupError}, msg=${opts.sourceMessageId}): ${waDetail}`,
         );
-        recoverWhatsappDirectAfterSocketError(`mirror-send-timeout:${waDetail.slice(0, 60)}`, {
-          force: true,
-        });
+        if (!waIsCryptoGroupError) {
+          recoverWhatsappDirectAfterSocketError(`mirror-send-timeout:${waDetail.slice(0, 60)}`, {
+            force: true,
+          });
+        }
       }
     } else if (parsedWebhook) {
       try {
@@ -1902,7 +1999,12 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         status: 'sent',
         detail: combinedDetail,
       });
-    } else if (attemptNumber >= MAX_CONSECUTIVE_ITEM_FAILURES || waErrorCode === 401 || waErrorCode === 403) {
+    } else if (
+      waIsCryptoGroupError ||
+      attemptNumber >= MAX_CONSECUTIVE_ITEM_FAILURES ||
+      waErrorCode === 401 ||
+      waErrorCode === 403
+    ) {
       updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
         status: telegramSent ? 'sent' : 'failed',
         detail: combinedDetail,
@@ -1920,7 +2022,9 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       whatsappError: waSentOk ? undefined : waDetail || 'Falha no envio do WhatsApp',
       whatsappErrorCode: waErrorCode,
       telegramSent,
-      discardImmediately: waErrorCode === 401 || waErrorCode === 403 || waErrorCode === 404,
+      isCryptoGroupError: waIsCryptoGroupError,
+      discardImmediately:
+        waIsCryptoGroupError || waErrorCode === 401 || waErrorCode === 403 || waErrorCode === 404,
     };
   }
 
