@@ -135,6 +135,7 @@ interface ParsedLiveFlight {
   stops: number;
   stopAirports: string[];
   priceBrl: number;
+  kiwiDeepLink?: string;
 }
 
 type FlightProviderSource = 'google_html' | 'google_rpc' | 'google_proxy' | 'kiwi_fallback';
@@ -930,12 +931,6 @@ async function fetchGoogleFlightsViaRpc(
         'https://www.google.com/_/FlightsFrontendUi/data/travel.frontend.flights.FlightsFrontendService/GetShoppingResults?hl=pt-BR&gl=BR&curr=BRL',
       body: `f.req=${encodeURIComponent(JSON.stringify([null, JSON.stringify([null, searchSpec])]))}`,
     },
-    {
-      label: 'batchexecute',
-      targetUrl:
-        'https://www.google.com/_/FlightsFrontendUi/data/batchexecute?rpcids=w2057e&hl=pt-BR&gl=BR&curr=BRL',
-      body: `f.req=${encodeURIComponent(JSON.stringify([[['w2057e', JSON.stringify([null, searchSpec]), null, 'generic']]]))}`,
-    },
   ];
 
   for (const candidate of rpcCandidates) {
@@ -1086,13 +1081,30 @@ interface KiwiSectorSegment {
   };
 }
 
+interface KiwiBookingOptionEdge {
+  node?: {
+    bookingUrl?: string;
+  };
+}
+
 interface KiwiItineraryNode {
   id?: string;
   price?: {amount?: string | number};
   duration?: number;
+  bookingOptions?: {
+    edges?: KiwiBookingOptionEdge[];
+  };
   outbound?: {duration?: number; sectorSegments?: KiwiSectorSegment[]};
   inbound?: {duration?: number; sectorSegments?: KiwiSectorSegment[]};
   sector?: {duration?: number; sectorSegments?: KiwiSectorSegment[]};
+}
+
+function normalizeKiwiBookingUrl(rawBookingUrl?: string): string | undefined {
+  const trimmed = String(rawBookingUrl || '').trim();
+  if (!trimmed) return undefined;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith('/')) return `https://www.kiwi.com${trimmed}`;
+  return undefined;
 }
 
 // Layer 3: Alternative Provider Fallback (Kiwi / Skypicker Public GraphQL, BRL)
@@ -1118,6 +1130,13 @@ async function fetchFlightsViaKiwiFallback(
                 id
                 price { amount }
                 duration
+                bookingOptions {
+                  edges {
+                    node {
+                      bookingUrl
+                    }
+                  }
+                }
                 outbound {
                   duration
                   sectorSegments {
@@ -1156,6 +1175,13 @@ async function fetchFlightsViaKiwiFallback(
                 id
                 price { amount }
                 duration
+                bookingOptions {
+                  edges {
+                    node {
+                      bookingUrl
+                    }
+                  }
+                }
                 sector {
                   duration
                   sectorSegments {
@@ -1303,6 +1329,9 @@ async function fetchFlightsViaKiwiFallback(
         .slice(0, -1)
         .map((s) => String(s.destination?.station?.code || '').trim().toUpperCase())
         .filter(Boolean);
+      const kiwiDeepLink = normalizeKiwiBookingUrl(
+        item.bookingOptions?.edges?.[0]?.node?.bookingUrl,
+      );
 
       const dedupeKey = `${carrierCode}|${flightNumber}|${departureTime}|${arrivalTime}|${priceBrl}`;
       if (seenKeys.has(dedupeKey)) continue;
@@ -1319,6 +1348,7 @@ async function fetchFlightsViaKiwiFallback(
         stops,
         stopAirports,
         priceBrl,
+        kiwiDeepLink,
       });
     }
 
@@ -1357,29 +1387,26 @@ async function runFlightFallbackCascade(
   cached: FlightCacheEntry | undefined,
   triggerReason: string,
   primaryError: FlightProviderError | null,
-  skipGoogleRpc = false,
+  inFlightKiwiPromise?: Promise<LiveFlightsCachePayload | null>,
 ): Promise<LiveFlightsCachePayload> {
   const hasUsableCache = Boolean(cached && cached.data.flights.length > 0);
+  const hasProxy = Boolean((process.env.FLIGHTS_PROXY_URL || '').trim());
 
-  // Layer 1: Direct Google Flights RPC (batchexecute / GetShoppingResults)
-  if (!skipGoogleRpc) {
-    const rpcPayload = await fetchGoogleFlightsViaRpc(opts, false);
-    if (rpcPayload && rpcPayload.flights.length > 0) {
-      resetGoogleFlightsCooldown();
-      saveFlightPayloadToCache(cacheKey, rpcPayload);
-      return rpcPayload;
+  // Ensure Kiwi GraphQL is already in flight while optional proxy runs (if configured)
+  const kiwiPromise = inFlightKiwiPromise || fetchFlightsViaKiwiFallback(opts);
+
+  // Layer 2: Optional Cloudflare Worker IP Relay (FLIGHTS_PROXY_URL)
+  if (hasProxy) {
+    const proxyPayload = await fetchGoogleFlightsViaProxy(opts);
+    if (proxyPayload && proxyPayload.flights.length > 0) {
+      kiwiPromise.catch(() => null);
+      saveFlightPayloadToCache(cacheKey, proxyPayload);
+      return proxyPayload;
     }
   }
 
-  // Layer 2: Optional Cloudflare Worker IP Relay (FLIGHTS_PROXY_URL)
-  const proxyPayload = await fetchGoogleFlightsViaProxy(opts);
-  if (proxyPayload && proxyPayload.flights.length > 0) {
-    saveFlightPayloadToCache(cacheKey, proxyPayload);
-    return proxyPayload;
-  }
-
-  // Layer 3: Alternative Provider Fallback (Kiwi / Skypicker Public GraphQL)
-  const kiwiPayload = await fetchFlightsViaKiwiFallback(opts);
+  // Layer 3: Alternative Provider Fallback (Kiwi / Skypicker Public GraphQL) — already running in parallel!
+  const kiwiPayload = await kiwiPromise;
   if (kiwiPayload && kiwiPayload.flights.length > 0) {
     saveFlightPayloadToCache(cacheKey, kiwiPayload);
     return kiwiPayload;
@@ -1434,10 +1461,10 @@ async function fetchLiveGoogleFlights(opts: FlightSearchLegOpts): Promise<LiveFl
   }
 
   // Anti-block circuit breaker active for direct Render->Google HTML:
-  // Skip direct Google HTML hit, immediately run Layer 2 (FLIGHTS_PROXY_URL) -> Layer 3 (Kiwi) -> Layer 4 (Stale Cache)
+  // Bypass direct Google HTML and immediately resolve Proxy (if set) / Kiwi GraphQL / Stale Cache
   if (cooldown.active) {
     console.warn(
-      `[Flights Cooldown] Active (${cooldown.remainingSec}s left, reason=${cooldown.reason}) — bypassing direct Google HTML and running fallback cascade for ${opts.originIata}->${opts.destIata}`,
+      `[Flights Cooldown] Active (${cooldown.remainingSec}s left, reason=${cooldown.reason}) — bypassing direct Google HTML and running Kiwi/Proxy cascade for ${opts.originIata}->${opts.destIata}`,
     );
     const waitLabel = formatCooldownRemainingPtBr(cooldown.remainingSec);
     const cooldownErr = new FlightProviderError({
@@ -1455,55 +1482,48 @@ async function fetchLiveGoogleFlights(opts: FlightSearchLegOpts): Promise<LiveFl
       cached,
       cooldown.reason || 'GOOGLE_BOT_CHALLENGE',
       cooldownErr,
-      true,
     );
   }
 
+  // Launch Kiwi GraphQL in parallel with the single direct Google HTML attempt:
+  // if Google succeeds, use Google; if Google blocks/fails/empty, deliver Kiwi immediately with zero extra delay.
+  const parallelKiwiPromise = fetchFlightsViaKiwiFallback(opts).catch(() => null);
+
   const primaryUrl = buildGoogleFlightsTfsUrl(opts);
-  const minimalFallbackUrl = buildGoogleFlightsTfsUrl({...opts, minimalQuery: true});
-  let retryWithoutExtraFilters = false;
+  const headers: Record<string, string> = {
+    'User-Agent': GOOGLE_FLIGHTS_USER_AGENTS[0],
+    'Accept-Language': 'pt-BR,pt;q=0.9',
+  };
+
   let lastError: FlightProviderError | null = null;
-  let extractedData: unknown[] | null = null;
   let sawEmptyZeroFlightsHtml = false;
 
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const useMinimal = attempt > 0 && retryWithoutExtraFilters;
-    const searchUrl = useMinimal ? minimalFallbackUrl : primaryUrl;
-    const ua = GOOGLE_FLIGHTS_USER_AGENTS[attempt % GOOGLE_FLIGHTS_USER_AGENTS.length];
-    const headers: Record<string, string> = {
-      'User-Agent': ua,
-      'Accept-Language': 'pt-BR,pt;q=0.9',
-    };
-    if (attempt > 0) {
-      await new Promise((resolve) => setTimeout(resolve, useMinimal ? 850 : 650));
-    }
+  let resp: Response | null = null;
+  try {
+    resp = await fetch(primaryUrl, {
+      headers,
+      signal: AbortSignal.timeout(8_000),
+    });
+  } catch (netErr) {
+    const errMsg = netErr instanceof Error ? netErr.message : String(netErr);
+    console.error(
+      `[Flights GoogleVoos] Network/Timeout route=${opts.originIata}->${opts.destIata} dates=${opts.departureDate}/${opts.returnDate || 'OW'}: ${errMsg}`,
+    );
+    lastError = new FlightProviderError({
+      httpStatus: 504,
+      code: 'UPSTREAM_TIMEOUT',
+      message: `Tempo esgotado ou erro de rede ao consultar o Google Voos (${errMsg}). Tente novamente.`,
+      detail: errMsg,
+    });
+  }
 
-    let resp: Response;
-    try {
-      resp = await fetch(searchUrl, {
-        headers,
-        signal: AbortSignal.timeout(14_000),
-      });
-    } catch (netErr) {
-      const errMsg = netErr instanceof Error ? netErr.message : String(netErr);
-      console.error(
-        `[Flights GoogleVoos] Network/Timeout attempt=${attempt + 1} route=${opts.originIata}->${opts.destIata} dates=${opts.departureDate}/${opts.returnDate || 'OW'}: ${errMsg}`,
-      );
-      lastError = new FlightProviderError({
-        httpStatus: 504,
-        code: 'UPSTREAM_TIMEOUT',
-        message: `Tempo esgotado ou erro de rede ao consultar o Google Voos (${errMsg}). Tente novamente.`,
-        detail: errMsg,
-      });
-      continue;
-    }
-
+  if (resp) {
     const html = await resp.text();
     const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
     const pageTitle = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : '(sem título)';
 
     console.log(
-      `[Flights GoogleVoos] Attempt=${attempt + 1}${useMinimal ? ' (minimal-retry)' : ''} HTTP=${resp.status} route=${opts.originIata}->${opts.destIata} dep=${opts.departureDate} ret=${opts.returnDate || 'OW'} pax=${opts.passengers} cabin=${opts.cabinClass} bytes=${html.length} title="${pageTitle}" finalUrl="${resp.url.slice(0, 110)}"`,
+      `[Flights GoogleVoos] HTTP=${resp.status} route=${opts.originIata}->${opts.destIata} dep=${opts.departureDate} ret=${opts.returnDate || 'OW'} pax=${opts.passengers} cabin=${opts.cabinClass} bytes=${html.length} title="${pageTitle}" finalUrl="${resp.url.slice(0, 110)}"`,
     );
 
     if (!resp.ok) {
@@ -1522,190 +1542,155 @@ async function fetchLiveGoogleFlights(opts: FlightSearchLegOpts): Promise<LiveFl
           : `O provedor Google Voos retornou HTTP ${resp.status} ao consultar ${opts.originIata} → ${opts.destIata}.`,
         detail: bodyPreview,
       });
-      if (isBlockedHttp) break;
-      continue;
-    }
+    } else {
+      const isBotChallenge =
+        /\/sgsync\b/i.test(resp.url) ||
+        /<title>\s*Verifying\.\.\.\s*<\/title>/i.test(html) ||
+        /Verifying your request|Please wait while we verify your session/i.test(html) ||
+        (html.length < 150_000 && /SG_SS/i.test(html) && !html.includes('AF_initDataCallback'));
 
-    const isBotChallenge =
-      /\/sgsync\b/i.test(resp.url) ||
-      /<title>\s*Verifying\.\.\.\s*<\/title>/i.test(html) ||
-      /Verifying your request|Please wait while we verify your session/i.test(html) ||
-      (html.length < 150_000 && /SG_SS/i.test(html) && !html.includes('AF_initDataCallback'));
+      const isConsentWall =
+        !isBotChallenge &&
+        (/consent\.google\./i.test(resp.url) ||
+          (/Before you continue to Google|Antes de continuar no Google/i.test(html) &&
+            !html.includes('AF_initDataCallback')));
 
-    if (isBotChallenge) {
-      console.warn(
-        `[Flights GoogleVoos] Bot verification challenge detected on attempt=${attempt + 1} (bytes=${html.length}, title="${pageTitle}", url="${resp.url.slice(0, 90)}")`,
-      );
-      const tripped = tripGoogleFlightsCooldown('GOOGLE_BOT_CHALLENGE');
-      lastError = new FlightProviderError({
-        httpStatus: 503,
-        code: 'GOOGLE_BOT_CHALLENGE',
-        isAvailabilityNotice: true,
-        cooldownUntil: tripped.cooldownUntilIso,
-        retryAfterSec: tripped.remainingSec,
-        message: `O Google Voos limitou novas consultas temporariamente para o servidor. Aguarde ${formatCooldownRemainingPtBr(tripped.remainingSec)} antes de tentar novamente.`,
-        detail: `title="${pageTitle}", bytes=${html.length}`,
-      });
-      break;
-    }
-
-    const isConsentWall =
-      /consent\.google\./i.test(resp.url) ||
-      (/Before you continue to Google|Antes de continuar no Google/i.test(html) &&
-        !html.includes('AF_initDataCallback'));
-
-    if (isConsentWall) {
-      console.warn(
-        `[Flights GoogleVoos] Consent wall detected on attempt=${attempt + 1} (url=${resp.url.slice(0, 100)})`,
-      );
-      const tripped = tripGoogleFlightsCooldown('GOOGLE_CONSENT_WALL');
-      lastError = new FlightProviderError({
-        httpStatus: 503,
-        code: 'GOOGLE_CONSENT_WALL',
-        isAvailabilityNotice: true,
-        cooldownUntil: tripped.cooldownUntilIso,
-        retryAfterSec: tripped.remainingSec,
-        message: `O Google Voos exibiu uma verificação temporária para o servidor. Aguarde ${formatCooldownRemainingPtBr(tripped.remainingSec)} antes de tentar novamente.`,
-        detail: `url=${resp.url.slice(0, 120)}`,
-      });
-      break;
-    }
-
-    const extracted = extractGoogleFlightsPayload(html);
-    console.log(
-      `[Flights GoogleVoos] Parsed callbacks=[${extracted.callbackKeys.join(',')}] hasData=${Boolean(extracted.data)} errorResponseCode=${extracted.errorResponseCode ?? 'none'} grpcCode=${extracted.errorGrpcCode ?? 'none'}`,
-    );
-
-    if (extracted.errorResponseCode !== null) {
-      const depBr = formatIsoDatePtBr(opts.departureDate);
-      const retBr = opts.returnDate ? formatIsoDatePtBr(opts.returnDate) : '';
-      const todayIso = getTodayBrasiliaIsoDate();
-      const daysAhead = daysBetweenIsoDates(todayIso, opts.returnDate || opts.departureDate);
-      const isPastDate = extracted.errorResponseCode === 2 || extracted.errorGrpcCode === 2;
-      const isCode13 = extracted.errorResponseCode === 13 || extracted.errorGrpcCode === 13;
-      const isOutOfHorizon =
-        extracted.errorResponseCode === 3 || extracted.errorGrpcCode === 3 || daysAhead > 330;
-
-      console.warn(
-        `[Flights GoogleVoos] Provider ErrorResponse attempt=${attempt + 1} code=${extracted.errorResponseCode} grpcCode=${extracted.errorGrpcCode} dep=${opts.departureDate} ret=${opts.returnDate || 'OW'} daysAhead=${daysAhead} minimal=${useMinimal} preview=${extracted.errorResponsePreview}`,
-      );
-
-      if (isPastDate) {
-        throw new FlightProviderError({
-          httpStatus: 422,
-          code: 'GOOGLE_DATE_IN_PAST',
+      if (isBotChallenge) {
+        console.warn(
+          `[Flights GoogleVoos] Bot verification challenge detected (bytes=${html.length}, title="${pageTitle}", url="${resp.url.slice(0, 90)}")`,
+        );
+        const tripped = tripGoogleFlightsCooldown('GOOGLE_BOT_CHALLENGE');
+        lastError = new FlightProviderError({
+          httpStatus: 503,
+          code: 'GOOGLE_BOT_CHALLENGE',
           isAvailabilityNotice: true,
-          message: `A data selecionada (${depBr}${retBr ? ` – ${retBr}` : ''}) está no passado. Escolha uma data futura para consultar tarifas ao vivo.`,
-          detail: extracted.errorResponsePreview,
+          cooldownUntil: tripped.cooldownUntilIso,
+          retryAfterSec: tripped.remainingSec,
+          message: `O Google Voos limitou novas consultas temporariamente para o servidor. Aguarde ${formatCooldownRemainingPtBr(tripped.remainingSec)} antes de tentar novamente.`,
+          detail: `title="${pageTitle}", bytes=${html.length}`,
         });
-      }
-
-      if (isCode13) {
-        const friendlyCode13Error = new FlightProviderError({
-          httpStatus: 422,
-          code: 'GOOGLE_DATE_UNAVAILABLE',
+      } else if (isConsentWall) {
+        console.warn(
+          `[Flights GoogleVoos] Consent wall detected (url=${resp.url.slice(0, 100)})`,
+        );
+        const tripped = tripGoogleFlightsCooldown('GOOGLE_CONSENT_WALL');
+        lastError = new FlightProviderError({
+          httpStatus: 503,
+          code: 'GOOGLE_CONSENT_WALL',
           isAvailabilityNotice: true,
-          message: `As tarifas ao vivo para ${opts.originIata} → ${opts.destIata} em ${depBr}${retBr ? ` – ${retBr}` : ''} ainda não estão disponíveis ou excedem o limite de consulta ao vivo do Google Voos (cerca de 11 meses de antecedência). Experimente uma data um pouco mais próxima ou tente novamente em instantes.`,
-          detail: `providerCode=13 daysAhead=${daysAhead} ${extracted.errorResponsePreview || ''}`.trim(),
+          cooldownUntil: tripped.cooldownUntilIso,
+          retryAfterSec: tripped.remainingSec,
+          message: `O Google Voos exibiu uma verificação temporária para o servidor. Aguarde ${formatCooldownRemainingPtBr(tripped.remainingSec)} antes de tentar novamente.`,
+          detail: `url=${resp.url.slice(0, 120)}`,
         });
-        if (attempt === 0) {
-          console.log(
-            `[Flights GoogleVoos] ErrorResponse 13 on attempt 1 (${opts.originIata}->${opts.destIata} ${opts.departureDate}/${opts.returnDate || 'OW'}) — retrying once without extra filters after delay`,
+      } else {
+        const extracted = extractGoogleFlightsPayload(html);
+        console.log(
+          `[Flights GoogleVoos] Parsed callbacks=[${extracted.callbackKeys.join(',')}] hasData=${Boolean(extracted.data)} errorResponseCode=${extracted.errorResponseCode ?? 'none'} grpcCode=${extracted.errorGrpcCode ?? 'none'}`,
+        );
+
+        if (extracted.errorResponseCode !== null) {
+          const depBr = formatIsoDatePtBr(opts.departureDate);
+          const retBr = opts.returnDate ? formatIsoDatePtBr(opts.returnDate) : '';
+          const todayIso = getTodayBrasiliaIsoDate();
+          const daysAhead = daysBetweenIsoDates(todayIso, opts.returnDate || opts.departureDate);
+          const isPastDate = extracted.errorResponseCode === 2 || extracted.errorGrpcCode === 2;
+          const isCode13 = extracted.errorResponseCode === 13 || extracted.errorGrpcCode === 13;
+          const isOutOfHorizon =
+            extracted.errorResponseCode === 3 || extracted.errorGrpcCode === 3 || daysAhead > 330;
+
+          console.warn(
+            `[Flights GoogleVoos] Provider ErrorResponse code=${extracted.errorResponseCode} grpcCode=${extracted.errorGrpcCode} dep=${opts.departureDate} ret=${opts.returnDate || 'OW'} daysAhead=${daysAhead} preview=${extracted.errorResponsePreview}`,
           );
-          retryWithoutExtraFilters = true;
-          lastError = friendlyCode13Error;
-          continue;
+
+          if (isPastDate) {
+            throw new FlightProviderError({
+              httpStatus: 422,
+              code: 'GOOGLE_DATE_IN_PAST',
+              isAvailabilityNotice: true,
+              message: `A data selecionada (${depBr}${retBr ? ` – ${retBr}` : ''}) está no passado. Escolha uma data futura para consultar tarifas ao vivo.`,
+              detail: extracted.errorResponsePreview,
+            });
+          }
+
+          if (isCode13) {
+            lastError = new FlightProviderError({
+              httpStatus: 422,
+              code: 'GOOGLE_DATE_UNAVAILABLE',
+              isAvailabilityNotice: true,
+              message: `As tarifas ao vivo para ${opts.originIata} → ${opts.destIata} em ${depBr}${retBr ? ` – ${retBr}` : ''} ainda não estão disponíveis ou excedem o limite de consulta ao vivo do Google Voos (cerca de 11 meses de antecedência). Experimente uma data um pouco mais próxima ou tente novamente em instantes.`,
+              detail: `providerCode=13 daysAhead=${daysAhead} ${extracted.errorResponsePreview || ''}`.trim(),
+            });
+          } else if (isOutOfHorizon) {
+            lastError = new FlightProviderError({
+              httpStatus: 422,
+              code: 'GOOGLE_DATE_OUT_OF_HORIZON',
+              isAvailabilityNotice: true,
+              message: `As tarifas para ${depBr}${retBr ? ` – ${retBr}` : ''} ainda não foram liberadas para consulta ao vivo. As companhias aéreas costumam publicar voos com até ~11 meses (330 dias) de antecedência — experimente uma data mais próxima.`,
+              detail: `providerCode=${extracted.errorResponseCode} daysAhead=${daysAhead} ${extracted.errorResponsePreview || ''}`.trim(),
+            });
+          } else {
+            lastError = new FlightProviderError({
+              httpStatus: daysAhead > 300 ? 422 : 502,
+              code: daysAhead > 300 ? 'GOOGLE_DATE_UNAVAILABLE' : 'GOOGLE_UPSTREAM_UNAVAILABLE',
+              isAvailabilityNotice: daysAhead > 300,
+              message:
+                daysAhead > 300
+                  ? `As tarifas ao vivo para ${opts.originIata} → ${opts.destIata} em ${depBr}${retBr ? ` – ${retBr}` : ''} ainda não estão disponíveis para essa antecedência. Experimente uma data mais próxima.`
+                  : `O Google Voos não conseguiu retornar tarifas ao vivo agora para ${opts.originIata} → ${opts.destIata} em ${depBr}. Tente novamente em alguns instantes.`,
+              detail: `providerCode=${extracted.errorResponseCode} ${extracted.errorResponsePreview || ''}`.trim(),
+            });
+          }
+        } else if (!extracted.data) {
+          const bodyPreview = html.replace(/<script[\s\S]*?<\/script>/gi, '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 260);
+          console.warn(
+            `[Flights GoogleVoos] No ds:1 payload extracted (bytes=${html.length}, keys=[${extracted.callbackKeys.join(',')}], text="${bodyPreview}")`,
+          );
+          lastError = new FlightProviderError({
+            httpStatus: 502,
+            code: 'GOOGLE_PAYLOAD_MISSING',
+            message:
+              'O Google Voos respondeu sem o bloco de tarifas ao vivo (ds:1 ausente). Pode haver bloqueio temporário ou mudança de layout — tente novamente.',
+            detail: `title="${pageTitle}", bytes=${html.length}, keys=[${extracted.callbackKeys.join(',')}]`,
+          });
+        } else {
+          const parsedCandidate = parseGoogleFlightsDataArray(extracted.data);
+          console.log(
+            `[Flights GoogleVoos] Extracted route=${opts.originIata}->${opts.destIata} dep=${opts.departureDate} ret=${opts.returnDate || 'OW'} bestRaw=${parsedCandidate.bestRawCount} otherRaw=${parsedCandidate.otherRawCount} parsedFlights=${parsedCandidate.flights.length} minBrl=${parsedCandidate.flights[0]?.priceBrl ?? 0}`,
+          );
+
+          if (parsedCandidate.flights.length > 0) {
+            resetGoogleFlightsCooldown();
+            const nowIso = new Date().toISOString();
+            const payload: LiveFlightsCachePayload = {
+              flights: parsedCandidate.flights,
+              historyPoints: parsedCandidate.historyPoints,
+              typicalPriceLow: parsedCandidate.typicalPriceLow,
+              typicalPriceHigh: parsedCandidate.typicalPriceHigh,
+              fetchedAt: nowIso,
+              providerSource: 'google_html',
+              isAlternativeProvider: false,
+              stale: false,
+              cachedAt: nowIso,
+            };
+            saveFlightPayloadToCache(cacheKey, payload);
+            return payload;
+          }
+
+          sawEmptyZeroFlightsHtml = true;
+          console.warn(
+            `[Flights GoogleVoos] ds:1 returned 0 parsed flights for ${opts.originIata}->${opts.destIata} — immediately delivering parallel Kiwi fallback`,
+          );
         }
-        // Still try fallback cascade (Kiwi may already have fares published even if Google returns ErrorResponse 13!)
-        lastError = friendlyCode13Error;
-        break;
       }
-
-      if (isOutOfHorizon) {
-        throw new FlightProviderError({
-          httpStatus: 422,
-          code: 'GOOGLE_DATE_OUT_OF_HORIZON',
-          isAvailabilityNotice: true,
-          message: `As tarifas para ${depBr}${retBr ? ` – ${retBr}` : ''} ainda não foram liberadas para consulta ao vivo. As companhias aéreas costumam publicar voos com até ~11 meses (330 dias) de antecedência — experimente uma data mais próxima.`,
-          detail: `providerCode=${extracted.errorResponseCode} daysAhead=${daysAhead} ${extracted.errorResponsePreview || ''}`.trim(),
-        });
-      }
-
-      const fallbackError = new FlightProviderError({
-        httpStatus: daysAhead > 300 ? 422 : 502,
-        code: daysAhead > 300 ? 'GOOGLE_DATE_UNAVAILABLE' : 'GOOGLE_UPSTREAM_UNAVAILABLE',
-        isAvailabilityNotice: daysAhead > 300,
-        message:
-          daysAhead > 300
-            ? `As tarifas ao vivo para ${opts.originIata} → ${opts.destIata} em ${depBr}${retBr ? ` – ${retBr}` : ''} ainda não estão disponíveis para essa antecedência. Experimente uma data mais próxima.`
-            : `O Google Voos não conseguiu retornar tarifas ao vivo agora para ${opts.originIata} → ${opts.destIata} em ${depBr}. Tente novamente em alguns instantes.`,
-        detail: `providerCode=${extracted.errorResponseCode} ${extracted.errorResponsePreview || ''}`.trim(),
-      });
-      if (attempt === 0) {
-        retryWithoutExtraFilters = true;
-        lastError = fallbackError;
-        continue;
-      }
-      lastError = fallbackError;
-      break;
     }
-
-    if (!extracted.data) {
-      const bodyPreview = html.replace(/<script[\s\S]*?<\/script>/gi, '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 260);
-      console.warn(
-        `[Flights GoogleVoos] No ds:1 payload extracted on attempt=${attempt + 1} (bytes=${html.length}, keys=[${extracted.callbackKeys.join(',')}], text="${bodyPreview}")`,
-      );
-      lastError = new FlightProviderError({
-        httpStatus: 502,
-        code: 'GOOGLE_PAYLOAD_MISSING',
-        message:
-          'O Google Voos respondeu sem o bloco de tarifas ao vivo (ds:1 ausente). Pode haver bloqueio temporário ou mudança de layout — tente novamente.',
-        detail: `title="${pageTitle}", bytes=${html.length}, keys=[${extracted.callbackKeys.join(',')}]`,
-      });
-      continue;
-    }
-
-    const parsedCandidate = parseGoogleFlightsDataArray(extracted.data);
-    console.log(
-      `[Flights GoogleVoos] Extracted route=${opts.originIata}->${opts.destIata} dep=${opts.departureDate} ret=${opts.returnDate || 'OW'} bestRaw=${parsedCandidate.bestRawCount} otherRaw=${parsedCandidate.otherRawCount} parsedFlights=${parsedCandidate.flights.length} minBrl=${parsedCandidate.flights[0]?.priceBrl ?? 0}`,
-    );
-
-    if (parsedCandidate.flights.length > 0) {
-      extractedData = extracted.data;
-      resetGoogleFlightsCooldown();
-      const nowIso = new Date().toISOString();
-      const payload: LiveFlightsCachePayload = {
-        flights: parsedCandidate.flights,
-        historyPoints: parsedCandidate.historyPoints,
-        typicalPriceLow: parsedCandidate.typicalPriceLow,
-        typicalPriceHigh: parsedCandidate.typicalPriceHigh,
-        fetchedAt: nowIso,
-        providerSource: 'google_html',
-        isAlternativeProvider: false,
-        stale: false,
-        cachedAt: nowIso,
-      };
-      saveFlightPayloadToCache(cacheKey, payload);
-      return payload;
-    }
-
-    // Soft empty SSR shell (ds:1 had 0 offers) — retry once with minimal query, then cascade to RPC/Proxy/Kiwi!
-    sawEmptyZeroFlightsHtml = true;
-    console.warn(
-      `[Flights GoogleVoos] ds:1 returned 0 parsed flights on attempt=${attempt + 1} for ${opts.originIata}->${opts.destIata} — will cascade if retry also empty`,
-    );
-    if (attempt === 0) {
-      retryWithoutExtraFilters = true;
-      continue;
-    }
-    break;
   }
 
-  // Cascade: Layer 1 (Google RPC) -> Layer 2 (FLIGHTS_PROXY_URL) -> Layer 3 (Kiwi/Skypicker) -> Layer 4 (Stale Cache)
+  // Immediate fallback to parallel Kiwi GraphQL (and optional FLIGHTS_PROXY_URL / Stale Cache)
   const triggerReason =
     lastError?.code || (sawEmptyZeroFlightsHtml ? 'GOOGLE_EMPTY_RESULTS' : 'GOOGLE_FETCH_FAILED');
   console.warn(
-    `[Flights Cascade] Direct Google HTML yielded no flights (${triggerReason}) for ${opts.originIata}->${opts.destIata} — running fallback cascade`,
+    `[Flights Cascade] Direct Google HTML yielded no flights (${triggerReason}) for ${opts.originIata}->${opts.destIata} — resolving parallel Kiwi/Proxy fallback`,
   );
 
   return await runFlightFallbackCascade(
@@ -1713,8 +1698,8 @@ async function fetchLiveGoogleFlights(opts: FlightSearchLegOpts): Promise<LiveFl
     cacheKey,
     cached,
     triggerReason,
-    extractedData ? null : lastError,
-    false,
+    lastError,
+    parallelKiwiPromise,
   );
 }
 
@@ -1903,7 +1888,11 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
       isMultiAirline: boolean,
       knownOfficialUrl: string,
       stopsCount: number,
+      kiwiDeepLink?: string,
     ) => {
+      const origCode = legOriginIata.trim().toUpperCase();
+      const destCode = legDestIata.trim().toUpperCase();
+      const safePax = Math.max(1, Math.min(9, Number(passengers) || 1));
       const isRT = googleTripType === 'roundtrip' && Boolean(effectiveReturnDate);
       const [depY, depM, depD] = departureDate.split('-');
       const [retY, retM, retD] = effectiveReturnDate ? effectiveReturnDate.split('-') : ['', '', ''];
@@ -1919,12 +1908,12 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
       const isBiz = cabinClass === 'Executiva';
       const isPrem = cabinClass === 'Econômica Premium';
       const rawUrl = buildGoogleFlightsTfsUrl({
-        originIata: legOriginIata,
-        destIata: legDestIata,
+        originIata: origCode,
+        destIata: destCode,
         departureDate,
         returnDate: effectiveReturnDate,
         tripType: googleTripType,
-        passengers,
+        passengers: safePax,
         cabinClass,
         airlineCode: isMultiAirline ? undefined : carrierCode,
       });
@@ -1934,21 +1923,37 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
 
       if (!isMultiAirline) {
         if (carrierCode === 'LA') {
-          officialUrl = `https://www.latamairlines.com/br/pt/oferta-voos?origin=${legOriginIata}&outbound=${departureDate}T00%3A00%3A00.000Z&destination=${legDestIata}${isRT && effectiveReturnDate ? `&inbound=${effectiveReturnDate}T00%3A00%3A00.000Z` : ''}&adt=${passengers}&chd=0&inf=0&trip=${isRT ? 'RT' : 'OW'}&cabin=${isBiz ? 'PremiumBusiness' : isPrem ? 'PremiumEconomy' : 'Economy'}&redemption=false&sort=RECOMMENDED`;
+          const latamCabin = isBiz ? 'Business' : isPrem ? 'PremiumEconomy' : 'Economy';
+          officialUrl = `https://www.latamairlines.com/br/pt/oferta-voos?origin=${origCode}&destination=${destCode}&outbound=${departureDate}T15%3A00%3A00.000Z${isRT && effectiveReturnDate ? `&inbound=${effectiveReturnDate}T15%3A00%3A00.000Z` : ''}&adt=${safePax}&chd=0&inf=0&trip=${isRT ? 'RT' : 'OW'}&cabin=${latamCabin}&redemption=false&sort=RECOMMENDED`;
           hasDirectAirlineDeepLink = true;
         } else if (carrierCode === 'G3') {
-          officialUrl = `https://b2c.voegol.com.br/compra/busca-parceiros?pv=br&tipo=${isRT ? 'DF' : 'SO'}&de=${legOriginIata}&para=${legDestIata}&ida=${depDDMMYYYY}${isRT && retDDMMYYYY ? `&volta=${retDDMMYYYY}` : ''}&ADT=${passengers}&CHD=0&INF=0`;
+          officialUrl = `https://b2c.voegol.com.br/compra/busca-parceiros?pv=br&tipo=${isRT ? 'DF' : 'SO'}&de=${origCode}&para=${destCode}&ida=${depDDMMYYYY}${isRT && retDDMMYYYY ? `&volta=${retDDMMYYYY}` : ''}&ADT=${safePax}&CHD=0&INF=0&moeda=BRL`;
           hasDirectAirlineDeepLink = true;
         } else if (carrierCode === 'AD') {
-          officialUrl = `https://www.voeazul.com.br/br/pt/home/selecao-voo?c[0].ds=${legOriginIata}&c[0].as=${legDestIata}&c[0].std=${encodeURIComponent(depMMDDYYYY)}${isRT && retMMDDYYYY ? `&c[1].ds=${legDestIata}&c[1].as=${legOriginIata}&c[1].std=${encodeURIComponent(retMMDDYYYY)}` : ''}&p[0].t=ADT&p[0].c=${passengers}&p[0].cp=false&f.dl=3&f.dr=3&cc=BRL`;
+          officialUrl = `https://www.voeazul.com.br/br/pt/home/selecao-voo?c[0].ds=${origCode}&c[0].as=${destCode}&c[0].std=${encodeURIComponent(depMMDDYYYY)}${isRT && retMMDDYYYY ? `&c[1].ds=${destCode}&c[1].as=${origCode}&c[1].std=${encodeURIComponent(retMMDDYYYY)}` : ''}&p[0].t=ADT&p[0].c=${safePax}&p[0].cp=false&f.dl=3&f.dr=3&cc=BRL`;
           hasDirectAirlineDeepLink = true;
         } else if (carrierCode === 'TP') {
-          officialUrl = `https://booking.flytap.com/booking/flights/deeplink?market=BR&language=pt&origin=${legOriginIata}&destination=${legDestIata}&depDate=${depDotDate}${isRT && retDotDate ? `&retDate=${retDotDate}` : ''}&adt=${passengers}&chd=0&inf=0&cabinClass=${isBiz ? 'C' : 'Y'}`;
+          officialUrl = `https://booking.flytap.com/booking/flights/deeplink?market=BR&language=pt&origin=${origCode}&destination=${destCode}&depDate=${depDotDate}${isRT && retDotDate ? `&retDate=${retDotDate}` : ''}&adt=${safePax}&chd=0&inf=0&cabinClass=${isBiz ? 'C' : 'Y'}`;
           hasDirectAirlineDeepLink = true;
         } else if (carrierCode === 'H2') {
-          officialUrl = `https://www.skyairline.com/brasil/flujo-de-compra/busqueda-de-vuelos?origin=${legOriginIata}&destination=${legDestIata}&departureDate=${departureDate}${isRT && effectiveReturnDate ? `&returnDate=${effectiveReturnDate}` : ''}&adults=${passengers}`;
+          officialUrl = `https://www.skyairline.com/brasil/flujo-de-compra/busqueda-de-vuelos?origin=${origCode}&destination=${destCode}&departureDate=${departureDate}${isRT && effectiveReturnDate ? `&returnDate=${effectiveReturnDate}` : ''}&adults=${safePax}`;
           hasDirectAirlineDeepLink = true;
         }
+      }
+
+      const validKiwiDeepLink =
+        typeof kiwiDeepLink === 'string' && /^https?:\/\//i.test(kiwiDeepLink.trim())
+          ? kiwiDeepLink.trim()
+          : undefined;
+
+      if (!avoidThirdParty && validKiwiDeepLink) {
+        return {
+          rawUrl,
+          officialUrl,
+          hasDirectAirlineDeepLink,
+          partnerSearchUrl: validKiwiDeepLink,
+          sourceLabel: 'Tarifa Real Ao Vivo · Reserva via Kiwi.com',
+        };
       }
 
       if (avoidThirdParty || !travelStore) {
@@ -1964,15 +1969,15 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
       }
 
       const dom = travelStore.domain.toLowerCase();
-      let partnerBaseUrl = `https://www.kayak.com.br/flights/${legOriginIata}-${legDestIata}/${departureDate}${isRT && effectiveReturnDate ? `/${effectiveReturnDate}` : ''}/${isBiz ? 'business/' : isPrem ? 'premium/' : ''}${passengers}adults?sort=bestflight_a${!isMultiAirline ? `&fs=airlines=${carrierCode}${stopsCount === 0 ? ';stops=0' : ''}` : ''}`;
+      let partnerBaseUrl = `https://www.kayak.com.br/flights/${origCode}-${destCode}/${departureDate}${isRT && effectiveReturnDate ? `/${effectiveReturnDate}` : ''}/${isBiz ? 'business/' : isPrem ? 'premium/' : ''}${safePax}adults?sort=bestflight_a${!isMultiAirline ? `&fs=airlines=${carrierCode}${stopsCount === 0 ? ';stops=0' : ''}` : ''}`;
       if (dom.includes('decolar')) {
-        partnerBaseUrl = `https://www.decolar.com/shop/flights/results/${isRT ? 'roundtrip' : 'oneway'}/${legOriginIata}/${legDestIata}/${departureDate}${isRT && effectiveReturnDate ? `/${effectiveReturnDate}` : ''}/${passengers}/0/0`;
+        partnerBaseUrl = `https://www.decolar.com/shop/flights/results/${isRT ? 'roundtrip' : 'oneway'}/${origCode}/${destCode}/${departureDate}${isRT && effectiveReturnDate ? `/${effectiveReturnDate}` : ''}/${safePax}/0/0`;
       } else if (dom.includes('skyscanner')) {
-        partnerBaseUrl = `https://www.skyscanner.com.br/transporte/passagens-aereas/${legOriginIata.toLowerCase()}/${legDestIata.toLowerCase()}/${depYYMMDD}/${isRT && retYYMMDD ? `${retYYMMDD}/` : ''}?adultsv2=${passengers}&cabinclass=${isBiz ? 'business' : isPrem ? 'premiumeconomy' : 'economy'}&rtn=${isRT ? '1' : '0'}${stopsCount === 0 ? '&preferdirects=true' : ''}`;
+        partnerBaseUrl = `https://www.skyscanner.com.br/transporte/passagens-aereas/${origCode.toLowerCase()}/${destCode.toLowerCase()}/${depYYMMDD}/${isRT && retYYMMDD ? `${retYYMMDD}/` : ''}?adultsv2=${safePax}&cabinclass=${isBiz ? 'business' : isPrem ? 'premiumeconomy' : 'economy'}&rtn=${isRT ? '1' : '0'}${stopsCount === 0 ? '&preferdirects=true' : ''}`;
       } else if (dom.includes('booking')) {
-        partnerBaseUrl = `https://flights.booking.com/flights/${legOriginIata}.AIRPORT-${legDestIata}.AIRPORT/?type=${isRT ? 'ROUNDTRIP' : 'ONEWAY'}&adults=${passengers}&cabinClass=${isBiz ? 'BUSINESS' : isPrem ? 'PREMIUM_ECONOMY' : 'ECONOMY'}&depart=${departureDate}${isRT && effectiveReturnDate ? `&return=${effectiveReturnDate}` : ''}`;
+        partnerBaseUrl = `https://flights.booking.com/flights/${origCode}.AIRPORT-${destCode}.AIRPORT/?type=${isRT ? 'ROUNDTRIP' : 'ONEWAY'}&adults=${safePax}&cabinClass=${isBiz ? 'BUSINESS' : isPrem ? 'PREMIUM_ECONOMY' : 'ECONOMY'}&depart=${departureDate}${isRT && effectiveReturnDate ? `&return=${effectiveReturnDate}` : ''}`;
       } else if (dom.includes('maxmilhas')) {
-        partnerBaseUrl = `https://www.maxmilhas.com.br/busca-passagens-aereas/${isRT ? 'RT' : 'OW'}/${legOriginIata}/${legDestIata}/${departureDate}${isRT && effectiveReturnDate ? `/${effectiveReturnDate}` : ''}/${passengers}/0/0/${isBiz ? 'EX' : 'EC'}`;
+        partnerBaseUrl = `https://www.maxmilhas.com.br/busca-passagens-aereas/${isRT ? 'RT' : 'OW'}/${origCode}/${destCode}/${departureDate}${isRT && effectiveReturnDate ? `/${effectiveReturnDate}` : ''}/${safePax}/0/0/${isBiz ? 'EX' : 'EC'}`;
       }
 
       return {
@@ -1986,7 +1991,15 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
 
     const mapSingleTicketOffer = (lf: ParsedLiveFlight, idx: number, hubTag?: Airport): FlightFareOffer => {
       const {meta, airlineName, airlineAccent, stopLabel} = resolveAirlineDisplayMeta(lf, scope === 'national');
-      const urls = buildFlightItineraryUrls(origin.iata, destination.iata, lf.carrierCode, lf.isMultiAirline, meta?.officialUrl || '', lf.stops);
+      const urls = buildFlightItineraryUrls(
+        origin.iata,
+        destination.iata,
+        lf.carrierCode,
+        lf.isMultiAirline,
+        meta?.officialUrl || '',
+        lf.stops,
+        lf.kiwiDeepLink,
+      );
       const matchedHubCode =
         hubTag?.iata ||
         lf.stopAirports.find((code) => BRAZILIAN_INTERNATIONAL_AIRPORTS.some((h) => h.iata === code.toUpperCase()));
@@ -2027,7 +2040,15 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
 
     const buildLegDetail = (lf: ParsedLiveFlight, legOrigin: Airport, legDest: Airport, isNationalLeg: boolean): FlightLegDetail => {
       const {meta, airlineName, airlineAccent, stopLabel} = resolveAirlineDisplayMeta(lf, isNationalLeg);
-      const urls = buildFlightItineraryUrls(legOrigin.iata, legDest.iata, lf.carrierCode, lf.isMultiAirline, meta?.officialUrl || '', lf.stops);
+      const urls = buildFlightItineraryUrls(
+        legOrigin.iata,
+        legDest.iata,
+        lf.carrierCode,
+        lf.isMultiAirline,
+        meta?.officialUrl || '',
+        lf.stops,
+        lf.kiwiDeepLink,
+      );
       return {
         originIata: legOrigin.iata,
         originCity: legOrigin.city,

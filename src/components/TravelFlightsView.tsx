@@ -309,6 +309,7 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
   const [alertTargetPrice, setAlertTargetPrice] = useState<string>('');
   const [creatingAlert, setCreatingAlert] = useState<boolean>(false);
   const [alertSavedMsg, setAlertSavedMsg] = useState<string | null>(null);
+  const searchRequestIdRef = useRef<number>(0);
 
   const cooldownRemainingSec =
     cooldownUntilMs > clockNowMs ? Math.ceil((cooldownUntilMs - clockNowMs) / 1000) : 0;
@@ -417,6 +418,8 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
       return;
     }
 
+    const currentRequestId = ++searchRequestIdRef.current;
+
     setLoading(true);
     setError(null);
     setErrorCode(null);
@@ -425,86 +428,122 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
     setAlertSavedMsg(null);
     setAirlineFilter('all');
     setTicketModeFilter('all');
+
+    const MAX_SILENT_RETRIES = 2;
+    const RETRY_DELAY_MS = 1500;
+    const RETRYABLE_HTTP_STATUSES = new Set([502, 503, 504]);
+    const payloadBody = JSON.stringify({
+      scope: s,
+      originIata: orig,
+      destinationIata: dest,
+      connectionHubIata: s === 'international' ? hub : undefined,
+      departureDate: isoDep,
+      returnDate: isoRet,
+      tripType: tType,
+      passengers,
+      cabinClass,
+      avoidThirdParty: avoid,
+      forceRefresh,
+    });
+
     try {
-      const resp = await fetch('/api/flights/compare', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          scope: s,
-          originIata: orig,
-          destinationIata: dest,
-          connectionHubIata: s === 'international' ? hub : undefined,
-          departureDate: isoDep,
-          returnDate: isoRet,
-          tripType: tType,
-          passengers,
-          cabinClass,
-          avoidThirdParty: avoid,
-          forceRefresh,
-        }),
-      });
-      const data = (await resp.json().catch(() => ({}))) as Partial<FlightComparisonResult> & {
-        error?: string;
-        errorCode?: string;
-        isAvailabilityNotice?: boolean;
-        cooldownUntil?: string;
-        retryAfterSec?: number;
-        googleFlightsAllUrl?: string;
-      };
-      if (!resp.ok) {
-        const nextCode = data.errorCode || `HTTP_${resp.status}`;
-        const friendlyNotice =
-          Boolean(data.isAvailabilityNotice) || FRIENDLY_AVAILABILITY_ERROR_CODES.has(nextCode);
-        const isRateLimit = RATE_LIMIT_ERROR_CODES.has(nextCode);
-        const parsedCooldownMs = data.cooldownUntil ? Date.parse(data.cooldownUntil) : Number.NaN;
+      for (let attempt = 0; attempt <= MAX_SILENT_RETRIES; attempt++) {
+        if (searchRequestIdRef.current !== currentRequestId) return;
+        if (attempt > 0) {
+          await new Promise((resolve) => window.setTimeout(resolve, RETRY_DELAY_MS));
+          if (searchRequestIdRef.current !== currentRequestId) return;
+        }
+
+        let resp: Response;
+        try {
+          resp = await fetch('/api/flights/compare', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: payloadBody,
+          });
+        } catch (err) {
+          if (searchRequestIdRef.current !== currentRequestId) return;
+          if (attempt < MAX_SILENT_RETRIES) {
+            continue;
+          }
+          setResult(null);
+          setIsAvailabilityNotice(false);
+          setError(
+            `Erro de comunicação ao buscar tarifas aéreas ao vivo${err instanceof Error && err.message ? ` (${err.message})` : ''}.`,
+          );
+          setErrorCode('NETWORK_ERROR');
+          return;
+        }
+
+        if (searchRequestIdRef.current !== currentRequestId) return;
+
+        if (!resp.ok && RETRYABLE_HTTP_STATUSES.has(resp.status) && attempt < MAX_SILENT_RETRIES) {
+          continue;
+        }
+
+        const data = (await resp.json().catch(() => ({}))) as Partial<FlightComparisonResult> & {
+          error?: string;
+          errorCode?: string;
+          isAvailabilityNotice?: boolean;
+          cooldownUntil?: string;
+          retryAfterSec?: number;
+          googleFlightsAllUrl?: string;
+        };
+
+        if (searchRequestIdRef.current !== currentRequestId) return;
+
+        if (!resp.ok) {
+          const nextCode = data.errorCode || `HTTP_${resp.status}`;
+          const friendlyNotice =
+            Boolean(data.isAvailabilityNotice) || FRIENDLY_AVAILABILITY_ERROR_CODES.has(nextCode);
+          const isRateLimit = RATE_LIMIT_ERROR_CODES.has(nextCode);
+          const parsedCooldownMs = data.cooldownUntil ? Date.parse(data.cooldownUntil) : Number.NaN;
+          if (Number.isFinite(parsedCooldownMs) && parsedCooldownMs > Date.now()) {
+            setCooldownUntilMs(parsedCooldownMs);
+            setClockNowMs(Date.now());
+          } else if (typeof data.retryAfterSec === 'number' && data.retryAfterSec > 0) {
+            setCooldownUntilMs(Date.now() + data.retryAfterSec * 1000);
+            setClockNowMs(Date.now());
+          }
+          if (data.googleFlightsAllUrl) {
+            setCooldownFallbackUrl(data.googleFlightsAllUrl);
+          }
+          // Keep existing results visible if a manual forceRefresh was rate-limited
+          if (!(forceRefresh && isRateLimit && result && result.offers.length > 0)) {
+            setResult(null);
+          }
+          setIsAvailabilityNotice(friendlyNotice);
+          setError(
+            nextCode === 'GOOGLE_ERROR_RESPONSE_13'
+              ? 'As tarifas ao vivo para esta data ainda não estão disponíveis ou excedem o limite de consulta ao vivo do Google Voos (~11 meses de antecedência). Experimente uma data mais próxima.'
+              : data.error ||
+                  `Falha ao consultar tarifas ao vivo (HTTP ${resp.status}). Tente novamente em instantes.`,
+          );
+          setErrorCode(nextCode);
+          return;
+        }
+
+        const typed = data as FlightComparisonResult;
+        const parsedCooldownMs = typed.cooldownUntil ? Date.parse(typed.cooldownUntil) : Number.NaN;
         if (Number.isFinite(parsedCooldownMs) && parsedCooldownMs > Date.now()) {
           setCooldownUntilMs(parsedCooldownMs);
           setClockNowMs(Date.now());
-        } else if (typeof data.retryAfterSec === 'number' && data.retryAfterSec > 0) {
-          setCooldownUntilMs(Date.now() + data.retryAfterSec * 1000);
+        } else if (typeof typed.cooldownRemainingSec === 'number' && typed.cooldownRemainingSec > 0) {
+          setCooldownUntilMs(Date.now() + typed.cooldownRemainingSec * 1000);
           setClockNowMs(Date.now());
+        } else if (!typed.stale) {
+          setCooldownUntilMs(0);
         }
-        if (data.googleFlightsAllUrl) {
-          setCooldownFallbackUrl(data.googleFlightsAllUrl);
-        }
-        // Keep existing results visible if a manual forceRefresh was rate-limited
-        if (!(forceRefresh && isRateLimit && result && result.offers.length > 0)) {
-          setResult(null);
-        }
-        setIsAvailabilityNotice(friendlyNotice);
-        setError(
-          nextCode === 'GOOGLE_ERROR_RESPONSE_13'
-            ? 'As tarifas ao vivo para esta data ainda não estão disponíveis ou excedem o limite de consulta ao vivo do Google Voos (~11 meses de antecedência). Experimente uma data mais próxima.'
-            : data.error ||
-                `Falha ao consultar tarifas ao vivo (HTTP ${resp.status}). Tente novamente em instantes.`,
+        setResult(typed);
+        setAlertTargetPrice(
+          typed.lowestPrice > 0 ? String(Math.round(typed.lowestPrice * 0.95)) : '',
         );
-        setErrorCode(nextCode);
         return;
       }
-      const typed = data as FlightComparisonResult;
-      const parsedCooldownMs = typed.cooldownUntil ? Date.parse(typed.cooldownUntil) : Number.NaN;
-      if (Number.isFinite(parsedCooldownMs) && parsedCooldownMs > Date.now()) {
-        setCooldownUntilMs(parsedCooldownMs);
-        setClockNowMs(Date.now());
-      } else if (typeof typed.cooldownRemainingSec === 'number' && typed.cooldownRemainingSec > 0) {
-        setCooldownUntilMs(Date.now() + typed.cooldownRemainingSec * 1000);
-        setClockNowMs(Date.now());
-      } else if (!typed.stale) {
-        setCooldownUntilMs(0);
-      }
-      setResult(typed);
-      setAlertTargetPrice(
-        typed.lowestPrice > 0 ? String(Math.round(typed.lowestPrice * 0.95)) : '',
-      );
-    } catch (err) {
-      setResult(null);
-      setIsAvailabilityNotice(false);
-      setError(
-        `Erro de comunicação ao buscar tarifas aéreas ao vivo${err instanceof Error && err.message ? ` (${err.message})` : ''}.`,
-      );
-      setErrorCode('NETWORK_ERROR');
     } finally {
-      setLoading(false);
+      if (searchRequestIdRef.current === currentRequestId) {
+        setLoading(false);
+      }
     }
   };
 
@@ -1127,13 +1166,24 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             <span>
               {loading
-                ? 'Consultando tarifas reais...'
+                ? 'Buscando melhores tarifas...'
                 : cooldownRemainingSec > 0
                   ? `Aguarde ${formatCooldownCountdown(cooldownRemainingSec)}`
                   : 'Atualizar Tarifas Ao Vivo'}
             </span>
           </button>
         </div>
+
+        {loading && !result && !error && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-[#0B0C10] px-4 py-3 flex items-center gap-2.5 text-xs text-zinc-700 dark:text-zinc-300"
+          >
+            <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-600 dark:text-yellow-400 shrink-0" />
+            <span>Buscando melhores tarifas...</span>
+          </div>
+        )}
 
         {error && (
           <div
