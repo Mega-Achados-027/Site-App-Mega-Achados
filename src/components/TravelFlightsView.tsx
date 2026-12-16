@@ -1243,6 +1243,25 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
             </div>
           )}
 
+          {!result.stale && result.isAlternativeProvider && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="rounded-xl border border-sky-300/60 dark:border-sky-500/25 bg-sky-50/70 dark:bg-sky-500/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-sky-900 dark:text-sky-200"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Globe className="w-3.5 h-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                <span>
+                  Tarifas em tempo real via fonte alternativa (
+                  <strong className="font-semibold">
+                    {result.providerName || 'Kiwi / Skypicker'}
+                  </strong>
+                  ) — Google Voos limitou consultas temporariamente
+                </span>
+              </div>
+            </div>
+          )}
+
           {/* Route Summary KPIs + WhatsApp Route Alert Creator */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
             <div className="xl:col-span-8 rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -1285,9 +1304,16 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
                     )}
                   </div>
                 ) : (
-                  <p className="mt-1.5 text-sm font-medium text-zinc-700 dark:text-zinc-300">
-                    Nenhum voo publicado para estas datas exatas.
-                  </p>
+                  <div className="mt-1.5 space-y-1">
+                    <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
+                      Nenhum voo publicado para estas datas exatas.
+                    </p>
+                    {result.providerWarning && (
+                      <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                        {result.providerWarning}
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
 

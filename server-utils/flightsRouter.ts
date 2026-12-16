@@ -137,12 +137,16 @@ interface ParsedLiveFlight {
   priceBrl: number;
 }
 
+type FlightProviderSource = 'google_html' | 'google_rpc' | 'google_proxy' | 'kiwi_fallback';
+
 interface LiveFlightsCachePayload {
   flights: ParsedLiveFlight[];
   historyPoints: Array<{timestampMs: number; priceBrl: number}>;
   typicalPriceLow?: number;
   typicalPriceHigh?: number;
   fetchedAt: string;
+  providerSource?: FlightProviderSource;
+  isAlternativeProvider?: boolean;
   stale?: boolean;
   cachedAt?: string;
   staleReason?: string;
@@ -189,12 +193,15 @@ class FlightProviderError extends Error {
 }
 
 const flightLiveCache = new Map<string, FlightCacheEntry>();
-const FLIGHT_CACHE_TTL_MS = 60 * 60 * 1000; // 60 minutes fresh TTL
+const FLIGHT_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours fresh TTL
 const FLIGHT_CACHE_STALE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // Keep up to 7 days for stale-if-error fallback
-const FLIGHT_CACHE_MAX_ENTRIES = 250;
-const FLIGHT_CACHE_DISK_PATH = path.resolve(process.cwd(), 'data', 'flights-live-cache.json');
+const FLIGHT_CACHE_MAX_ENTRIES = 300;
+const FLIGHT_CACHE_DISK_PATH = path.resolve(
+  process.env.DATA_DIR || path.resolve(process.cwd(), 'data'),
+  'flights-live-cache.json',
+);
 
-// Circuit breaker / anti-block cooldown for Google Flights IP challenges (30s)
+// Circuit breaker / anti-block cooldown for direct Google Flights HTML hits from Render IP (30s)
 const GOOGLE_FLIGHTS_COOLDOWN_BASE_MS = 30 * 1000;
 const GOOGLE_FLIGHTS_COOLDOWN_MAX_MS = 30 * 1000;
 let googleFlightsCooldownUntilMs = 0;
@@ -240,6 +247,8 @@ function loadFlightCacheFromDisk(): void {
           typicalPriceLow: entry.data.typicalPriceLow,
           typicalPriceHigh: entry.data.typicalPriceHigh,
           fetchedAt: entry.data.fetchedAt || new Date(cachedAtMs).toISOString(),
+          providerSource: entry.data.providerSource || 'google_html',
+          isAlternativeProvider: Boolean(entry.data.isAlternativeProvider),
         },
       });
       loaded += 1;
@@ -325,18 +334,6 @@ function resetGoogleFlightsCooldown(): void {
     googleFlightsCooldownUntilMs = 0;
     googleFlightsCooldownReason = null;
   }
-}
-
-function isBlockOrRateLimitError(err: FlightProviderError | null): boolean {
-  if (!err) return false;
-  return (
-    err.code === 'GOOGLE_BOT_CHALLENGE' ||
-    err.code === 'GOOGLE_CONSENT_WALL' ||
-    err.code === 'HTTP_429' ||
-    err.code === 'HTTP_403' ||
-    err.httpStatus === 429 ||
-    err.httpStatus === 403
-  );
 }
 
 function buildStalePayloadFromCache(
@@ -688,7 +685,7 @@ const GOOGLE_FLIGHTS_USER_AGENTS = [
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36',
 ];
 
-async function fetchLiveGoogleFlights(opts: {
+interface FlightSearchLegOpts {
   originIata: string;
   destIata: string;
   departureDate: string;
@@ -697,17 +694,734 @@ async function fetchLiveGoogleFlights(opts: {
   passengers: number;
   cabinClass: FlightComparisonResult['cabinClass'];
   forceRefresh?: boolean;
-}): Promise<LiveFlightsCachePayload> {
+}
+
+function saveFlightPayloadToCache(cacheKey: string, payload: LiveFlightsCachePayload): void {
+  if (!payload.flights.length) return;
+  const nowTs = Date.now();
+  const nowIso = payload.fetchedAt || new Date(nowTs).toISOString();
+  for (const [k, entry] of flightLiveCache.entries()) {
+    if (nowTs - entry.cachedAtMs > FLIGHT_CACHE_STALE_MAX_AGE_MS) {
+      flightLiveCache.delete(k);
+    }
+  }
+  while (flightLiveCache.size >= FLIGHT_CACHE_MAX_ENTRIES) {
+    const oldestKey = flightLiveCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    flightLiveCache.delete(oldestKey);
+  }
+  flightLiveCache.delete(cacheKey);
+  flightLiveCache.set(cacheKey, {
+    cachedAt: nowIso,
+    cachedAtMs: nowTs,
+    expiresAt: nowTs + FLIGHT_CACHE_TTL_MS,
+    data: {
+      flights: payload.flights,
+      historyPoints: payload.historyPoints,
+      typicalPriceLow: payload.typicalPriceLow,
+      typicalPriceHigh: payload.typicalPriceHigh,
+      fetchedAt: nowIso,
+      providerSource: payload.providerSource || 'google_html',
+      isAlternativeProvider: Boolean(payload.isAlternativeProvider),
+    },
+  });
+  scheduleFlightCachePersist();
+}
+
+function parseGoogleFlightsDataArray(data: unknown[]): {
+  flights: ParsedLiveFlight[];
+  historyPoints: Array<{timestampMs: number; priceBrl: number}>;
+  typicalPriceLow?: number;
+  typicalPriceHigh?: number;
+  bestRawCount: number;
+  otherRawCount: number;
+} {
+  const bestArr = Array.isArray((data[2] as unknown[])?.[0]) ? ((data[2] as unknown[])[0] as unknown[]) : [];
+  const otherArr = Array.isArray((data[3] as unknown[])?.[0]) ? ((data[3] as unknown[])[0] as unknown[]) : [];
+  const flights: ParsedLiveFlight[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const rawItem of [...bestArr, ...otherArr]) {
+    if (!Array.isArray(rawItem) || !Array.isArray(rawItem[0])) continue;
+    const info = rawItem[0] as unknown[];
+    const priceTuple =
+      Array.isArray(rawItem[1]) && Array.isArray((rawItem[1] as unknown[])[0])
+        ? ((rawItem[1] as unknown[])[0] as unknown[])
+        : [];
+    const priceBrl = typeof priceTuple[1] === 'number' ? Math.round(priceTuple[1]) : 0;
+    if (priceBrl <= 0) continue;
+
+    const segments = Array.isArray(info[2]) ? (info[2] as unknown[][]) : [];
+    const rawCarrierCode = typeof info[0] === 'string' ? info[0] : '';
+    const airlineNames = Array.isArray(info[1])
+      ? (info[1] as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : [];
+    const firstSegCarrier =
+      segments[0] && Array.isArray(segments[0][22]) && typeof segments[0][22][0] === 'string'
+        ? String(segments[0][22][0]).toUpperCase()
+        : '';
+    const isMultiAirline =
+      rawCarrierCode.toLowerCase() === 'multi' || airlineNames.length > 1 || !rawCarrierCode;
+    const carrierCode = isMultiAirline ? firstSegCarrier || 'MULTI' : rawCarrierCode.toUpperCase();
+
+    const flightNumbers = segments
+      .map((seg) => {
+        const meta = Array.isArray(seg[22]) ? seg[22] : [];
+        const c = typeof meta[0] === 'string' ? meta[0].toUpperCase() : '';
+        const n = typeof meta[1] === 'string' || typeof meta[1] === 'number' ? String(meta[1]) : '';
+        return c && n ? `${c} ${n}` : '';
+      })
+      .filter(Boolean);
+
+    const flightNumber = flightNumbers.length > 0 ? flightNumbers.join(' + ') : `${carrierCode} —`;
+    const aircraft =
+      segments[0] && typeof segments[0][17] === 'string' && segments[0][17].trim()
+        ? segments[0][17].trim()
+        : undefined;
+    const departureTime = formatGoogleHm(info[5]);
+    const arrivalTime = `${formatGoogleHm(info[8])}${computeDayOffsetSuffix(info[4], info[7])}`;
+    const durationMinutes = typeof info[9] === 'number' && info[9] > 0 ? Math.round(info[9]) : 0;
+    const stops = Math.max(0, segments.length - 1);
+    const stopAirports = segments
+      .slice(0, -1)
+      .map((seg) => (typeof seg[6] === 'string' ? seg[6].toUpperCase() : ''))
+      .filter(Boolean);
+
+    const dedupeKey = `${carrierCode}|${flightNumber}|${departureTime}|${arrivalTime}|${priceBrl}`;
+    if (seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+
+    flights.push({
+      carrierCode,
+      airlineNames: airlineNames.length > 0 ? airlineNames : [carrierCode],
+      isMultiAirline,
+      flightNumber,
+      aircraft,
+      departureTime,
+      arrivalTime,
+      durationMinutes,
+      stops,
+      stopAirports,
+      priceBrl,
+    });
+  }
+
+  flights.sort((a, b) => a.priceBrl - b.priceBrl);
+
+  const insights = Array.isArray(data[5]) ? (data[5] as unknown[]) : [];
+  const typicalPriceLow =
+    Array.isArray(insights[4]) && typeof (insights[4] as unknown[])[1] === 'number'
+      ? Math.round(Number((insights[4] as unknown[])[1]))
+      : undefined;
+  const typicalPriceHigh =
+    Array.isArray(insights[5]) && typeof (insights[5] as unknown[])[1] === 'number'
+      ? Math.round(Number((insights[5] as unknown[])[1]))
+      : undefined;
+  const historyRaw =
+    Array.isArray(insights[10]) && Array.isArray((insights[10] as unknown[])[0])
+      ? ((insights[10] as unknown[])[0] as unknown[])
+      : [];
+  const historyPoints: Array<{timestampMs: number; priceBrl: number}> = [];
+  for (const pt of historyRaw) {
+    if (Array.isArray(pt) && typeof pt[0] === 'number' && typeof pt[1] === 'number' && pt[1] > 0) {
+      historyPoints.push({timestampMs: pt[0], priceBrl: Math.round(pt[1])});
+    }
+  }
+
+  return {
+    flights,
+    historyPoints,
+    typicalPriceLow,
+    typicalPriceHigh,
+    bestRawCount: bestArr.length,
+    otherRawCount: otherArr.length,
+  };
+}
+
+function buildFlightsProxyUrl(targetUrl: string): string | null {
+  const proxyBase = String(process.env.FLIGHTS_PROXY_URL || '').trim();
+  if (!proxyBase) return null;
+  const sep = proxyBase.includes('?') ? '&' : '?';
+  return `${proxyBase}${sep}url=${encodeURIComponent(targetUrl)}`;
+}
+
+function extractPayloadFromGoogleRpcText(rawText: string): unknown[] | null {
+  const cleaned = rawText.replace(/^\)\]\}'\s*/, '').trim();
+  if (!cleaned) return null;
+  const lines = cleaned.split('\n').map((l) => l.trim()).filter(Boolean);
+  for (const line of lines) {
+    if (!line.startsWith('[')) continue;
+    try {
+      const parsed = JSON.parse(line) as unknown[];
+      if (!Array.isArray(parsed)) continue;
+      for (const frame of parsed) {
+        if (!Array.isArray(frame) || frame[0] !== 'wrb.fr') continue;
+        const innerStr = typeof frame[2] === 'string' ? frame[2] : null;
+        if (!innerStr) continue;
+        try {
+          const innerArr = JSON.parse(innerStr) as unknown[];
+          if (Array.isArray(innerArr)) return innerArr;
+        } catch {
+          // try next frame
+        }
+      }
+    } catch {
+      // try next line
+    }
+  }
+  return null;
+}
+
+// Layer 1: Direct Google Flights RPC data endpoint (batchexecute / GetShoppingResults)
+async function fetchGoogleFlightsViaRpc(
+  opts: FlightSearchLegOpts,
+  useProxy = false,
+): Promise<LiveFlightsCachePayload | null> {
+  const isRT = opts.tripType === 'roundtrip' && Boolean(opts.returnDate);
+  const seatCode =
+    opts.cabinClass === 'Executiva' ? 3 : opts.cabinClass === 'Econômica Premium' ? 2 : 1;
+  const legs: unknown[] = [
+    [[[[opts.originIata, 0]]], [[[opts.destIata, 0]]], null, 0, null, null, opts.departureDate, null, null, null, null, null, null, null, 3],
+  ];
+  if (isRT && opts.returnDate) {
+    legs.push([
+      [[[opts.destIata, 0]]],
+      [[[opts.originIata, 0]]],
+      null,
+      0,
+      null,
+      null,
+      opts.returnDate,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      3,
+    ]);
+  }
+  const searchSpec = [
+    null,
+    null,
+    isRT ? 1 : 2,
+    null,
+    [],
+    seatCode,
+    [opts.passengers, 0, 0, 0],
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    legs,
+    null,
+    null,
+    null,
+    1,
+  ];
+
+  const rpcCandidates: Array<{label: string; targetUrl: string; body: string}> = [
+    {
+      label: 'GetShoppingResults',
+      targetUrl:
+        'https://www.google.com/_/FlightsFrontendUi/data/travel.frontend.flights.FlightsFrontendService/GetShoppingResults?hl=pt-BR&gl=BR&curr=BRL',
+      body: `f.req=${encodeURIComponent(JSON.stringify([null, JSON.stringify([null, searchSpec])]))}`,
+    },
+    {
+      label: 'batchexecute',
+      targetUrl:
+        'https://www.google.com/_/FlightsFrontendUi/data/batchexecute?rpcids=w2057e&hl=pt-BR&gl=BR&curr=BRL',
+      body: `f.req=${encodeURIComponent(JSON.stringify([[['w2057e', JSON.stringify([null, searchSpec]), null, 'generic']]]))}`,
+    },
+  ];
+
+  for (const candidate of rpcCandidates) {
+    const fetchUrl = useProxy ? buildFlightsProxyUrl(candidate.targetUrl) : candidate.targetUrl;
+    if (!fetchUrl) return null;
+    try {
+      const resp = await fetch(fetchUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          'User-Agent': GOOGLE_FLIGHTS_USER_AGENTS[0],
+          'Accept-Language': 'pt-BR,pt;q=0.9',
+          'X-Same-Domain': '1',
+        },
+        body: candidate.body,
+        signal: AbortSignal.timeout(9_000),
+      });
+      const rawText = await resp.text();
+      if (!resp.ok) {
+        console.warn(
+          `[Flights Cascade] Layer 1 (${candidate.label}${useProxy ? '+proxy' : ''}) HTTP ${resp.status} bytes=${rawText.length}`,
+        );
+        continue;
+      }
+      const rpcArr = extractPayloadFromGoogleRpcText(rawText);
+      if (!rpcArr) {
+        console.warn(
+          `[Flights Cascade] Layer 1 (${candidate.label}${useProxy ? '+proxy' : ''}) returned empty/blocked RPC frame (bytes=${rawText.length})`,
+        );
+        continue;
+      }
+      const parsed = parseGoogleFlightsDataArray(rpcArr);
+      if (parsed.flights.length > 0) {
+        const nowIso = new Date().toISOString();
+        console.log(
+          `[Flights Cascade] Layer 1 (${candidate.label}${useProxy ? '+proxy' : ''}) SUCCESS route=${opts.originIata}->${opts.destIata} flights=${parsed.flights.length} minBrl=${parsed.flights[0].priceBrl}`,
+        );
+        return {
+          flights: parsed.flights,
+          historyPoints: parsed.historyPoints,
+          typicalPriceLow: parsed.typicalPriceLow,
+          typicalPriceHigh: parsed.typicalPriceHigh,
+          fetchedAt: nowIso,
+          providerSource: useProxy ? 'google_proxy' : 'google_rpc',
+          isAlternativeProvider: false,
+          stale: false,
+          cachedAt: nowIso,
+        };
+      }
+    } catch (err) {
+      console.warn(
+        `[Flights Cascade] Layer 1 (${candidate.label}${useProxy ? '+proxy' : ''}) error: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  return null;
+}
+
+// Layer 2: Optional Cloudflare Worker IP Relay (process.env.FLIGHTS_PROXY_URL)
+async function fetchGoogleFlightsViaProxy(
+  opts: FlightSearchLegOpts,
+): Promise<LiveFlightsCachePayload | null> {
+  const targetUrl = buildGoogleFlightsTfsUrl(opts);
+  const proxyUrl = buildFlightsProxyUrl(targetUrl);
+  if (!proxyUrl) return null;
+
+  try {
+    console.log(
+      `[Flights Cascade] Layer 2 (FLIGHTS_PROXY_URL) fetching ${opts.originIata}->${opts.destIata} dep=${opts.departureDate} ret=${opts.returnDate || 'OW'}`,
+    );
+    const resp = await fetch(proxyUrl, {
+      headers: {
+        'User-Agent': GOOGLE_FLIGHTS_USER_AGENTS[0],
+        'Accept-Language': 'pt-BR,pt;q=0.9',
+      },
+      signal: AbortSignal.timeout(14_000),
+    });
+    const html = await resp.text();
+    const isBlocked =
+      !resp.ok ||
+      /\/sgsync\b/i.test(resp.url) ||
+      /<title>\s*Verifying\.\.\.\s*<\/title>/i.test(html) ||
+      /Verifying your request|Please wait while we verify your session/i.test(html) ||
+      (html.length < 150_000 && /SG_SS/i.test(html) && !html.includes('AF_initDataCallback'));
+
+    if (isBlocked) {
+      console.warn(
+        `[Flights Cascade] Layer 2 (FLIGHTS_PROXY_URL) HTML blocked/challenge HTTP=${resp.status} bytes=${html.length}`,
+      );
+      return await fetchGoogleFlightsViaRpc(opts, true);
+    }
+
+    const extracted = extractGoogleFlightsPayload(html);
+    if (extracted.data) {
+      const parsed = parseGoogleFlightsDataArray(extracted.data);
+      if (parsed.flights.length > 0) {
+        const nowIso = new Date().toISOString();
+        console.log(
+          `[Flights Cascade] Layer 2 (FLIGHTS_PROXY_URL) SUCCESS route=${opts.originIata}->${opts.destIata} flights=${parsed.flights.length} minBrl=${parsed.flights[0].priceBrl}`,
+        );
+        return {
+          flights: parsed.flights,
+          historyPoints: parsed.historyPoints,
+          typicalPriceLow: parsed.typicalPriceLow,
+          typicalPriceHigh: parsed.typicalPriceHigh,
+          fetchedAt: nowIso,
+          providerSource: 'google_proxy',
+          isAlternativeProvider: false,
+          stale: false,
+          cachedAt: nowIso,
+        };
+      }
+    }
+    console.warn(
+      `[Flights Cascade] Layer 2 (FLIGHTS_PROXY_URL) returned 0 flights for ${opts.originIata}->${opts.destIata}`,
+    );
+  } catch (err) {
+    console.warn(
+      `[Flights Cascade] Layer 2 (FLIGHTS_PROXY_URL) error: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  return null;
+}
+
+function formatKiwiLocalTime(localTime?: string): string {
+  if (!localTime) return '--:--';
+  const match = localTime.match(/T(\d{2}:\d{2})/);
+  return match ? match[1] : '--:--';
+}
+
+function computeIsoLocalDayOffsetSuffix(depLocalTime?: string, arrLocalTime?: string): string {
+  const depDate = depLocalTime?.slice(0, 10);
+  const arrDate = arrLocalTime?.slice(0, 10);
+  if (!depDate || !arrDate || !/^\d{4}-\d{2}-\d{2}$/.test(depDate) || !/^\d{4}-\d{2}-\d{2}$/.test(arrDate)) {
+    return '';
+  }
+  const diff = daysBetweenIsoDates(depDate, arrDate);
+  return diff > 0 ? ` (+${diff})` : '';
+}
+
+interface KiwiSectorSegment {
+  segment?: {
+    code?: string;
+    carrier?: {code?: string; name?: string};
+    source?: {localTime?: string; station?: {code?: string}};
+    destination?: {localTime?: string; station?: {code?: string}};
+    duration?: number;
+  };
+}
+
+interface KiwiItineraryNode {
+  id?: string;
+  price?: {amount?: string | number};
+  duration?: number;
+  outbound?: {duration?: number; sectorSegments?: KiwiSectorSegment[]};
+  inbound?: {duration?: number; sectorSegments?: KiwiSectorSegment[]};
+  sector?: {duration?: number; sectorSegments?: KiwiSectorSegment[]};
+}
+
+// Layer 3: Alternative Provider Fallback (Kiwi / Skypicker Public GraphQL, BRL)
+async function fetchFlightsViaKiwiFallback(
+  opts: FlightSearchLegOpts,
+): Promise<LiveFlightsCachePayload | null> {
+  const isRT = opts.tripType === 'roundtrip' && Boolean(opts.returnDate);
+  const kiwiCabin =
+    opts.cabinClass === 'Executiva'
+      ? 'BUSINESS'
+      : opts.cabinClass === 'Econômica Premium'
+        ? 'ECONOMY_PREMIUM'
+        : 'ECONOMY';
+
+  const featureName = isRT ? 'SearchReturnItinerariesQuery' : 'SearchOneWayItinerariesQuery';
+  const query = isRT
+    ? `query SearchReturnItinerariesQuery($search: SearchReturnInput, $filter: ItinerariesFilterInput, $options: ItinerariesOptionsInput) {
+        returnItineraries(search: $search, filter: $filter, options: $options) {
+          __typename
+          ... on Itineraries {
+            itineraries {
+              ... on ItineraryReturn {
+                id
+                price { amount }
+                duration
+                outbound {
+                  duration
+                  sectorSegments {
+                    segment {
+                      code
+                      carrier { code name }
+                      source { localTime station { code } }
+                      destination { localTime station { code } }
+                      duration
+                    }
+                  }
+                }
+                inbound {
+                  duration
+                  sectorSegments {
+                    segment {
+                      code
+                      carrier { code name }
+                      source { localTime station { code } }
+                      destination { localTime station { code } }
+                      duration
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }`
+    : `query SearchOneWayItinerariesQuery($search: SearchOnewayInput, $filter: ItinerariesFilterInput, $options: ItinerariesOptionsInput) {
+        onewayItineraries(search: $search, filter: $filter, options: $options) {
+          __typename
+          ... on Itineraries {
+            itineraries {
+              ... on ItineraryOneWay {
+                id
+                price { amount }
+                duration
+                sector {
+                  duration
+                  sectorSegments {
+                    segment {
+                      code
+                      carrier { code name }
+                      source { localTime station { code } }
+                      destination { localTime station { code } }
+                      duration
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }`;
+
+  const itineraryInput: Record<string, unknown> = {
+    source: {ids: [`Station:airport:${opts.originIata}`]},
+    destination: {ids: [`Station:airport:${opts.destIata}`]},
+    outboundDepartureDate: {
+      start: `${opts.departureDate}T00:00:00`,
+      end: `${opts.departureDate}T23:59:59`,
+    },
+  };
+  if (isRT && opts.returnDate) {
+    itineraryInput.inboundDepartureDate = {
+      start: `${opts.returnDate}T00:00:00`,
+      end: `${opts.returnDate}T23:59:59`,
+    };
+  }
+
+  const filterInput: Record<string, unknown> = isRT
+    ? {
+        limit: 20,
+        allowReturnFromDifferentCity: false,
+        allowChangeInboundDestination: false,
+        allowChangeInboundSource: false,
+      }
+    : {limit: 20};
+
+  try {
+    console.log(
+      `[Flights Cascade] Layer 3 (Kiwi/Skypicker GraphQL) querying ${opts.originIata}->${opts.destIata} dep=${opts.departureDate} ret=${opts.returnDate || 'OW'} pax=${opts.passengers} cabin=${kiwiCabin}`,
+    );
+    const resp = await fetch(
+      `https://api.skypicker.com/umbrella/v2/graphql?featureName=${featureName}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': GOOGLE_FLIGHTS_USER_AGENTS[0],
+          'Accept-Language': 'pt-BR,pt;q=0.9',
+        },
+        body: JSON.stringify({
+          query,
+          variables: {
+            search: {
+              itinerary: itineraryInput,
+              passengers: {adults: opts.passengers, children: 0, infants: 0},
+              cabinClass: {cabinClass: kiwiCabin, applyMixedClasses: false},
+            },
+            filter: filterInput,
+            options: {
+              currency: 'BRL',
+              locale: 'br',
+              partner: 'skypicker',
+              sortBy: 'PRICE',
+              storeSearch: false,
+            },
+          },
+        }),
+        signal: AbortSignal.timeout(12_000),
+      },
+    );
+
+    if (!resp.ok) {
+      console.warn(`[Flights Cascade] Layer 3 (Kiwi/Skypicker) HTTP ${resp.status}`);
+      return null;
+    }
+
+    const json = (await resp.json()) as {
+      data?: {
+        returnItineraries?: {itineraries?: KiwiItineraryNode[]};
+        onewayItineraries?: {itineraries?: KiwiItineraryNode[]};
+      };
+    };
+    const rawList = isRT
+      ? json?.data?.returnItineraries?.itineraries || []
+      : json?.data?.onewayItineraries?.itineraries || [];
+
+    const flights: ParsedLiveFlight[] = [];
+    const seenKeys = new Set<string>();
+
+    for (const item of rawList) {
+      const priceBrl = Math.round(Number(item?.price?.amount || 0));
+      if (!Number.isFinite(priceBrl) || priceBrl <= 0) continue;
+
+      const primarySector = isRT ? item.outbound : item.sector;
+      const sectorSegments = Array.isArray(primarySector?.sectorSegments)
+        ? primarySector!.sectorSegments.map((s) => s.segment).filter((s): s is NonNullable<KiwiSectorSegment['segment']> => Boolean(s))
+        : [];
+      if (sectorSegments.length === 0) continue;
+
+      const carrierCodes = Array.from(
+        new Set(
+          sectorSegments
+            .map((s) => String(s.carrier?.code || '').trim().toUpperCase())
+            .filter(Boolean),
+        ),
+      );
+      const airlineNames = Array.from(
+        new Set(
+          sectorSegments
+            .map((s) => String(s.carrier?.name || s.carrier?.code || '').trim())
+            .filter(Boolean),
+        ),
+      );
+      const isMultiAirline = carrierCodes.length > 1;
+      const carrierCode = carrierCodes[0] || 'MULTI';
+
+      const flightNumbers = sectorSegments
+        .map((s) => {
+          const c = String(s.carrier?.code || '').trim().toUpperCase();
+          const n = String(s.code || '').trim();
+          return c && n ? `${c} ${n}` : '';
+        })
+        .filter(Boolean);
+      const flightNumber = flightNumbers.length > 0 ? flightNumbers.join(' + ') : `${carrierCode} —`;
+
+      const firstSeg = sectorSegments[0];
+      const lastSeg = sectorSegments[sectorSegments.length - 1];
+      const departureTime = formatKiwiLocalTime(firstSeg.source?.localTime);
+      const arrivalTime = `${formatKiwiLocalTime(lastSeg.destination?.localTime)}${computeIsoLocalDayOffsetSuffix(firstSeg.source?.localTime, lastSeg.destination?.localTime)}`;
+      const sectorDurationSec = Number(primarySector?.duration || 0);
+      const durationMinutes =
+        sectorDurationSec > 0
+          ? Math.round(sectorDurationSec / 60)
+          : Math.round(
+              sectorSegments.reduce((acc, s) => acc + Number(s.duration || 0), 0) / 60,
+            );
+      const stops = Math.max(0, sectorSegments.length - 1);
+      const stopAirports = sectorSegments
+        .slice(0, -1)
+        .map((s) => String(s.destination?.station?.code || '').trim().toUpperCase())
+        .filter(Boolean);
+
+      const dedupeKey = `${carrierCode}|${flightNumber}|${departureTime}|${arrivalTime}|${priceBrl}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+
+      flights.push({
+        carrierCode,
+        airlineNames: airlineNames.length > 0 ? airlineNames : [carrierCode],
+        isMultiAirline,
+        flightNumber,
+        departureTime,
+        arrivalTime,
+        durationMinutes,
+        stops,
+        stopAirports,
+        priceBrl,
+      });
+    }
+
+    flights.sort((a, b) => a.priceBrl - b.priceBrl);
+
+    if (flights.length > 0) {
+      const nowIso = new Date().toISOString();
+      console.log(
+        `[Flights Cascade] Layer 3 (Kiwi/Skypicker) SUCCESS route=${opts.originIata}->${opts.destIata} flights=${flights.length} minBrl=${flights[0].priceBrl}`,
+      );
+      return {
+        flights,
+        historyPoints: [],
+        fetchedAt: nowIso,
+        providerSource: 'kiwi_fallback',
+        isAlternativeProvider: true,
+        stale: false,
+        cachedAt: nowIso,
+      };
+    }
+
+    console.warn(
+      `[Flights Cascade] Layer 3 (Kiwi/Skypicker) returned 0 flights for ${opts.originIata}->${opts.destIata}`,
+    );
+  } catch (err) {
+    console.warn(
+      `[Flights Cascade] Layer 3 (Kiwi/Skypicker) error: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  return null;
+}
+
+async function runFlightFallbackCascade(
+  opts: FlightSearchLegOpts,
+  cacheKey: string,
+  cached: FlightCacheEntry | undefined,
+  triggerReason: string,
+  primaryError: FlightProviderError | null,
+  skipGoogleRpc = false,
+): Promise<LiveFlightsCachePayload> {
+  const hasUsableCache = Boolean(cached && cached.data.flights.length > 0);
+
+  // Layer 1: Direct Google Flights RPC (batchexecute / GetShoppingResults)
+  if (!skipGoogleRpc) {
+    const rpcPayload = await fetchGoogleFlightsViaRpc(opts, false);
+    if (rpcPayload && rpcPayload.flights.length > 0) {
+      resetGoogleFlightsCooldown();
+      saveFlightPayloadToCache(cacheKey, rpcPayload);
+      return rpcPayload;
+    }
+  }
+
+  // Layer 2: Optional Cloudflare Worker IP Relay (FLIGHTS_PROXY_URL)
+  const proxyPayload = await fetchGoogleFlightsViaProxy(opts);
+  if (proxyPayload && proxyPayload.flights.length > 0) {
+    saveFlightPayloadToCache(cacheKey, proxyPayload);
+    return proxyPayload;
+  }
+
+  // Layer 3: Alternative Provider Fallback (Kiwi / Skypicker Public GraphQL)
+  const kiwiPayload = await fetchFlightsViaKiwiFallback(opts);
+  if (kiwiPayload && kiwiPayload.flights.length > 0) {
+    saveFlightPayloadToCache(cacheKey, kiwiPayload);
+    return kiwiPayload;
+  }
+
+  // Layer 4: Stale-if-error cache fallback (even if expired)
+  if (hasUsableCache) {
+    const activeCooldown = getGoogleFlightsCooldownInfo();
+    console.warn(
+      `[Flights Cache] Stale-if-error fallback after cascade for ${opts.originIata}->${opts.destIata} (reason=${triggerReason}, cachedAt=${cached!.cachedAt}, flights=${cached!.data.flights.length})`,
+    );
+    return buildStalePayloadFromCache(cached!, triggerReason, activeCooldown);
+  }
+
+  if (primaryError) {
+    throw primaryError;
+  }
+
+  // Only reach here if Google HTML returned 0 flights without error AND all fallback layers also returned 0 flights
+  const nowIso = new Date().toISOString();
+  return {
+    flights: [],
+    historyPoints: [],
+    fetchedAt: nowIso,
+    providerSource: 'google_html',
+    isAlternativeProvider: false,
+    stale: false,
+    cachedAt: nowIso,
+  };
+}
+
+async function fetchLiveGoogleFlights(opts: FlightSearchLegOpts): Promise<LiveFlightsCachePayload> {
   const cacheKey = `${opts.originIata}|${opts.destIata}|${opts.departureDate}|${opts.returnDate || ''}|${opts.tripType}|${opts.passengers}|${opts.cabinClass}`;
   const nowMs = Date.now();
   const cached = flightLiveCache.get(cacheKey);
   const hasUsableCache = Boolean(cached && cached.data.flights.length > 0);
   const cooldown = getGoogleFlightsCooldownInfo(nowMs);
 
-  // 1. Fresh cache hit (60 min TTL) when not explicitly forcing a live refresh
+  // 0. Fresh cache hit (6h TTL) when not explicitly forcing a live refresh
   if (!opts.forceRefresh && hasUsableCache && cached!.expiresAt > nowMs) {
     console.log(
-      `[Flights GoogleVoos] Cache HIT (fresh) ${opts.originIata}->${opts.destIata} (${opts.departureDate}${opts.returnDate ? ` / ${opts.returnDate}` : ''}): ${cached!.data.flights.length} voos`,
+      `[Flights GoogleVoos] Cache HIT (fresh 6h, source=${cached!.data.providerSource || 'google_html'}) ${opts.originIata}->${opts.destIata} (${opts.departureDate}${opts.returnDate ? ` / ${opts.returnDate}` : ''}): ${cached!.data.flights.length} voos`,
     );
     return {
       ...cached!.data,
@@ -719,34 +1433,38 @@ async function fetchLiveGoogleFlights(opts: {
     };
   }
 
-  // 2. Anti-block circuit breaker active: DO NOT hit Google Flights during cooldown
+  // Anti-block circuit breaker active for direct Render->Google HTML:
+  // Skip direct Google HTML hit, immediately run Layer 2 (FLIGHTS_PROXY_URL) -> Layer 3 (Kiwi) -> Layer 4 (Stale Cache)
   if (cooldown.active) {
-    if (hasUsableCache) {
-      console.warn(
-        `[Flights Cooldown] Active (${cooldown.remainingSec}s left, reason=${cooldown.reason}) — serving stale cache for ${opts.originIata}->${opts.destIata} (cachedAt=${cached!.cachedAt})`,
-      );
-      return buildStalePayloadFromCache(cached!, cooldown.reason || 'GOOGLE_BOT_CHALLENGE', cooldown);
-    }
-    const waitLabel = formatCooldownRemainingPtBr(cooldown.remainingSec);
     console.warn(
-      `[Flights Cooldown] Active (${cooldown.remainingSec}s left) and no cached data for ${opts.originIata}->${opts.destIata}`,
+      `[Flights Cooldown] Active (${cooldown.remainingSec}s left, reason=${cooldown.reason}) — bypassing direct Google HTML and running fallback cascade for ${opts.originIata}->${opts.destIata}`,
     );
-    throw new FlightProviderError({
+    const waitLabel = formatCooldownRemainingPtBr(cooldown.remainingSec);
+    const cooldownErr = new FlightProviderError({
       httpStatus: 503,
       code: 'GOOGLE_BOT_CHALLENGE',
       isAvailabilityNotice: true,
       cooldownUntil: cooldown.untilIso,
       retryAfterSec: cooldown.remainingSec,
-      message: `O Google Voos limitou temporariamente novas consultas deste servidor. Para evitar bloqueio prolongado, novas buscas ao vivo serão liberadas em ${waitLabel}.`,
+      message: `O Google Voos limitou temporariamente novas consultas deste servidor. Novas buscas diretas serão liberadas em ${waitLabel}.`,
       detail: `cooldownActive=true reason=${cooldown.reason} remainingSec=${cooldown.remainingSec}`,
     });
+    return await runFlightFallbackCascade(
+      opts,
+      cacheKey,
+      cached,
+      cooldown.reason || 'GOOGLE_BOT_CHALLENGE',
+      cooldownErr,
+      true,
+    );
   }
 
   const primaryUrl = buildGoogleFlightsTfsUrl(opts);
   const minimalFallbackUrl = buildGoogleFlightsTfsUrl({...opts, minimalQuery: true});
   let retryWithoutExtraFilters = false;
   let lastError: FlightProviderError | null = null;
-  let data: unknown[] | null = null;
+  let extractedData: unknown[] | null = null;
+  let sawEmptyZeroFlightsHtml = false;
 
   for (let attempt = 0; attempt < 2; attempt++) {
     const useMinimal = attempt > 0 && retryWithoutExtraFilters;
@@ -804,19 +1522,19 @@ async function fetchLiveGoogleFlights(opts: {
           : `O provedor Google Voos retornou HTTP ${resp.status} ao consultar ${opts.originIata} → ${opts.destIata}.`,
         detail: bodyPreview,
       });
-      // Never hammer Google with a second immediate attempt after 429/403
       if (isBlockedHttp) break;
       continue;
     }
 
     const isBotChallenge =
+      /\/sgsync\b/i.test(resp.url) ||
       /<title>\s*Verifying\.\.\.\s*<\/title>/i.test(html) ||
       /Verifying your request|Please wait while we verify your session/i.test(html) ||
       (html.length < 150_000 && /SG_SS/i.test(html) && !html.includes('AF_initDataCallback'));
 
     if (isBotChallenge) {
       console.warn(
-        `[Flights GoogleVoos] Bot verification challenge detected on attempt=${attempt + 1} (bytes=${html.length}, title="${pageTitle}")`,
+        `[Flights GoogleVoos] Bot verification challenge detected on attempt=${attempt + 1} (bytes=${html.length}, title="${pageTitle}", url="${resp.url.slice(0, 90)}")`,
       );
       const tripped = tripGoogleFlightsCooldown('GOOGLE_BOT_CHALLENGE');
       lastError = new FlightProviderError({
@@ -828,7 +1546,6 @@ async function fetchLiveGoogleFlights(opts: {
         message: `O Google Voos limitou novas consultas temporariamente para o servidor. Aguarde ${formatCooldownRemainingPtBr(tripped.remainingSec)} antes de tentar novamente.`,
         detail: `title="${pageTitle}", bytes=${html.length}`,
       });
-      // Immediately stop retrying to avoid escalating IP block on Render
       break;
     }
 
@@ -899,7 +1616,9 @@ async function fetchLiveGoogleFlights(opts: {
           lastError = friendlyCode13Error;
           continue;
         }
-        throw friendlyCode13Error;
+        // Still try fallback cascade (Kiwi may already have fares published even if Google returns ErrorResponse 13!)
+        lastError = friendlyCode13Error;
+        break;
       }
 
       if (isOutOfHorizon) {
@@ -927,7 +1646,8 @@ async function fetchLiveGoogleFlights(opts: {
         lastError = fallbackError;
         continue;
       }
-      throw fallbackError;
+      lastError = fallbackError;
+      break;
     }
 
     if (!extracted.data) {
@@ -945,168 +1665,57 @@ async function fetchLiveGoogleFlights(opts: {
       continue;
     }
 
-    data = extracted.data;
+    const parsedCandidate = parseGoogleFlightsDataArray(extracted.data);
+    console.log(
+      `[Flights GoogleVoos] Extracted route=${opts.originIata}->${opts.destIata} dep=${opts.departureDate} ret=${opts.returnDate || 'OW'} bestRaw=${parsedCandidate.bestRawCount} otherRaw=${parsedCandidate.otherRawCount} parsedFlights=${parsedCandidate.flights.length} minBrl=${parsedCandidate.flights[0]?.priceBrl ?? 0}`,
+    );
+
+    if (parsedCandidate.flights.length > 0) {
+      extractedData = extracted.data;
+      resetGoogleFlightsCooldown();
+      const nowIso = new Date().toISOString();
+      const payload: LiveFlightsCachePayload = {
+        flights: parsedCandidate.flights,
+        historyPoints: parsedCandidate.historyPoints,
+        typicalPriceLow: parsedCandidate.typicalPriceLow,
+        typicalPriceHigh: parsedCandidate.typicalPriceHigh,
+        fetchedAt: nowIso,
+        providerSource: 'google_html',
+        isAlternativeProvider: false,
+        stale: false,
+        cachedAt: nowIso,
+      };
+      saveFlightPayloadToCache(cacheKey, payload);
+      return payload;
+    }
+
+    // Soft empty SSR shell (ds:1 had 0 offers) — retry once with minimal query, then cascade to RPC/Proxy/Kiwi!
+    sawEmptyZeroFlightsHtml = true;
+    console.warn(
+      `[Flights GoogleVoos] ds:1 returned 0 parsed flights on attempt=${attempt + 1} for ${opts.originIata}->${opts.destIata} — will cascade if retry also empty`,
+    );
+    if (attempt === 0) {
+      retryWithoutExtraFilters = true;
+      continue;
+    }
     break;
   }
 
-  if (!data) {
-    // Stale-if-error fallback: return last cached flights (even if expired) on bot challenge / 429 / 403 or transient upstream outage
-    if (hasUsableCache && (isBlockOrRateLimitError(lastError) || lastError?.code === 'UPSTREAM_TIMEOUT')) {
-      const activeCooldown = getGoogleFlightsCooldownInfo();
-      const reason = lastError?.code || 'GOOGLE_BOT_CHALLENGE';
-      console.warn(
-        `[Flights Cache] Stale-if-error fallback for ${opts.originIata}->${opts.destIata} (reason=${reason}, cachedAt=${cached!.cachedAt}, flights=${cached!.data.flights.length})`,
-      );
-      return buildStalePayloadFromCache(cached!, reason, activeCooldown);
-    }
-    throw (
-      lastError ||
-      new FlightProviderError({
-        httpStatus: 502,
-        code: 'GOOGLE_FETCH_FAILED',
-        message: 'Não foi possível extrair os dados de tarifas ao vivo do Google Voos.',
-      })
-    );
-  }
-
-  // Successful live fetch resets anti-block streak
-  resetGoogleFlightsCooldown();
-
-  const bestArr = Array.isArray((data[2] as unknown[])?.[0]) ? ((data[2] as unknown[])[0] as unknown[]) : [];
-  const otherArr = Array.isArray((data[3] as unknown[])?.[0]) ? ((data[3] as unknown[])[0] as unknown[]) : [];
-  const flights: ParsedLiveFlight[] = [];
-  const seenKeys = new Set<string>();
-
-  for (const rawItem of [...bestArr, ...otherArr]) {
-    if (!Array.isArray(rawItem) || !Array.isArray(rawItem[0])) continue;
-    const info = rawItem[0] as unknown[];
-    const priceTuple = Array.isArray(rawItem[1]) && Array.isArray((rawItem[1] as unknown[])[0])
-      ? ((rawItem[1] as unknown[])[0] as unknown[])
-      : [];
-    const priceBrl = typeof priceTuple[1] === 'number' ? Math.round(priceTuple[1]) : 0;
-    if (priceBrl <= 0) continue;
-
-    const segments = Array.isArray(info[2]) ? (info[2] as unknown[][]) : [];
-    const rawCarrierCode = typeof info[0] === 'string' ? info[0] : '';
-    const airlineNames = Array.isArray(info[1])
-      ? (info[1] as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
-      : [];
-    const firstSegCarrier =
-      segments[0] && Array.isArray(segments[0][22]) && typeof segments[0][22][0] === 'string'
-        ? String(segments[0][22][0]).toUpperCase()
-        : '';
-    const isMultiAirline =
-      rawCarrierCode.toLowerCase() === 'multi' || airlineNames.length > 1 || !rawCarrierCode;
-    const carrierCode = isMultiAirline ? firstSegCarrier || 'MULTI' : rawCarrierCode.toUpperCase();
-
-    const flightNumbers = segments
-      .map((seg) => {
-        const meta = Array.isArray(seg[22]) ? seg[22] : [];
-        const c = typeof meta[0] === 'string' ? meta[0].toUpperCase() : '';
-        const n = typeof meta[1] === 'string' || typeof meta[1] === 'number' ? String(meta[1]) : '';
-        return c && n ? `${c} ${n}` : '';
-      })
-      .filter(Boolean);
-
-    const flightNumber = flightNumbers.length > 0 ? flightNumbers.join(' + ') : `${carrierCode} —`;
-    const aircraft =
-      segments[0] && typeof segments[0][17] === 'string' && segments[0][17].trim()
-        ? segments[0][17].trim()
-        : undefined;
-    const departureTime = formatGoogleHm(info[5]);
-    const arrivalTime = `${formatGoogleHm(info[8])}${computeDayOffsetSuffix(info[4], info[7])}`;
-    const durationMinutes = typeof info[9] === 'number' && info[9] > 0 ? Math.round(info[9]) : 0;
-    const stops = Math.max(0, segments.length - 1);
-    const stopAirports = segments
-      .slice(0, -1)
-      .map((seg) => (typeof seg[6] === 'string' ? seg[6].toUpperCase() : ''))
-      .filter(Boolean);
-
-    const dedupeKey = `${carrierCode}|${flightNumber}|${departureTime}|${arrivalTime}|${priceBrl}`;
-    if (seenKeys.has(dedupeKey)) continue;
-    seenKeys.add(dedupeKey);
-
-    flights.push({
-      carrierCode,
-      airlineNames: airlineNames.length > 0 ? airlineNames : [carrierCode],
-      isMultiAirline,
-      flightNumber,
-      aircraft,
-      departureTime,
-      arrivalTime,
-      durationMinutes,
-      stops,
-      stopAirports,
-      priceBrl,
-    });
-  }
-
-  const insights = Array.isArray(data[5]) ? (data[5] as unknown[]) : [];
-  const typicalPriceLow =
-    Array.isArray(insights[4]) && typeof (insights[4] as unknown[])[1] === 'number'
-      ? Math.round(Number((insights[4] as unknown[])[1]))
-      : undefined;
-  const typicalPriceHigh =
-    Array.isArray(insights[5]) && typeof (insights[5] as unknown[])[1] === 'number'
-      ? Math.round(Number((insights[5] as unknown[])[1]))
-      : undefined;
-  const historyRaw =
-    Array.isArray(insights[10]) && Array.isArray((insights[10] as unknown[])[0])
-      ? ((insights[10] as unknown[])[0] as unknown[])
-      : [];
-  const historyPoints: Array<{timestampMs: number; priceBrl: number}> = [];
-  for (const pt of historyRaw) {
-    if (Array.isArray(pt) && typeof pt[0] === 'number' && typeof pt[1] === 'number' && pt[1] > 0) {
-      historyPoints.push({timestampMs: pt[0], priceBrl: Math.round(pt[1])});
-    }
-  }
-
-  const nowIso = new Date().toISOString();
-  const payload: LiveFlightsCachePayload = {
-    flights,
-    historyPoints,
-    typicalPriceLow,
-    typicalPriceHigh,
-    fetchedAt: nowIso,
-    stale: false,
-    cachedAt: nowIso,
-  };
-
-  console.log(
-    `[Flights GoogleVoos] Extracted route=${opts.originIata}->${opts.destIata} dep=${opts.departureDate} ret=${opts.returnDate || 'OW'} bestRaw=${bestArr.length} otherRaw=${otherArr.length} parsedFlights=${flights.length} minBrl=${flights[0]?.priceBrl ?? 0}`,
+  // Cascade: Layer 1 (Google RPC) -> Layer 2 (FLIGHTS_PROXY_URL) -> Layer 3 (Kiwi/Skypicker) -> Layer 4 (Stale Cache)
+  const triggerReason =
+    lastError?.code || (sawEmptyZeroFlightsHtml ? 'GOOGLE_EMPTY_RESULTS' : 'GOOGLE_FETCH_FAILED');
+  console.warn(
+    `[Flights Cascade] Direct Google HTML yielded no flights (${triggerReason}) for ${opts.originIata}->${opts.destIata} — running fallback cascade`,
   );
 
-  // Never overwrite good cache with empty responses; keep successful entries for 60 min fresh + 7d stale fallback
-  if (flights.length > 0) {
-    const nowTs = Date.now();
-    for (const [k, entry] of flightLiveCache.entries()) {
-      if (nowTs - entry.cachedAtMs > FLIGHT_CACHE_STALE_MAX_AGE_MS) {
-        flightLiveCache.delete(k);
-      }
-    }
-    while (flightLiveCache.size >= FLIGHT_CACHE_MAX_ENTRIES) {
-      const oldestKey = flightLiveCache.keys().next().value;
-      if (oldestKey === undefined) break;
-      flightLiveCache.delete(oldestKey);
-    }
-    // Re-insert so Map maintains LRU recency order
-    flightLiveCache.delete(cacheKey);
-    flightLiveCache.set(cacheKey, {
-      cachedAt: nowIso,
-      cachedAtMs: nowTs,
-      expiresAt: nowTs + FLIGHT_CACHE_TTL_MS,
-      data: {
-        flights,
-        historyPoints,
-        typicalPriceLow,
-        typicalPriceHigh,
-        fetchedAt: nowIso,
-      },
-    });
-    scheduleFlightCachePersist();
-  }
-
-  return payload;
+  return await runFlightFallbackCascade(
+    opts,
+    cacheKey,
+    cached,
+    triggerReason,
+    extractedData ? null : lastError,
+    false,
+  );
 }
 
 function suggestBestInternationalHub(domestic: Airport, foreign: Airport): Airport {
@@ -1712,6 +2321,26 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
       sourcePayloads.find((p) => typeof p.cooldownRemainingSec === 'number')?.cooldownRemainingSec ||
       (activeCooldown.active ? activeCooldown.remainingSec : undefined);
 
+    const resolvedSource: FlightProviderSource =
+      sourcePayloads.find((p) => p.providerSource === 'kiwi_fallback')?.providerSource ||
+      sourcePayloads.find((p) => p.providerSource === 'google_proxy')?.providerSource ||
+      sourcePayloads.find((p) => p.providerSource === 'google_rpc')?.providerSource ||
+      'google_html';
+    const isAlternativeProvider =
+      resolvedSource === 'kiwi_fallback' ||
+      sourcePayloads.some((p) => p.isAlternativeProvider === true);
+    const providerName = isStaleResponse
+      ? isAlternativeProvider
+        ? 'Kiwi / Skypicker (Cache Recente)'
+        : 'Google Voos (Cache Recente)'
+      : resolvedSource === 'kiwi_fallback'
+        ? 'Kiwi / Skypicker (Fonte Alternativa)'
+        : resolvedSource === 'google_proxy'
+          ? 'Google Voos via Relay (Tarifas Ao Vivo)'
+          : resolvedSource === 'google_rpc'
+            ? 'Google Voos RPC (Tarifas Ao Vivo)'
+            : 'Google Voos (Tarifas Ao Vivo)';
+
     const result: FlightComparisonResult = {
       scope,
       origin,
@@ -1742,9 +2371,9 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
       cooldownUntil,
       cooldownRemainingSec,
       googleFlightsAllUrl,
-      providerName: isStaleResponse
-        ? 'Google Voos (Cache Recente)'
-        : 'Google Voos (Tarifas Ao Vivo)',
+      providerName,
+      providerSource: resolvedSource,
+      isAlternativeProvider,
       providerWarning,
       avoidThirdParty,
       totalBeforeThirdPartyFilter: offers.length,
@@ -1752,7 +2381,7 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
     };
 
     console.log(
-      `[Flights Compare] Response OK route=${origin.iata}->${destination.iata} dep=${departureDate} ret=${effectiveReturnDate || 'OW'} offers=${offers.length} lowestPrice=${lowestPrice} stale=${isStaleResponse} avoidThirdParty=${avoidThirdParty}`,
+      `[Flights Compare] Response OK route=${origin.iata}->${destination.iata} dep=${departureDate} ret=${effectiveReturnDate || 'OW'} offers=${offers.length} lowestPrice=${lowestPrice} source=${resolvedSource} stale=${isStaleResponse} avoidThirdParty=${avoidThirdParty}`,
     );
 
     res.json(result);

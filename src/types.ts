@@ -504,6 +504,8 @@ export interface FlightComparisonResult {
   groundingSources?: FlightGroundingSource[];
   liveSearchSummary?: string;
   providerName?: string;
+  providerSource?: 'google_html' | 'google_rpc' | 'google_proxy' | 'kiwi_fallback';
+  isAlternativeProvider?: boolean;
   providerWarning?: string;
   avoidThirdParty?: boolean;
   totalBeforeThirdPartyFilter?: number;
