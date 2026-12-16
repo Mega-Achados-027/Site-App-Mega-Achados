@@ -14,13 +14,21 @@ function pickEncoding(req: Request): 'br' | 'gzip' | null {
   return null;
 }
 
+const STATIC_ASSET_PATH_RE =
+  /^\/assets\/|\.(?:js|mjs|cjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot)$/i;
+
 /**
  * Native Node zlib (Brotli + Gzip) Express compression middleware.
- * Zero extra dependencies; compresses JSON, HTML, JS, CSS, SVG, and static streams >= 512 bytes.
+ * Compresses dynamic API/JSON/HTML responses >= 512 bytes while bypassing static assets
+ * so express.static streams directly without backpressure stalls.
  */
 export function httpCompressionMiddleware() {
   return (req: Request, res: Response, next: NextFunction) => {
-    if (req.method === 'HEAD' || req.headers.upgrade) {
+    if (
+      req.method === 'HEAD' ||
+      req.headers.upgrade ||
+      STATIC_ASSET_PATH_RE.test(req.path || '')
+    ) {
       next();
       return;
     }
@@ -103,14 +111,29 @@ export function httpCompressionMiddleware() {
           : zlib.createGzip({level: 6});
 
       compressor.on('data', (chunk: Buffer) => {
-        origWrite(chunk);
+        if (!origWrite(chunk) && compressor) {
+          compressor.pause();
+          res.once('drain', () => {
+            compressor?.resume();
+          });
+        }
+      });
+      compressor.on('drain', () => {
+        res.emit('drain');
       });
       compressor.on('end', () => {
-        origEnd();
+        if (!res.writableEnded) {
+          origEnd();
+        }
       });
       compressor.on('error', () => {
         if (!res.writableEnded) {
           origEnd();
+        }
+      });
+      res.once('close', () => {
+        if (compressor && !compressor.destroyed) {
+          compressor.destroy();
         }
       });
 

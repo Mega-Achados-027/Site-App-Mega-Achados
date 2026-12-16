@@ -395,6 +395,37 @@ radarEngine.pruneExpiredAndInvalidDeals(false);
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+
+  const isProduction = process.env.NODE_ENV === 'production';
+  const distPath = path.resolve(__dirname, 'dist');
+
+  // Serve built static files (/assets/*, JS, CSS, images, icons) FIRST before any compression,
+  // JSON parsing, auth, logging, or API middleware so asset streams never stall in pending state.
+  if (isProduction) {
+    app.use(
+      express.static(distPath, {
+        etag: true,
+        lastModified: true,
+        fallthrough: true,
+        setHeaders: (res, filePath) => {
+          const normalized = filePath.replace(/\\/g, '/');
+          if (normalized.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (
+            normalized.endsWith('/index.html') ||
+            normalized.endsWith('/sw.js') ||
+            normalized.endsWith('/registerSW.js') ||
+            normalized.endsWith('/dev-sw.js')
+          ) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+          }
+        },
+      }),
+    );
+  }
+
   app.use(httpCompressionMiddleware());
   app.use(express.json({limit: '2mb'}));
   app.use(
@@ -942,8 +973,8 @@ async function startServer() {
     }
   }, 3000);
 
-  // Vite middleware in development, static dist in production
-  if (process.env.NODE_ENV !== 'production') {
+  // Vite middleware in development, SPA fallback in production (static dist is already mounted at top)
+  if (!isProduction) {
     const {createServer: createViteServer} = await import('vite');
     const vite = await createViteServer({
       server: {
@@ -956,29 +987,6 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
-    app.use(
-      express.static(distPath, {
-        etag: true,
-        lastModified: true,
-        setHeaders: (res, filePath) => {
-          const normalized = filePath.replace(/\\/g, '/');
-          if (normalized.includes('/assets/')) {
-            // Vite hashed bundles are immutable — cache for 1 year to slash repeat downloads
-            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-          } else if (
-            normalized.endsWith('/index.html') ||
-            normalized.endsWith('/sw.js') ||
-            normalized.endsWith('/registerSW.js') ||
-            normalized.endsWith('/dev-sw.js')
-          ) {
-            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-          } else {
-            res.setHeader('Cache-Control', 'public, max-age=86400');
-          }
-        },
-      }),
-    );
     app.get('/dev-sw.js', (_req, res) => {
       res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
@@ -986,7 +994,14 @@ async function startServer() {
         "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',()=>{self.registration.unregister().catch(()=>{});});",
       );
     });
-    app.get('*', (_req, res) => {
+    const STATIC_OR_API_NON_SPA_RE =
+      /^\/(?:assets|api)\/|\.(?:js|mjs|cjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|json|webmanifest|txt|xml)$/i;
+    app.get('*', (req, res) => {
+      const reqPath = req.path || '';
+      if (STATIC_OR_API_NON_SPA_RE.test(reqPath)) {
+        res.status(404).type('text/plain').send('Not Found');
+        return;
+      }
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(distPath, 'index.html'));
     });
