@@ -5,26 +5,7 @@ import type {
   WhatsappChannelMirrorConfig,
   WhatsappGroupMirrorConfig,
 } from '../types.ts';
-import {
-  type CloudBotIntegrationSnapshot,
-  computeBotIntegrationSignature,
-  computeMirrorConfigSignature,
-  countResolvedMirrorJids,
-  isBotIntegrationDefault,
-  isCloudVaultPermissionDenied,
-  isMirrorConfigDefault,
-  readBotIntegrationFromCloud,
-  readWhatsappMirrorFromCloud,
-  readWhatsappSessionFromCloud,
-  restoreBotIntegrationFromCloud,
-  restoreMlSessionFromCloud,
-  restoreWhatsappMirrorFromCloud,
-  restoreWhatsappSessionFromCloud,
-  saveBotIntegrationToCloud,
-  saveMlSessionToCloud,
-  saveWhatsappMirrorToCloud,
-  saveWhatsappSessionToCloud,
-} from '../utils/cloudSessionVault.ts';
+import type {CloudBotIntegrationSnapshot} from '../utils/cloudSessionVault.ts';
 
 /**
  * Automatically keeps the admin's WhatsApp QR session, Mercado Livre Link Builder
@@ -106,6 +87,27 @@ export function useCloudSessionSync() {
       try {
         const headers = await getAdminAuthHeaders();
         if (cancelled || !headers.Authorization) return;
+
+        const {
+          computeBotIntegrationSignature,
+          computeMirrorConfigSignature,
+          countResolvedMirrorJids,
+          isBotIntegrationDefault,
+          isCloudVaultPermissionDenied,
+          isMirrorConfigDefault,
+          readBotIntegrationFromCloud,
+          readWhatsappMirrorFromCloud,
+          readWhatsappSessionFromCloud,
+          restoreBotIntegrationFromCloud,
+          restoreMlSessionFromCloud,
+          restoreWhatsappMirrorFromCloud,
+          restoreWhatsappSessionFromCloud,
+          saveBotIntegrationToCloud,
+          saveMlSessionToCloud,
+          saveWhatsappMirrorToCloud,
+          saveWhatsappSessionToCloud,
+        } = await import('../utils/cloudSessionVault.ts');
+        if (cancelled) return;
 
         // 1. Check WhatsApp status first to obtain the current serverBootId & auto-heal any unexpected drop
         let currentBootId = 'default-boot';
@@ -515,7 +517,28 @@ export function useCloudSessionSync() {
       }
     };
 
-    void runSync(true);
+    // Defer initial cloud-state sync until after first paint / browser idle so it
+    // never blocks or competes with initial layout rendering.
+    let initialTimerId: number | null = null;
+    let initialIdleId: number | null = null;
+    const triggerInitialSync = () => {
+      if (cancelled) return;
+      void runSync(true);
+    };
+
+    const winWithIdle =
+      typeof window !== 'undefined'
+        ? (window as Window & {
+            requestIdleCallback?: (cb: () => void, opts?: {timeout: number}) => number;
+            cancelIdleCallback?: (id: number) => void;
+          })
+        : null;
+
+    if (winWithIdle && typeof winWithIdle.requestIdleCallback === 'function') {
+      initialIdleId = winWithIdle.requestIdleCallback(triggerInitialSync, {timeout: 1800});
+    } else if (typeof window !== 'undefined') {
+      initialTimerId = window.setTimeout(triggerInitialSync, 1200);
+    }
 
     const handleVisibilityOrOnline = () => {
       if (document.visibilityState === 'hidden') return;
@@ -534,6 +557,12 @@ export function useCloudSessionSync() {
 
     return () => {
       cancelled = true;
+      if (initialTimerId !== null) {
+        window.clearTimeout(initialTimerId);
+      }
+      if (initialIdleId !== null && winWithIdle && typeof winWithIdle.cancelIdleCallback === 'function') {
+        winWithIdle.cancelIdleCallback(initialIdleId);
+      }
       window.removeEventListener('megaachados:mirror-cloud-synced', handleMirrorSyncedEvent);
       window.removeEventListener(
         'megaachados:bot-integration-cloud-synced',

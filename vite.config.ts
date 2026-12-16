@@ -130,6 +130,14 @@ export default defineConfig(() => {
     },
     build: {
       chunkSizeWarningLimit: 600,
+      modulePreload: {
+        polyfill: true,
+        resolveDependencies: (_filename, deps) =>
+          deps.filter(
+            (dep) =>
+              !/(?:vendor-charts|app-bot-automation|app-comparison-views)/.test(dep),
+          ),
+      },
       rolldownOptions: {
         output: {
           codeSplitting: {
@@ -166,12 +174,12 @@ export default defineConfig(() => {
               },
               {
                 name: 'app-bot-automation',
-                test: /src[\\/]components[\\/](BotAutomationView|AdminWhatsAppDirectQrPanel|AdminWhatsAppForwarderView|AdminWhatsAppGroupMirrorPanel|AdminWhatsAppChannelMirrorPanel|AdminMercadoLivreConnector|WhatsAppWebhookTutorialPanel|WhatsAppConnectionHealthMonitor|MessagePerformanceMonitor|BotSyncStatusMonitor)/,
+                test: /src[\\/]components[\\/](BotAutomationView|AdminWhatsAppDirectQrPanel|AdminWhatsAppForwarderView|AdminWhatsAppGroupMirrorPanel|AdminWhatsAppChannelMirrorPanel|AdminMercadoLivreConnector|WhatsAppWebhookTutorialPanel|WhatsAppConnectionHealthMonitor|MessagePerformanceMonitor|BotSyncStatusMonitor|AdminManualDealPublisherPanel)/,
                 priority: 15,
               },
               {
                 name: 'app-comparison-views',
-                test: /src[\\/]components[\\/](TravelFlightsView|CustomerLinkCompareView|QuickCompareView|CouponsView|MemberDealsView|StoresAffiliatesView|SavingsReportView|AlertsInboxView)/,
+                test: /src[\\/]components[\\/](TravelFlightsView|CustomerLinkCompareView|QuickCompareView|SavingsReportView|PriceHistoryPanel)/,
                 priority: 12,
               },
             ],

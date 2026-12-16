@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useMemo, useState} from 'react';
+import React, {Suspense, lazy, useCallback, useEffect, useMemo, useState} from 'react';
 import {
   BarChart3,
   Bell,
@@ -58,20 +58,71 @@ import {
 import {PWAInstallButton} from './components/PWAInstallButton.tsx';
 import {OfflineIndicator} from './components/OfflineIndicator.tsx';
 import {ProductImage, isValidImageUrl} from './components/ProductImage.tsx';
-import {PriceHistoryPanel} from './components/PriceHistoryPanel.tsx';
-import {QuickCompareView} from './components/QuickCompareView.tsx';
-import {StoresAffiliatesView} from './components/StoresAffiliatesView.tsx';
-import {AlertsInboxView} from './components/AlertsInboxView.tsx';
-import {SavingsReportView} from './components/SavingsReportView.tsx';
-import {BotAutomationView} from './components/BotAutomationView.tsx';
-import {AddProductModal} from './components/AddProductModal.tsx';
-import {ShareDealModal} from './components/ShareDealModal.tsx';
-import {TravelFlightsView} from './components/TravelFlightsView.tsx';
 import {MemberDealsView} from './components/MemberDealsView.tsx';
-import {CouponsView} from './components/CouponsView.tsx';
-import {AuthModal} from './components/AuthModal.tsx';
-import {AdminWhatsAppForwarderView} from './components/AdminWhatsAppForwarderView.tsx';
-import {CustomerLinkCompareView} from './components/CustomerLinkCompareView.tsx';
+
+// Heavy charts, bot automation, comparison screens, and on-demand modals are
+// strictly lazy-loaded so they are never downloaded on the initial home screen.
+const PriceHistoryPanel = lazy(() =>
+  import('./components/PriceHistoryPanel.tsx').then((m) => ({default: m.PriceHistoryPanel})),
+);
+const QuickCompareView = lazy(() =>
+  import('./components/QuickCompareView.tsx').then((m) => ({default: m.QuickCompareView})),
+);
+const StoresAffiliatesView = lazy(() =>
+  import('./components/StoresAffiliatesView.tsx').then((m) => ({default: m.StoresAffiliatesView})),
+);
+const AlertsInboxView = lazy(() =>
+  import('./components/AlertsInboxView.tsx').then((m) => ({default: m.AlertsInboxView})),
+);
+const SavingsReportView = lazy(() =>
+  import('./components/SavingsReportView.tsx').then((m) => ({default: m.SavingsReportView})),
+);
+const BotAutomationView = lazy(() =>
+  import('./components/BotAutomationView.tsx').then((m) => ({default: m.BotAutomationView})),
+);
+const AddProductModal = lazy(() =>
+  import('./components/AddProductModal.tsx').then((m) => ({default: m.AddProductModal})),
+);
+const ShareDealModal = lazy(() =>
+  import('./components/ShareDealModal.tsx').then((m) => ({default: m.ShareDealModal})),
+);
+const TravelFlightsView = lazy(() =>
+  import('./components/TravelFlightsView.tsx').then((m) => ({default: m.TravelFlightsView})),
+);
+const CouponsView = lazy(() =>
+  import('./components/CouponsView.tsx').then((m) => ({default: m.CouponsView})),
+);
+const AuthModal = lazy(() =>
+  import('./components/AuthModal.tsx').then((m) => ({default: m.AuthModal})),
+);
+const AdminWhatsAppForwarderView = lazy(() =>
+  import('./components/AdminWhatsAppForwarderView.tsx').then((m) => ({
+    default: m.AdminWhatsAppForwarderView,
+  })),
+);
+const CustomerLinkCompareView = lazy(() =>
+  import('./components/CustomerLinkCompareView.tsx').then((m) => ({
+    default: m.CustomerLinkCompareView,
+  })),
+);
+
+const LazyViewFallback: React.FC<{label?: string}> = ({label = 'Carregando módulo...'}) => (
+  <div
+    role="status"
+    aria-live="polite"
+    className="space-y-4 py-4"
+  >
+    <div className="flex items-center gap-2.5 text-xs font-medium text-zinc-500 dark:text-zinc-400">
+      <span className="h-3.5 w-3.5 rounded-full border-2 border-red-600/30 border-t-red-600 dark:border-yellow-400/30 dark:border-t-yellow-400 animate-spin" />
+      <span>{label}</span>
+    </div>
+    <div className="h-28 rounded-2xl bg-zinc-200/70 dark:bg-zinc-900 animate-pulse" />
+    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <div className="h-48 rounded-2xl bg-zinc-200/70 dark:bg-zinc-900 animate-pulse" />
+      <div className="h-48 rounded-2xl bg-zinc-200/70 dark:bg-zinc-900 animate-pulse" />
+    </div>
+  </div>
+);
 
 const BRAND_LOGO = '/assets/aistudio/ChatGPT_Image_17_de_set._de_2026__08_48_50_36447620.png';
 
@@ -927,28 +978,34 @@ export default function App() {
                 />
               )}
               {memberTab === 'link-compare' && (
-                <CustomerLinkCompareView
-                  stores={stores}
-                  onRequireAuth={(mode = 'login') => setAuthModalMode(mode)}
-                />
+                <Suspense fallback={<LazyViewFallback label="Carregando comparador de link..." />}>
+                  <CustomerLinkCompareView
+                    stores={stores}
+                    onRequireAuth={(mode = 'login') => setAuthModalMode(mode)}
+                  />
+                </Suspense>
               )}
               {memberTab === 'coupons' && (
-                <CouponsView
-                  coupons={coupons}
-                  stores={stores}
-                  couponMeta={couponMeta}
-                  onRefreshCoupons={handleRefreshCoupons}
-                  onVerifyCoupon={handleVerifyStoreCoupon}
-                />
+                <Suspense fallback={<LazyViewFallback label="Carregando cupons..." />}>
+                  <CouponsView
+                    coupons={coupons}
+                    stores={stores}
+                    couponMeta={couponMeta}
+                    onRefreshCoupons={handleRefreshCoupons}
+                    onVerifyCoupon={handleVerifyStoreCoupon}
+                  />
+                </Suspense>
               )}
               {memberTab === 'travel' && botConfig && (
-                <TravelFlightsView
-                  botConfig={botConfig}
-                  memberMode
-                  controlledScope={travelScope}
-                  onScopeChange={setTravelScope}
-                  onRequireAuth={(mode = 'login') => setAuthModalMode(mode)}
-                />
+                <Suspense fallback={<LazyViewFallback label="Carregando comparador de voos..." />}>
+                  <TravelFlightsView
+                    botConfig={botConfig}
+                    memberMode
+                    controlledScope={travelScope}
+                    onScopeChange={setTravelScope}
+                    onRequireAuth={(mode = 'login') => setAuthModalMode(mode)}
+                  />
+                </Suspense>
               )}
             </>
           )}
@@ -1047,11 +1104,13 @@ export default function App() {
         </nav>
 
         {authModalMode && (
-          <AuthModal
-            initialMode={authModalMode}
-            availableProducts={availableProducts}
-            onClose={() => setAuthModalMode(null)}
-          />
+          <Suspense fallback={null}>
+            <AuthModal
+              initialMode={authModalMode}
+              availableProducts={availableProducts}
+              onClose={() => setAuthModalMode(null)}
+            />
+          </Suspense>
         )}
 
         <OfflineIndicator />
@@ -1738,13 +1797,15 @@ export default function App() {
                     {/* Right Column: Detailed Price History Graph + Table */}
                     <div className="lg:col-span-7">
                       {selectedProduct ? (
-                        <PriceHistoryPanel
-                          product={selectedProduct}
-                          stores={stores}
-                          onUpdateRule={handleUpdateProductRule}
-                          onForceScan={handleForceProductScan}
-                          onShareProduct={(product) => setShareTarget({product})}
-                        />
+                        <Suspense fallback={<LazyViewFallback label="Carregando gráfico de preços..." />}>
+                          <PriceHistoryPanel
+                            product={selectedProduct}
+                            stores={stores}
+                            onUpdateRule={handleUpdateProductRule}
+                            onForceScan={handleForceProductScan}
+                            onShareProduct={(product) => setShareTarget({product})}
+                          />
+                        </Suspense>
                       ) : (
                         <div className="rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 p-10 text-center text-sm text-zinc-500">
                           Selecione um produto para visualizar o histórico detalhado de preços.
@@ -1757,98 +1818,116 @@ export default function App() {
 
               {/* TAB 2: COMPARADOR RÁPIDO ENTRE VAREJISTAS */}
               {activeTab === 'compare' && botConfig && (
-                <QuickCompareView
-                  products={products}
-                  stores={stores}
-                  botConfig={botConfig}
-                  initialProductId={selectedProduct?.id}
-                  onShareProduct={(product, storeId) => setShareTarget({product, storeId})}
-                />
+                <Suspense fallback={<LazyViewFallback label="Carregando comparador..." />}>
+                  <QuickCompareView
+                    products={products}
+                    stores={stores}
+                    botConfig={botConfig}
+                    initialProductId={selectedProduct?.id}
+                    onShareProduct={(product, storeId) => setShareTarget({product, storeId})}
+                  />
+                </Suspense>
               )}
 
               {/* TAB 2B: COMPARADOR UNIVERSAL DE LINK + ALERTA PRIVADO WHATSAPP */}
               {activeTab === 'link-compare' && (
-                <CustomerLinkCompareView
-                  stores={stores}
-                  onRequireAuth={(mode = 'login') => setAuthModalMode(mode)}
-                />
+                <Suspense fallback={<LazyViewFallback label="Carregando comparador de link..." />}>
+                  <CustomerLinkCompareView
+                    stores={stores}
+                    onRequireAuth={(mode = 'login') => setAuthModalMode(mode)}
+                  />
+                </Suspense>
               )}
 
               {/* TAB 3: CENTRAL DE ALERTAS */}
               {activeTab === 'alerts' && botConfig && (
-                <AlertsInboxView
-                  alerts={alerts}
-                  botConfig={botConfig}
-                  onMarkRead={handleMarkAlertRead}
-                  onMarkAllRead={handleMarkAllAlertsRead}
-                  onMarkPurchased={handleMarkAlertPurchased}
-                  onTestWhatsApp={handleTestWhatsApp}
-                />
+                <Suspense fallback={<LazyViewFallback label="Carregando alertas..." />}>
+                  <AlertsInboxView
+                    alerts={alerts}
+                    botConfig={botConfig}
+                    onMarkRead={handleMarkAlertRead}
+                    onMarkAllRead={handleMarkAllAlertsRead}
+                    onMarkPurchased={handleMarkAlertPurchased}
+                    onTestWhatsApp={handleTestWhatsApp}
+                  />
+                </Suspense>
               )}
 
               {/* TAB 4: RELATÓRIOS MENSAIS DE ECONOMIA */}
               {activeTab === 'savings' && (
-                <SavingsReportView
-                  monthlySavings={monthlySavings}
-                  alerts={alerts}
-                  products={products}
-                  announcedDeals={announcedDeals}
-                />
+                <Suspense fallback={<LazyViewFallback label="Carregando gráficos de economia..." />}>
+                  <SavingsReportView
+                    monthlySavings={monthlySavings}
+                    alerts={alerts}
+                    products={products}
+                    announcedDeals={announcedDeals}
+                  />
+                </Suspense>
               )}
 
               {/* TAB 5: MÚLTIPLAS LOJAS, LINKS DE AFILIADOS & MINI TUTORIAL */}
               {activeTab === 'stores' && (
-                <StoresAffiliatesView
-                  stores={stores}
-                  onUpdateStore={handleUpdateStore}
-                  onCreateStore={handleCreateStore}
-                  onDeleteStore={handleDeleteStore}
-                />
+                <Suspense fallback={<LazyViewFallback label="Carregando lojas e afiliados..." />}>
+                  <StoresAffiliatesView
+                    stores={stores}
+                    onUpdateStore={handleUpdateStore}
+                    onCreateStore={handleCreateStore}
+                    onDeleteStore={handleDeleteStore}
+                  />
+                </Suspense>
               )}
 
               {/* TAB 6: WHATSAPP, PUSH & MIGRAÇÃO TELEGRAM */}
               {activeTab === 'automation' && botConfig && (
-                <BotAutomationView
-                  botConfig={botConfig}
-                  whatsappQueueStatus={state?.whatsappQueueStatus}
-                  pushPermission={pushPermission}
-                  onRequestPushPermission={requestPermission}
-                  onUpdateBotConfig={handleUpdateBotConfig}
-                  onTestWhatsApp={handleTestWhatsApp}
-                  onTestPush={handleTestPush}
-                  onImportTelegram={handleImportTelegram}
-                />
+                <Suspense fallback={<LazyViewFallback label="Carregando painel de automação..." />}>
+                  <BotAutomationView
+                    botConfig={botConfig}
+                    whatsappQueueStatus={state?.whatsappQueueStatus}
+                    pushPermission={pushPermission}
+                    onRequestPushPermission={requestPermission}
+                    onUpdateBotConfig={handleUpdateBotConfig}
+                    onTestWhatsApp={handleTestWhatsApp}
+                    onTestPush={handleTestPush}
+                    onImportTelegram={handleImportTelegram}
+                  />
+                </Suspense>
               )}
               {/* TAB 7: VIAGENS & COMPARADOR DE VOOS */}
               {activeTab === 'travel' && botConfig && (
-                <TravelFlightsView
-                  botConfig={botConfig}
-                  controlledScope={travelScope}
-                  onScopeChange={setTravelScope}
-                />
+                <Suspense fallback={<LazyViewFallback label="Carregando comparador de voos..." />}>
+                  <TravelFlightsView
+                    botConfig={botConfig}
+                    controlledScope={travelScope}
+                    onScopeChange={setTravelScope}
+                  />
+                </Suspense>
               )}
 
               {/* TAB 8: CUPONS DAS LOJAS CONFIGURADAS (RENOVAÇÃO 30 MIN) */}
               {activeTab === 'coupons' && (
-                <CouponsView
-                  coupons={coupons}
-                  stores={stores}
-                  couponMeta={couponMeta}
-                  onRefreshCoupons={handleRefreshCoupons}
-                  onVerifyCoupon={handleVerifyStoreCoupon}
-                />
+                <Suspense fallback={<LazyViewFallback label="Carregando cupons..." />}>
+                  <CouponsView
+                    coupons={coupons}
+                    stores={stores}
+                    couponMeta={couponMeta}
+                    onRefreshCoupons={handleRefreshCoupons}
+                    onVerifyCoupon={handleVerifyStoreCoupon}
+                  />
+                </Suspense>
               )}
 
               {/* TAB 9: ENCAMINHADOR WHATSAPP (EXCLUSIVO ADMINISTRADOR) */}
               {activeTab === 'forwarder' && isAdmin && botConfig && (
-                <AdminWhatsAppForwarderView
-                  botConfig={botConfig}
-                  announcedDeals={announcedDeals}
-                  groupForwardLog={groupForwardLog}
-                  whatsappMirrorLog={state?.whatsappMirrorLog || []}
-                  whatsappQueueStatus={state?.whatsappQueueStatus}
-                  onUpdateBotConfig={handleUpdateBotConfig}
-                />
+                <Suspense fallback={<LazyViewFallback label="Carregando encaminhador WhatsApp..." />}>
+                  <AdminWhatsAppForwarderView
+                    botConfig={botConfig}
+                    announcedDeals={announcedDeals}
+                    groupForwardLog={groupForwardLog}
+                    whatsappMirrorLog={state?.whatsappMirrorLog || []}
+                    whatsappQueueStatus={state?.whatsappQueueStatus}
+                    onUpdateBotConfig={handleUpdateBotConfig}
+                  />
+                </Suspense>
               )}
             </>
           )}
@@ -1981,29 +2060,35 @@ export default function App() {
 
       {/* Modals */}
       {showAddModal && (
-        <AddProductModal
-          stores={stores}
-          onClose={() => setShowAddModal(false)}
-          onCreate={handleCreateProduct}
-        />
+        <Suspense fallback={null}>
+          <AddProductModal
+            stores={stores}
+            onClose={() => setShowAddModal(false)}
+            onCreate={handleCreateProduct}
+          />
+        </Suspense>
       )}
 
       {shareTarget && botConfig && (
-        <ShareDealModal
-          product={shareTarget.product}
-          stores={stores}
-          botConfig={botConfig}
-          initialStoreId={shareTarget.storeId}
-          onClose={() => setShareTarget(null)}
-        />
+        <Suspense fallback={null}>
+          <ShareDealModal
+            product={shareTarget.product}
+            stores={stores}
+            botConfig={botConfig}
+            initialStoreId={shareTarget.storeId}
+            onClose={() => setShareTarget(null)}
+          />
+        </Suspense>
       )}
 
       {authModalMode && (
-        <AuthModal
-          initialMode={authModalMode}
-          availableProducts={availableProducts}
-          onClose={() => setAuthModalMode(null)}
-        />
+        <Suspense fallback={null}>
+          <AuthModal
+            initialMode={authModalMode}
+            availableProducts={availableProducts}
+            onClose={() => setAuthModalMode(null)}
+          />
+        </Suspense>
       )}
 
       <OfflineIndicator />

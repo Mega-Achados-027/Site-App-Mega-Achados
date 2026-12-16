@@ -495,6 +495,11 @@ export interface FlightComparisonResult {
   priceHistory: FlightPriceHistoryPoint[];
   isLiveData?: boolean;
   fetchedAt?: string;
+  stale?: boolean;
+  cachedAt?: string;
+  staleReason?: string;
+  cooldownUntil?: string;
+  cooldownRemainingSec?: number;
   googleFlightsAllUrl?: string;
   groundingSources?: FlightGroundingSource[];
   liveSearchSummary?: string;

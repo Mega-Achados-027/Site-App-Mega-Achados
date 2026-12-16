@@ -1,4 +1,6 @@
 import type {Express} from 'express';
+import fs from 'fs';
+import path from 'path';
 import {
   ALL_AIRPORTS,
   BRAZILIAN_AIRPORTS,
@@ -141,6 +143,18 @@ interface LiveFlightsCachePayload {
   typicalPriceLow?: number;
   typicalPriceHigh?: number;
   fetchedAt: string;
+  stale?: boolean;
+  cachedAt?: string;
+  staleReason?: string;
+  cooldownUntil?: string;
+  cooldownRemainingSec?: number;
+}
+
+interface FlightCacheEntry {
+  cachedAt: string;
+  cachedAtMs: number;
+  expiresAt: number;
+  data: LiveFlightsCachePayload;
 }
 
 class FlightProviderError extends Error {
@@ -149,6 +163,8 @@ class FlightProviderError extends Error {
   provider: string;
   detail?: string;
   isAvailabilityNotice: boolean;
+  cooldownUntil?: string;
+  retryAfterSec?: number;
 
   constructor(opts: {
     message: string;
@@ -157,6 +173,8 @@ class FlightProviderError extends Error {
     provider?: string;
     detail?: string;
     isAvailabilityNotice?: boolean;
+    cooldownUntil?: string;
+    retryAfterSec?: number;
   }) {
     super(opts.message);
     this.name = 'FlightProviderError';
@@ -165,11 +183,184 @@ class FlightProviderError extends Error {
     this.provider = opts.provider ?? 'Google Voos (SSR)';
     this.detail = opts.detail;
     this.isAvailabilityNotice = opts.isAvailabilityNotice ?? false;
+    this.cooldownUntil = opts.cooldownUntil;
+    this.retryAfterSec = opts.retryAfterSec;
   }
 }
 
-const flightLiveCache = new Map<string, {expiresAt: number; data: LiveFlightsCachePayload}>();
-const FLIGHT_CACHE_TTL_MS = 3 * 60 * 1000;
+const flightLiveCache = new Map<string, FlightCacheEntry>();
+const FLIGHT_CACHE_TTL_MS = 60 * 60 * 1000; // 60 minutes fresh TTL
+const FLIGHT_CACHE_STALE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // Keep up to 7 days for stale-if-error fallback
+const FLIGHT_CACHE_MAX_ENTRIES = 250;
+const FLIGHT_CACHE_DISK_PATH = path.resolve(process.cwd(), 'data', 'flights-live-cache.json');
+
+// Circuit breaker / anti-block cooldown for Google Flights IP challenges (3 min -> 5 min)
+const GOOGLE_FLIGHTS_COOLDOWN_BASE_MS = 3 * 60 * 1000;
+const GOOGLE_FLIGHTS_COOLDOWN_MAX_MS = 5 * 60 * 1000;
+let googleFlightsCooldownUntilMs = 0;
+let googleFlightsCooldownReason: string | null = null;
+let googleFlightsConsecutiveBlocks = 0;
+let flightCachePersistTimer: ReturnType<typeof setTimeout> | null = null;
+
+function loadFlightCacheFromDisk(): void {
+  try {
+    if (!fs.existsSync(FLIGHT_CACHE_DISK_PATH)) return;
+    const raw = fs.readFileSync(FLIGHT_CACHE_DISK_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as {
+      entries?: Array<[string, FlightCacheEntry]>;
+    };
+    if (!Array.isArray(parsed?.entries)) return;
+    const nowTs = Date.now();
+    let loaded = 0;
+    for (const [key, entry] of parsed.entries) {
+      if (
+        typeof key !== 'string' ||
+        !entry ||
+        !entry.data ||
+        !Array.isArray(entry.data.flights) ||
+        entry.data.flights.length === 0
+      ) {
+        continue;
+      }
+      const cachedAtMs =
+        typeof entry.cachedAtMs === 'number' && Number.isFinite(entry.cachedAtMs)
+          ? entry.cachedAtMs
+          : Date.parse(entry.cachedAt || entry.data.fetchedAt || '') || nowTs;
+      if (nowTs - cachedAtMs > FLIGHT_CACHE_STALE_MAX_AGE_MS) continue;
+      flightLiveCache.set(key, {
+        cachedAt: entry.cachedAt || entry.data.fetchedAt || new Date(cachedAtMs).toISOString(),
+        cachedAtMs,
+        expiresAt:
+          typeof entry.expiresAt === 'number' && Number.isFinite(entry.expiresAt)
+            ? entry.expiresAt
+            : cachedAtMs + FLIGHT_CACHE_TTL_MS,
+        data: {
+          flights: entry.data.flights,
+          historyPoints: Array.isArray(entry.data.historyPoints) ? entry.data.historyPoints : [],
+          typicalPriceLow: entry.data.typicalPriceLow,
+          typicalPriceHigh: entry.data.typicalPriceHigh,
+          fetchedAt: entry.data.fetchedAt || new Date(cachedAtMs).toISOString(),
+        },
+      });
+      loaded += 1;
+      if (flightLiveCache.size >= FLIGHT_CACHE_MAX_ENTRIES) break;
+    }
+    if (loaded > 0) {
+      console.log(`[Flights Cache] Loaded ${loaded} cached routes from disk.`);
+    }
+  } catch (err) {
+    console.warn(
+      `[Flights Cache] Could not load disk cache (${err instanceof Error ? err.message : String(err)})`,
+    );
+  }
+}
+
+function scheduleFlightCachePersist(): void {
+  if (flightCachePersistTimer) return;
+  flightCachePersistTimer = setTimeout(() => {
+    flightCachePersistTimer = null;
+    try {
+      fs.mkdirSync(path.dirname(FLIGHT_CACHE_DISK_PATH), {recursive: true});
+      const serialized = JSON.stringify({
+        updatedAt: new Date().toISOString(),
+        entries: Array.from(flightLiveCache.entries()),
+      });
+      const tmpPath = `${FLIGHT_CACHE_DISK_PATH}.tmp`;
+      fs.writeFileSync(tmpPath, serialized, 'utf8');
+      fs.renameSync(tmpPath, FLIGHT_CACHE_DISK_PATH);
+    } catch (err) {
+      console.warn(
+        `[Flights Cache] Disk persist warning: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }, 500);
+}
+
+loadFlightCacheFromDisk();
+
+function getGoogleFlightsCooldownInfo(nowMs = Date.now()): {
+  active: boolean;
+  remainingSec: number;
+  untilIso?: string;
+  reason?: string;
+} {
+  if (googleFlightsCooldownUntilMs <= nowMs) {
+    return {active: false, remainingSec: 0};
+  }
+  return {
+    active: true,
+    remainingSec: Math.max(1, Math.ceil((googleFlightsCooldownUntilMs - nowMs) / 1000)),
+    untilIso: new Date(googleFlightsCooldownUntilMs).toISOString(),
+    reason: googleFlightsCooldownReason || 'GOOGLE_BOT_CHALLENGE',
+  };
+}
+
+function tripGoogleFlightsCooldown(reason: string): {
+  cooldownUntilIso: string;
+  remainingSec: number;
+  durationMs: number;
+} {
+  googleFlightsConsecutiveBlocks += 1;
+  const durationMs =
+    googleFlightsConsecutiveBlocks >= 2
+      ? GOOGLE_FLIGHTS_COOLDOWN_MAX_MS
+      : GOOGLE_FLIGHTS_COOLDOWN_BASE_MS;
+  const untilMs = Math.max(googleFlightsCooldownUntilMs, Date.now() + durationMs);
+  googleFlightsCooldownUntilMs = untilMs;
+  googleFlightsCooldownReason = reason;
+  const remainingSec = Math.max(1, Math.ceil((untilMs - Date.now()) / 1000));
+  console.warn(
+    `[Flights Cooldown] Circuit breaker ARMED for ${Math.round(durationMs / 1000)}s (reason=${reason}, streak=${googleFlightsConsecutiveBlocks}, until=${new Date(untilMs).toISOString()})`,
+  );
+  return {
+    cooldownUntilIso: new Date(untilMs).toISOString(),
+    remainingSec,
+    durationMs,
+  };
+}
+
+function resetGoogleFlightsCooldown(): void {
+  if (googleFlightsConsecutiveBlocks > 0 || googleFlightsCooldownUntilMs > 0) {
+    googleFlightsConsecutiveBlocks = 0;
+    googleFlightsCooldownUntilMs = 0;
+    googleFlightsCooldownReason = null;
+  }
+}
+
+function isBlockOrRateLimitError(err: FlightProviderError | null): boolean {
+  if (!err) return false;
+  return (
+    err.code === 'GOOGLE_BOT_CHALLENGE' ||
+    err.code === 'GOOGLE_CONSENT_WALL' ||
+    err.code === 'HTTP_429' ||
+    err.code === 'HTTP_403' ||
+    err.httpStatus === 429 ||
+    err.httpStatus === 403
+  );
+}
+
+function buildStalePayloadFromCache(
+  entry: FlightCacheEntry,
+  reason: string,
+  cooldownInfo?: {untilIso?: string; remainingSec?: number},
+): LiveFlightsCachePayload {
+  return {
+    ...entry.data,
+    stale: true,
+    cachedAt: entry.cachedAt,
+    staleReason: reason,
+    cooldownUntil: cooldownInfo?.untilIso,
+    cooldownRemainingSec: cooldownInfo?.remainingSec,
+  };
+}
+
+function formatCooldownRemainingPtBr(remainingSec: number): string {
+  const mins = Math.floor(remainingSec / 60);
+  const secs = remainingSec % 60;
+  if (mins <= 0) return `${secs}s`;
+  if (secs === 0) return `${mins} min`;
+  return `${mins} min ${String(secs).padStart(2, '0')}s`;
+}
 
 function getTodayBrasiliaIsoDate(): string {
   try {
@@ -508,12 +699,47 @@ async function fetchLiveGoogleFlights(opts: {
   forceRefresh?: boolean;
 }): Promise<LiveFlightsCachePayload> {
   const cacheKey = `${opts.originIata}|${opts.destIata}|${opts.departureDate}|${opts.returnDate || ''}|${opts.tripType}|${opts.passengers}|${opts.cabinClass}`;
+  const nowMs = Date.now();
   const cached = flightLiveCache.get(cacheKey);
-  if (!opts.forceRefresh && cached && cached.expiresAt > Date.now() && cached.data.flights.length > 0) {
+  const hasUsableCache = Boolean(cached && cached.data.flights.length > 0);
+  const cooldown = getGoogleFlightsCooldownInfo(nowMs);
+
+  // 1. Fresh cache hit (60 min TTL) when not explicitly forcing a live refresh
+  if (!opts.forceRefresh && hasUsableCache && cached!.expiresAt > nowMs) {
     console.log(
-      `[Flights GoogleVoos] Cache HIT ${opts.originIata}->${opts.destIata} (${opts.departureDate}${opts.returnDate ? ` / ${opts.returnDate}` : ''}): ${cached.data.flights.length} voos`,
+      `[Flights GoogleVoos] Cache HIT (fresh) ${opts.originIata}->${opts.destIata} (${opts.departureDate}${opts.returnDate ? ` / ${opts.returnDate}` : ''}): ${cached!.data.flights.length} voos`,
     );
-    return cached.data;
+    return {
+      ...cached!.data,
+      stale: false,
+      cachedAt: cached!.cachedAt,
+      ...(cooldown.active
+        ? {cooldownUntil: cooldown.untilIso, cooldownRemainingSec: cooldown.remainingSec}
+        : {}),
+    };
+  }
+
+  // 2. Anti-block circuit breaker active: DO NOT hit Google Flights during cooldown
+  if (cooldown.active) {
+    if (hasUsableCache) {
+      console.warn(
+        `[Flights Cooldown] Active (${cooldown.remainingSec}s left, reason=${cooldown.reason}) — serving stale cache for ${opts.originIata}->${opts.destIata} (cachedAt=${cached!.cachedAt})`,
+      );
+      return buildStalePayloadFromCache(cached!, cooldown.reason || 'GOOGLE_BOT_CHALLENGE', cooldown);
+    }
+    const waitLabel = formatCooldownRemainingPtBr(cooldown.remainingSec);
+    console.warn(
+      `[Flights Cooldown] Active (${cooldown.remainingSec}s left) and no cached data for ${opts.originIata}->${opts.destIata}`,
+    );
+    throw new FlightProviderError({
+      httpStatus: 503,
+      code: 'GOOGLE_BOT_CHALLENGE',
+      isAvailabilityNotice: true,
+      cooldownUntil: cooldown.untilIso,
+      retryAfterSec: cooldown.remainingSec,
+      message: `O Google Voos limitou temporariamente novas consultas deste servidor. Para evitar bloqueio prolongado, novas buscas ao vivo serão liberadas em ${waitLabel}.`,
+      detail: `cooldownActive=true reason=${cooldown.reason} remainingSec=${cooldown.remainingSec}`,
+    });
   }
 
   const primaryUrl = buildGoogleFlightsTfsUrl(opts);
@@ -571,15 +797,21 @@ async function fetchLiveGoogleFlights(opts: {
     if (!resp.ok) {
       const bodyPreview = html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 260);
       console.error(`[Flights GoogleVoos] Non-OK HTTP ${resp.status} preview: ${bodyPreview}`);
+      const isBlockedHttp = resp.status === 429 || resp.status === 403;
+      const tripped = isBlockedHttp ? tripGoogleFlightsCooldown(`HTTP_${resp.status}`) : null;
       lastError = new FlightProviderError({
-        httpStatus: resp.status === 429 ? 429 : 502,
+        httpStatus: resp.status === 429 ? 429 : resp.status === 403 ? 503 : 502,
         code: `HTTP_${resp.status}`,
-        message:
-          resp.status === 429
-            ? 'O Google Voos limitou temporariamente as requisições (HTTP 429). Aguarde alguns segundos e tente novamente.'
-            : `O provedor Google Voos retornou HTTP ${resp.status} ao consultar ${opts.originIata} → ${opts.destIata}.`,
+        isAvailabilityNotice: isBlockedHttp,
+        cooldownUntil: tripped?.cooldownUntilIso,
+        retryAfterSec: tripped?.remainingSec,
+        message: isBlockedHttp
+          ? `O Google Voos limitou temporariamente as requisições (HTTP ${resp.status}). Aguarde ${formatCooldownRemainingPtBr(tripped!.remainingSec)} antes de consultar novamente.`
+          : `O provedor Google Voos retornou HTTP ${resp.status} ao consultar ${opts.originIata} → ${opts.destIata}.`,
         detail: bodyPreview,
       });
+      // Never hammer Google with a second immediate attempt after 429/403
+      if (isBlockedHttp) break;
       continue;
     }
 
@@ -592,14 +824,18 @@ async function fetchLiveGoogleFlights(opts: {
       console.warn(
         `[Flights GoogleVoos] Bot verification challenge detected on attempt=${attempt + 1} (bytes=${html.length}, title="${pageTitle}")`,
       );
+      const tripped = tripGoogleFlightsCooldown('GOOGLE_BOT_CHALLENGE');
       lastError = new FlightProviderError({
         httpStatus: 503,
         code: 'GOOGLE_BOT_CHALLENGE',
-        message:
-          'O Google Voos exibiu uma verificação anti-robô temporária ("Verifying your request") para o servidor. Clique em "Atualizar Tarifas Ao Vivo" em alguns segundos.',
+        isAvailabilityNotice: true,
+        cooldownUntil: tripped.cooldownUntilIso,
+        retryAfterSec: tripped.remainingSec,
+        message: `O Google Voos limitou novas consultas temporariamente para o servidor. Aguarde ${formatCooldownRemainingPtBr(tripped.remainingSec)} antes de tentar novamente.`,
         detail: `title="${pageTitle}", bytes=${html.length}`,
       });
-      continue;
+      // Immediately stop retrying to avoid escalating IP block on Render
+      break;
     }
 
     const isConsentWall =
@@ -611,14 +847,17 @@ async function fetchLiveGoogleFlights(opts: {
       console.warn(
         `[Flights GoogleVoos] Consent wall detected on attempt=${attempt + 1} (url=${resp.url.slice(0, 100)})`,
       );
+      const tripped = tripGoogleFlightsCooldown('GOOGLE_CONSENT_WALL');
       lastError = new FlightProviderError({
         httpStatus: 503,
         code: 'GOOGLE_CONSENT_WALL',
-        message:
-          'O Google Voos redirecionou o servidor para a tela de consentimento de cookies. Tente novamente em instantes.',
+        isAvailabilityNotice: true,
+        cooldownUntil: tripped.cooldownUntilIso,
+        retryAfterSec: tripped.remainingSec,
+        message: `O Google Voos exibiu uma verificação temporária para o servidor. Aguarde ${formatCooldownRemainingPtBr(tripped.remainingSec)} antes de tentar novamente.`,
         detail: `url=${resp.url.slice(0, 120)}`,
       });
-      continue;
+      break;
     }
 
     const extracted = extractGoogleFlightsPayload(html);
@@ -717,6 +956,15 @@ async function fetchLiveGoogleFlights(opts: {
   }
 
   if (!data) {
+    // Stale-if-error fallback: return last cached flights (even if expired) on bot challenge / 429 / 403 or transient upstream outage
+    if (hasUsableCache && (isBlockOrRateLimitError(lastError) || lastError?.code === 'UPSTREAM_TIMEOUT')) {
+      const activeCooldown = getGoogleFlightsCooldownInfo();
+      const reason = lastError?.code || 'GOOGLE_BOT_CHALLENGE';
+      console.warn(
+        `[Flights Cache] Stale-if-error fallback for ${opts.originIata}->${opts.destIata} (reason=${reason}, cachedAt=${cached!.cachedAt}, flights=${cached!.data.flights.length})`,
+      );
+      return buildStalePayloadFromCache(cached!, reason, activeCooldown);
+    }
     throw (
       lastError ||
       new FlightProviderError({
@@ -726,6 +974,9 @@ async function fetchLiveGoogleFlights(opts: {
       })
     );
   }
+
+  // Successful live fetch resets anti-block streak
+  resetGoogleFlightsCooldown();
 
   const bestArr = Array.isArray((data[2] as unknown[])?.[0]) ? ((data[2] as unknown[])[0] as unknown[]) : [];
   const otherArr = Array.isArray((data[3] as unknown[])?.[0]) ? ((data[3] as unknown[])[0] as unknown[]) : [];
@@ -816,30 +1067,49 @@ async function fetchLiveGoogleFlights(opts: {
     }
   }
 
+  const nowIso = new Date().toISOString();
   const payload: LiveFlightsCachePayload = {
     flights,
     historyPoints,
     typicalPriceLow,
     typicalPriceHigh,
-    fetchedAt: new Date().toISOString(),
+    fetchedAt: nowIso,
+    stale: false,
+    cachedAt: nowIso,
   };
 
   console.log(
     `[Flights GoogleVoos] Extracted route=${opts.originIata}->${opts.destIata} dep=${opts.departureDate} ret=${opts.returnDate || 'OW'} bestRaw=${bestArr.length} otherRaw=${otherArr.length} parsedFlights=${flights.length} minBrl=${flights[0]?.priceBrl ?? 0}`,
   );
 
-  // Never cache empty responses so transient upstream glitches do not stick for 3 minutes
+  // Never overwrite good cache with empty responses; keep successful entries for 60 min fresh + 7d stale fallback
   if (flights.length > 0) {
     const nowTs = Date.now();
     for (const [k, entry] of flightLiveCache.entries()) {
-      if (entry.expiresAt <= nowTs) flightLiveCache.delete(k);
+      if (nowTs - entry.cachedAtMs > FLIGHT_CACHE_STALE_MAX_AGE_MS) {
+        flightLiveCache.delete(k);
+      }
     }
-    while (flightLiveCache.size >= 200) {
+    while (flightLiveCache.size >= FLIGHT_CACHE_MAX_ENTRIES) {
       const oldestKey = flightLiveCache.keys().next().value;
       if (oldestKey === undefined) break;
       flightLiveCache.delete(oldestKey);
     }
-    flightLiveCache.set(cacheKey, {expiresAt: nowTs + FLIGHT_CACHE_TTL_MS, data: payload});
+    // Re-insert so Map maintains LRU recency order
+    flightLiveCache.delete(cacheKey);
+    flightLiveCache.set(cacheKey, {
+      cachedAt: nowIso,
+      cachedAtMs: nowTs,
+      expiresAt: nowTs + FLIGHT_CACHE_TTL_MS,
+      data: {
+        flights,
+        historyPoints,
+        typicalPriceLow,
+        typicalPriceHigh,
+        fetchedAt: nowIso,
+      },
+    });
+    scheduleFlightCachePersist();
   }
 
   return payload;
@@ -1234,6 +1504,13 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
         const detail = firstErr instanceof FlightProviderError ? firstErr.detail : undefined;
         const isAvailabilityNotice =
           firstErr instanceof FlightProviderError ? firstErr.isAvailabilityNotice : false;
+        const cooldownInfo = getGoogleFlightsCooldownInfo();
+        const cooldownUntil =
+          (firstErr instanceof FlightProviderError ? firstErr.cooldownUntil : undefined) ||
+          (cooldownInfo.active ? cooldownInfo.untilIso : undefined);
+        const retryAfterSec =
+          (firstErr instanceof FlightProviderError ? firstErr.retryAfterSec : undefined) ||
+          (cooldownInfo.active ? cooldownInfo.remainingSec : undefined);
         console.error(
           `[Flights Compare] Failed (${status}/${errorCode}) ${origin.iata}->${destination.iata}: ${firstErr instanceof Error ? firstErr.message : String(firstErr)}`,
         );
@@ -1244,6 +1521,9 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
               : `Não foi possível carregar as tarifas reais agora (${firstErr instanceof Error ? firstErr.message : 'erro desconhecido'}). Tente novamente em alguns segundos.`,
           errorCode,
           isAvailabilityNotice,
+          cooldownUntil,
+          retryAfterSec,
+          googleFlightsAllUrl,
           provider: 'Google Voos (Tarifas Ao Vivo)',
           detail,
         });
@@ -1258,6 +1538,13 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
         const detail = err instanceof FlightProviderError ? err.detail : undefined;
         const isAvailabilityNotice =
           err instanceof FlightProviderError ? err.isAvailabilityNotice : false;
+        const cooldownInfo = getGoogleFlightsCooldownInfo();
+        const cooldownUntil =
+          (err instanceof FlightProviderError ? err.cooldownUntil : undefined) ||
+          (cooldownInfo.active ? cooldownInfo.untilIso : undefined);
+        const retryAfterSec =
+          (err instanceof FlightProviderError ? err.retryAfterSec : undefined) ||
+          (cooldownInfo.active ? cooldownInfo.remainingSec : undefined);
         console.error(
           `[Flights Compare] Failed (${status}/${errorCode}) ${origin.iata}->${destination.iata}: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -1268,6 +1555,9 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
               : `Não foi possível carregar as tarifas reais agora (${err instanceof Error ? err.message : 'erro desconhecido'}). Tente novamente em alguns segundos.`,
           errorCode,
           isAvailabilityNotice,
+          cooldownUntil,
+          retryAfterSec,
+          googleFlightsAllUrl,
           provider: 'Google Voos (Tarifas Ao Vivo)',
           detail,
         });
@@ -1411,6 +1701,23 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
         ? `A data escolhida está a ${daysAheadCheck} dias de antecedência. Companhias aéreas brasileiras costumam abrir tarifas com até ~330 dias (11 meses) de antecedência.`
         : undefined;
 
+    const sourcePayloads = [primaryLiveData, leg1Data, leg2Data].filter(
+      (p): p is LiveFlightsCachePayload => Boolean(p),
+    );
+    const isStaleResponse = sourcePayloads.some((p) => p.stale === true);
+    const oldestCachedAt = sourcePayloads
+      .map((p) => p.cachedAt || p.fetchedAt)
+      .filter((v): v is string => Boolean(v))
+      .sort()[0];
+    const staleReason = sourcePayloads.find((p) => p.staleReason)?.staleReason;
+    const activeCooldown = getGoogleFlightsCooldownInfo();
+    const cooldownUntil =
+      sourcePayloads.find((p) => p.cooldownUntil)?.cooldownUntil ||
+      (activeCooldown.active ? activeCooldown.untilIso : undefined);
+    const cooldownRemainingSec =
+      sourcePayloads.find((p) => typeof p.cooldownRemainingSec === 'number')?.cooldownRemainingSec ||
+      (activeCooldown.active ? activeCooldown.remainingSec : undefined);
+
     const result: FlightComparisonResult = {
       scope,
       origin,
@@ -1434,9 +1741,16 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
       offers,
       priceHistory,
       isLiveData: true,
-      fetchedAt: (primaryLiveData || leg1Data || leg2Data)?.fetchedAt || new Date().toISOString(),
+      fetchedAt: oldestCachedAt || new Date().toISOString(),
+      stale: isStaleResponse,
+      cachedAt: oldestCachedAt || new Date().toISOString(),
+      staleReason: isStaleResponse ? staleReason || 'GOOGLE_BOT_CHALLENGE' : undefined,
+      cooldownUntil,
+      cooldownRemainingSec,
       googleFlightsAllUrl,
-      providerName: 'Google Voos (Tarifas Ao Vivo)',
+      providerName: isStaleResponse
+        ? 'Google Voos (Cache Recente)'
+        : 'Google Voos (Tarifas Ao Vivo)',
       providerWarning,
       avoidThirdParty,
       totalBeforeThirdPartyFilter: offers.length,
@@ -1444,7 +1758,7 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
     };
 
     console.log(
-      `[Flights Compare] Response OK route=${origin.iata}->${destination.iata} dep=${departureDate} ret=${effectiveReturnDate || 'OW'} offers=${offers.length} lowestPrice=${lowestPrice} avoidThirdParty=${avoidThirdParty}`,
+      `[Flights Compare] Response OK route=${origin.iata}->${destination.iata} dep=${departureDate} ret=${effectiveReturnDate || 'OW'} offers=${offers.length} lowestPrice=${lowestPrice} stale=${isStaleResponse} avoidThirdParty=${avoidThirdParty}`,
     );
 
     res.json(result);

@@ -227,7 +227,38 @@ const FRIENDLY_AVAILABILITY_ERROR_CODES = new Set([
   'GOOGLE_DATE_OUT_OF_HORIZON',
   'GOOGLE_DATE_IN_PAST',
   'GOOGLE_ERROR_RESPONSE_13',
+  'GOOGLE_BOT_CHALLENGE',
+  'GOOGLE_CONSENT_WALL',
+  'HTTP_429',
+  'HTTP_403',
 ]);
+
+const RATE_LIMIT_ERROR_CODES = new Set([
+  'GOOGLE_BOT_CHALLENGE',
+  'GOOGLE_CONSENT_WALL',
+  'HTTP_429',
+  'HTTP_403',
+]);
+
+function formatCachedAgeMinutes(cachedAt?: string, nowMs = Date.now()): string {
+  if (!cachedAt) return 'alguns min';
+  const parsed = Date.parse(cachedAt);
+  if (!Number.isFinite(parsed)) return 'alguns min';
+  const diffMin = Math.max(0, Math.floor((nowMs - parsed) / 60_000));
+  if (diffMin < 1) return 'menos de 1 min';
+  if (diffMin < 60) return `${diffMin} min`;
+  const hours = Math.floor(diffMin / 60);
+  const mins = diffMin % 60;
+  return mins > 0 ? `${hours}h ${mins} min` : `${hours}h`;
+}
+
+function formatCooldownCountdown(remainingSec: number): string {
+  const safe = Math.max(0, Math.ceil(remainingSec));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  if (mins <= 0) return `${secs}s`;
+  return `${mins}m ${String(secs).padStart(2, '0')}s`;
+}
 
 export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
   botConfig,
@@ -271,10 +302,32 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [isAvailabilityNotice, setIsAvailabilityNotice] = useState<boolean>(false);
+  const [cooldownUntilMs, setCooldownUntilMs] = useState<number>(0);
+  const [cooldownFallbackUrl, setCooldownFallbackUrl] = useState<string | null>(null);
+  const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
   const [result, setResult] = useState<FlightComparisonResult | null>(null);
   const [alertTargetPrice, setAlertTargetPrice] = useState<string>('');
   const [creatingAlert, setCreatingAlert] = useState<boolean>(false);
   const [alertSavedMsg, setAlertSavedMsg] = useState<string | null>(null);
+
+  const cooldownRemainingSec =
+    cooldownUntilMs > clockNowMs ? Math.ceil((cooldownUntilMs - clockNowMs) / 1000) : 0;
+
+  useEffect(() => {
+    const needsCooldownTicker = cooldownUntilMs > Date.now();
+    const needsStaleTicker = Boolean(result?.stale);
+    if (!needsCooldownTicker && !needsStaleTicker) return;
+    setClockNowMs(Date.now());
+    const intervalMs = needsCooldownTicker ? 1000 : 30_000;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setClockNowMs(now);
+      if (cooldownUntilMs > 0 && now >= cooldownUntilMs) {
+        setCooldownUntilMs(0);
+      }
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [cooldownUntilMs, result?.stale]);
 
   const filteredIntlAirports = useMemo(() => {
     if (regionFilter === 'all') return INTERNATIONAL_DESTINATIONS;
@@ -359,10 +412,16 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
       return;
     }
 
+    if (forceRefresh && cooldownUntilMs > Date.now()) {
+      setClockNowMs(Date.now());
+      return;
+    }
+
     setLoading(true);
     setError(null);
     setErrorCode(null);
     setIsAvailabilityNotice(false);
+    setCooldownFallbackUrl(null);
     setAlertSavedMsg(null);
     setAirlineFilter('all');
     setTicketModeFilter('all');
@@ -388,12 +447,30 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
         error?: string;
         errorCode?: string;
         isAvailabilityNotice?: boolean;
+        cooldownUntil?: string;
+        retryAfterSec?: number;
+        googleFlightsAllUrl?: string;
       };
       if (!resp.ok) {
         const nextCode = data.errorCode || `HTTP_${resp.status}`;
         const friendlyNotice =
           Boolean(data.isAvailabilityNotice) || FRIENDLY_AVAILABILITY_ERROR_CODES.has(nextCode);
-        setResult(null);
+        const isRateLimit = RATE_LIMIT_ERROR_CODES.has(nextCode);
+        const parsedCooldownMs = data.cooldownUntil ? Date.parse(data.cooldownUntil) : Number.NaN;
+        if (Number.isFinite(parsedCooldownMs) && parsedCooldownMs > Date.now()) {
+          setCooldownUntilMs(parsedCooldownMs);
+          setClockNowMs(Date.now());
+        } else if (typeof data.retryAfterSec === 'number' && data.retryAfterSec > 0) {
+          setCooldownUntilMs(Date.now() + data.retryAfterSec * 1000);
+          setClockNowMs(Date.now());
+        }
+        if (data.googleFlightsAllUrl) {
+          setCooldownFallbackUrl(data.googleFlightsAllUrl);
+        }
+        // Keep existing results visible if a manual forceRefresh was rate-limited
+        if (!(forceRefresh && isRateLimit && result && result.offers.length > 0)) {
+          setResult(null);
+        }
         setIsAvailabilityNotice(friendlyNotice);
         setError(
           nextCode === 'GOOGLE_ERROR_RESPONSE_13'
@@ -405,6 +482,16 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
         return;
       }
       const typed = data as FlightComparisonResult;
+      const parsedCooldownMs = typed.cooldownUntil ? Date.parse(typed.cooldownUntil) : Number.NaN;
+      if (Number.isFinite(parsedCooldownMs) && parsedCooldownMs > Date.now()) {
+        setCooldownUntilMs(parsedCooldownMs);
+        setClockNowMs(Date.now());
+      } else if (typeof typed.cooldownRemainingSec === 'number' && typed.cooldownRemainingSec > 0) {
+        setCooldownUntilMs(Date.now() + typed.cooldownRemainingSec * 1000);
+        setClockNowMs(Date.now());
+      } else if (!typed.stale) {
+        setCooldownUntilMs(0);
+      }
       setResult(typed);
       setAlertTargetPrice(
         typed.lowestPrice > 0 ? String(Math.round(typed.lowestPrice * 0.95)) : '',
@@ -1033,12 +1120,18 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
 
           <button
             type="button"
-            disabled={loading}
+            disabled={loading || cooldownRemainingSec > 0}
             onClick={() => void runSearch({forceRefresh: true})}
-            className="min-h-[38px] px-4 rounded-xl bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 text-xs font-semibold inline-flex items-center justify-center gap-2 hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
+            className="min-h-[38px] px-4 rounded-xl bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 text-xs font-semibold inline-flex items-center justify-center gap-2 hover:opacity-90 disabled:opacity-55 disabled:cursor-not-allowed transition-opacity whitespace-nowrap shrink-0"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span>{loading ? 'Consultando tarifas reais...' : 'Atualizar Tarifas Ao Vivo'}</span>
+            <span>
+              {loading
+                ? 'Consultando tarifas reais...'
+                : cooldownRemainingSec > 0
+                  ? `Aguarde ${formatCooldownCountdown(cooldownRemainingSec)}`
+                  : 'Atualizar Tarifas Ao Vivo'}
+            </span>
           </button>
         </div>
 
@@ -1067,9 +1160,11 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
                       : 'text-red-800 dark:text-red-300'
                   }`}
                 >
-                  {isAvailabilityNotice
-                    ? 'Tarifas ainda não disponíveis para estas datas'
-                    : 'Não foi possível consultar as tarifas ao vivo'}
+                  {errorCode && RATE_LIMIT_ERROR_CODES.has(errorCode)
+                    ? 'Google Voos limitou novas consultas temporariamente'
+                    : isAvailabilityNotice
+                      ? 'Tarifas ainda não disponíveis para estas datas'
+                      : 'Não foi possível consultar as tarifas ao vivo'}
                   {!isAvailabilityNotice &&
                   errorCode &&
                   !errorCode.startsWith('GOOGLE_ERROR_RESPONSE_')
@@ -1087,19 +1182,36 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              disabled={loading}
-              onClick={() => void runSearch({forceRefresh: true})}
-              className={`min-h-[34px] px-3.5 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 transition-colors ${
-                isAvailabilityNotice
-                  ? 'bg-amber-600 hover:bg-amber-700 text-white'
-                  : 'bg-red-600 hover:bg-red-700 text-white'
-              }`}
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              <span>Tentar novamente</span>
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              {cooldownFallbackUrl && (
+                <a
+                  href={cooldownFallbackUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[34px] px-3 rounded-lg border border-amber-400/60 bg-white/80 dark:bg-zinc-900/80 text-amber-900 dark:text-amber-200 text-xs font-semibold inline-flex items-center justify-center gap-1.5 hover:opacity-90 transition-opacity"
+                >
+                  <span>Abrir no Google Voos</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              )}
+              <button
+                type="button"
+                disabled={loading || cooldownRemainingSec > 0}
+                onClick={() => void runSearch({forceRefresh: true})}
+                className={`min-h-[34px] px-3.5 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-55 disabled:cursor-not-allowed transition-colors ${
+                  isAvailabilityNotice
+                    ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                    : 'bg-red-600 hover:bg-red-700 text-white'
+                }`}
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <span>
+                  {cooldownRemainingSec > 0
+                    ? `Aguarde ${formatCooldownCountdown(cooldownRemainingSec)}`
+                    : 'Tentar novamente'}
+                </span>
+              </button>
+            </div>
           </div>
         )}
       </section>
@@ -1107,6 +1219,30 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
       {/* Comparison Results & 30-day Fare Chart */}
       {result && (
         <>
+          {result.stale && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="rounded-xl border border-amber-300/70 dark:border-amber-500/30 bg-amber-50/80 dark:bg-amber-500/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Clock className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                <span>
+                  Mostrando tarifas atualizadas há{' '}
+                  <strong className="font-semibold">
+                    {formatCachedAgeMinutes(result.cachedAt || result.fetchedAt, clockNowMs)}
+                  </strong>{' '}
+                  — Google Voos limitou novas consultas temporariamente
+                </span>
+              </div>
+              {cooldownRemainingSec > 0 && (
+                <span className="font-mono-num text-[11px] text-amber-800/80 dark:text-amber-300/80 whitespace-nowrap">
+                  Novas consultas em {formatCooldownCountdown(cooldownRemainingSec)}
+                </span>
+              )}
+            </div>
+          )}
+
           {/* Route Summary KPIs + WhatsApp Route Alert Creator */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
             <div className="xl:col-span-8 rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">

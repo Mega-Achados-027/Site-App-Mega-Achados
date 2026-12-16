@@ -1,4 +1,4 @@
-import React, {useEffect, useMemo, useRef, useState} from 'react';
+import React, {Suspense, lazy, useEffect, useMemo, useRef, useState} from 'react';
 import {
   Bell,
   BellRing,
@@ -32,7 +32,12 @@ import {buildAffiliateUrl, isShortAffiliateUrl} from '../utils/affiliate.ts';
 import {formatBRL, formatRelativeTime} from '../utils/format.ts';
 import {evaluateSearchQueryMatch} from '../utils/productMatcher.ts';
 import {ProductImage} from './ProductImage.tsx';
-import {AdminManualDealPublisherPanel} from './AdminManualDealPublisherPanel.tsx';
+
+const AdminManualDealPublisherPanel = lazy(() =>
+  import('./AdminManualDealPublisherPanel.tsx').then((m) => ({
+    default: m.AdminManualDealPublisherPanel,
+  })),
+);
 
 interface MemberDealsViewProps {
   announcedDeals: AnnouncedDeal[];
@@ -104,6 +109,7 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
   const storeById = useMemo(() => new Map(stores.map((s) => [s.id, s])), [stores]);
   const {
     user,
+    isAdmin,
     isDealSaved,
     toggleSaveDeal,
     savedDeals,
@@ -542,12 +548,16 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
         </div>
       </form>
 
-      {/* Admin Quick Manual Link Converter & Group Deal Publisher */}
-      <AdminManualDealPublisherPanel
-        stores={stores}
-        whatsappGroupName={officialGroupName}
-        defaultExpanded={false}
-      />
+      {/* Admin Quick Manual Link Converter & Group Deal Publisher (lazy-loaded only for admin) */}
+      {isAdmin && (
+        <Suspense fallback={null}>
+          <AdminManualDealPublisherPanel
+            stores={stores}
+            whatsappGroupName={officialGroupName}
+            defaultExpanded={false}
+          />
+        </Suspense>
+      )}
 
       {searchFeedback && (
         <div
