@@ -194,9 +194,9 @@ const FLIGHT_CACHE_STALE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // Keep up to 7 d
 const FLIGHT_CACHE_MAX_ENTRIES = 250;
 const FLIGHT_CACHE_DISK_PATH = path.resolve(process.cwd(), 'data', 'flights-live-cache.json');
 
-// Circuit breaker / anti-block cooldown for Google Flights IP challenges (3 min -> 5 min)
-const GOOGLE_FLIGHTS_COOLDOWN_BASE_MS = 3 * 60 * 1000;
-const GOOGLE_FLIGHTS_COOLDOWN_MAX_MS = 5 * 60 * 1000;
+// Circuit breaker / anti-block cooldown for Google Flights IP challenges (30s)
+const GOOGLE_FLIGHTS_COOLDOWN_BASE_MS = 30 * 1000;
+const GOOGLE_FLIGHTS_COOLDOWN_MAX_MS = 30 * 1000;
 let googleFlightsCooldownUntilMs = 0;
 let googleFlightsCooldownReason: string | null = null;
 let googleFlightsConsecutiveBlocks = 0;
@@ -754,13 +754,7 @@ async function fetchLiveGoogleFlights(opts: {
     const ua = GOOGLE_FLIGHTS_USER_AGENTS[attempt % GOOGLE_FLIGHTS_USER_AGENTS.length];
     const headers: Record<string, string> = {
       'User-Agent': ua,
-      'Accept-Language': useMinimal ? 'pt-BR,pt;q=0.9' : 'pt-BR,pt;q=0.9,en-US;q=0.8',
-      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-      'Sec-Fetch-Dest': 'document',
-      'Sec-Fetch-Mode': 'navigate',
-      'Sec-Fetch-Site': 'none',
-      'Sec-Fetch-User': '?1',
-      'Upgrade-Insecure-Requests': '1',
+      'Accept-Language': 'pt-BR,pt;q=0.9',
     };
     if (attempt > 0) {
       await new Promise((resolve) => setTimeout(resolve, useMinimal ? 850 : 650));
