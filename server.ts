@@ -29,6 +29,7 @@ import {
   canAutoHealWhatsappDirect,
   formatBrasiliaTimestamp,
   getCachedWhatsappDirectGroups,
+  getWhatsappDirectStatus,
   gracefulShutdownWhatsappDirect,
   isWhatsappDirectConnected,
   listWhatsappDirectChannels,
@@ -462,6 +463,25 @@ async function startServer() {
     next();
   });
 
+  // Lightweight non-blocking healthcheck for Render / UptimeRobot / Cron-job keep-alive pings
+  app.get('/health', (_req, res) => {
+    const queueMeta = whatsappEngine.getQueueRuntimeMeta();
+    const waStatus = getWhatsappDirectStatus();
+    const whatsappStatus = waStatus.connected
+      ? 'connected'
+      : waStatus.status === 'connecting' || waStatus.status === 'qr_ready'
+        ? waStatus.status
+        : 'disconnected';
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json({
+      ok: true,
+      uptime: Math.floor(process.uptime()),
+      lastPostAt: queueMeta.lastSentAt || null,
+      queueSize: queueMeta.pendingCount,
+      whatsappStatus,
+    });
+  });
+
   // Register modular HTTP routes by domain
   const {verifyAdminRequest, verifyAuthenticatedCustomer} = registerAuthRoutes(app, {
     dataDir: DATA_DIR,
@@ -834,142 +854,249 @@ async function startServer() {
   let lastDiagnosticLogCleanupMs = Date.now();
   let lastDealExistenceAndImageVerifyMs = Date.now();
 
+  const BACKGROUND_CYCLE_TIMEOUT_MS = 120_000;
+  const HEARTBEAT_INTERVAL_MS = 15 * 60 * 1000;
+
+  const runBackgroundCycleSafe = (
+    label: string,
+    task: () => Promise<unknown>,
+    timeoutMs = BACKGROUND_CYCLE_TIMEOUT_MS,
+  ): void => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`Timeout global de ${Math.round(timeoutMs / 1000)}s no ciclo ${label}`));
+      }, timeoutMs);
+      if (typeof (timer as {unref?: () => void}).unref === 'function') {
+        (timer as {unref: () => void}).unref();
+      }
+    });
+    void Promise.race([Promise.resolve().then(task), timeoutPromise])
+      .catch((err) => {
+        const detail = err instanceof Error ? err.stack || err.message : String(err || 'erro');
+        console.warn(`[${formatBrasiliaTimestamp()}] [Scheduler:${label}] Falha/timeout:`, detail);
+      })
+      .finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+  };
+
+  const formatBrasiliaHourMin = (value: string | number | null | undefined): string => {
+    if (!value) return 'nenhum';
+    const ms = typeof value === 'number' ? value : new Date(value).getTime();
+    if (!Number.isFinite(ms) || ms <= 0) return 'nenhum';
+    try {
+      return new Intl.DateTimeFormat('pt-BR', {
+        timeZone: 'America/Sao_Paulo',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).format(new Date(ms));
+    } catch {
+      return new Date(ms).toISOString().slice(11, 16);
+    }
+  };
+
+  const logBotHeartbeat = (): void => {
+    try {
+      const queueMeta = whatsappEngine.getQueueRuntimeMeta();
+      const botActiveNow = state.botConfig.enabled && isWithinBotSchedule(state.botConfig);
+      const waConnected = isWhatsappDirectConnected();
+      const tgReady = isTelegramGroupReady(state.botConfig);
+      const lastSendLabel = formatBrasiliaHourMin(queueMeta.lastSentAt);
+      console.log(
+        `[${formatBrasiliaTimestamp()}] [HEARTBEAT] Bot ${botActiveNow ? 'ativo' : 'pausado'} | Fila: ${queueMeta.pendingCount} (espelho: ${queueMeta.mirrorIngressPendingCount}) | Último envio: ${lastSendLabel} | WA: ${waConnected ? 'conectado' : 'desconectado'} | TG: ${tgReady ? 'ativo' : 'inativo'}`,
+      );
+    } catch (err) {
+      console.warn(
+        `[${formatBrasiliaTimestamp()}] [HEARTBEAT] Falha ao emitir status:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  };
+
   runAutomaticDiagnosticLogCleanup(true);
   radarEngine.pruneExpiredAndInvalidDeals(true);
-  void radarEngine.verifyAndHealActiveDealsAndImages();
+  runBackgroundCycleSafe('verifyAndHealActiveDealsAndImages:boot', () =>
+    radarEngine.verifyAndHealActiveDealsAndImages(),
+  );
+
+  const heartbeatTimer = setInterval(logBotHeartbeat, HEARTBEAT_INTERVAL_MS);
+  if (typeof heartbeatTimer.unref === 'function') {
+    heartbeatTimer.unref();
+  }
 
   setInterval(() => {
-    // 1. Always enforce 3-hour deal TTL & active discount verification
-    radarEngine.pruneExpiredAndInvalidDeals(true);
+    try {
+      // 1. Always enforce 3-hour deal TTL & active discount verification
+      radarEngine.pruneExpiredAndInvalidDeals(true);
 
-    // 1a. Periodically enforce diagnostic log retention & verify deal existence/images
-    if (Date.now() - lastDiagnosticLogCleanupMs >= 5 * 60 * 1000) {
-      lastDiagnosticLogCleanupMs = Date.now();
-      runAutomaticDiagnosticLogCleanup(false);
-    }
-    if (Date.now() - lastDealExistenceAndImageVerifyMs >= 4 * 60 * 1000) {
-      lastDealExistenceAndImageVerifyMs = Date.now();
-      void radarEngine.verifyAndHealActiveDealsAndImages();
-    }
-
-    const botActiveNow = state.botConfig.enabled && isWithinBotSchedule(state.botConfig);
-
-    // 1b. Resume any queued or stalled WhatsApp dispatches whenever connection & schedule are active
-    whatsappEngine.tickWhatsappQueue(botActiveNow);
-
-    // 1c. Keep WhatsApp Channel (@newsletter) live subscriptions renewed & run periodic fallback poll
-    const channelMirrorCfg =
-      state.botConfig.whatsappChannelMirror || DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG;
-    const realChannelJids = channelMirrorCfg.sourceChannels
-      .map((c) => c.jid)
-      .filter((jid) => isRealWhatsappChannelJid(jid));
-    if (
-      botActiveNow &&
-      channelMirrorCfg.enabled &&
-      realChannelJids.length > 0 &&
-      isWhatsappDirectConnected()
-    ) {
-      const channelJids = realChannelJids;
-      const nowMs = Date.now();
-      if (nowMs - lastChannelSubscribeMs >= 4 * 60 * 1000) {
-        lastChannelSubscribeMs = nowMs;
-        void subscribeWhatsappDirectChannels(channelJids);
+      // 1a. Periodically enforce diagnostic log retention & verify deal existence/images
+      if (Date.now() - lastDiagnosticLogCleanupMs >= 5 * 60 * 1000) {
+        lastDiagnosticLogCleanupMs = Date.now();
+        runAutomaticDiagnosticLogCleanup(false);
       }
-      if (
-        isPollingChannels &&
-        channelPollStartedAtMs > 0 &&
-        nowMs - channelPollStartedAtMs > 120_000
-      ) {
-        console.warn(
-          `[${formatBrasiliaTimestamp()}] [WhatsApp Channels] Lock de polling preso (>2min); liberando flag.`,
+      if (Date.now() - lastDealExistenceAndImageVerifyMs >= 4 * 60 * 1000) {
+        lastDealExistenceAndImageVerifyMs = Date.now();
+        runBackgroundCycleSafe('verifyAndHealActiveDealsAndImages', () =>
+          radarEngine.verifyAndHealActiveDealsAndImages(),
         );
-        isPollingChannels = false;
-        channelPollStartedAtMs = 0;
       }
-      if (!isPollingChannels && nowMs - lastChannelPollMs >= 45 * 1000) {
-        isPollingChannels = true;
-        channelPollStartedAtMs = nowMs;
-        const sinceSec = Math.floor((nowMs - 5 * 60 * 1000) / 1000);
-        lastChannelPollMs = nowMs;
-        void Promise.race([
-          pollWhatsappDirectChannels(channelJids, sinceSec),
-          new Promise<void>((resolve) => setTimeout(resolve, 60_000)),
-        ]).finally(() => {
+
+      const botActiveNow = state.botConfig.enabled && isWithinBotSchedule(state.botConfig);
+
+      // 1b. Resume any queued or stalled WhatsApp/Telegram dispatches whenever active
+      whatsappEngine.tickWhatsappQueue(botActiveNow);
+
+      // 1c. Keep WhatsApp Channel (@newsletter) live subscriptions renewed & run periodic fallback poll
+      const channelMirrorCfg =
+        state.botConfig.whatsappChannelMirror || DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG;
+      const realChannelJids = channelMirrorCfg.sourceChannels
+        .map((c) => c.jid)
+        .filter((jid) => isRealWhatsappChannelJid(jid));
+      if (
+        botActiveNow &&
+        channelMirrorCfg.enabled &&
+        realChannelJids.length > 0 &&
+        isWhatsappDirectConnected()
+      ) {
+        const channelJids = realChannelJids;
+        const nowMs = Date.now();
+        if (nowMs - lastChannelSubscribeMs >= 4 * 60 * 1000) {
+          lastChannelSubscribeMs = nowMs;
+          runBackgroundCycleSafe(
+            'subscribeWhatsappDirectChannels',
+            () => subscribeWhatsappDirectChannels(channelJids),
+            60_000,
+          );
+        }
+        if (
+          isPollingChannels &&
+          channelPollStartedAtMs > 0 &&
+          nowMs - channelPollStartedAtMs > BACKGROUND_CYCLE_TIMEOUT_MS
+        ) {
+          console.warn(
+            `[${formatBrasiliaTimestamp()}] [WhatsApp Channels] Lock de polling preso (>2min); liberando flag.`,
+          );
           isPollingChannels = false;
           channelPollStartedAtMs = 0;
-        });
+        }
+        if (!isPollingChannels && nowMs - lastChannelPollMs >= 45 * 1000) {
+          isPollingChannels = true;
+          channelPollStartedAtMs = nowMs;
+          const sinceSec = Math.floor((nowMs - 5 * 60 * 1000) / 1000);
+          lastChannelPollMs = nowMs;
+          let pollTimer: ReturnType<typeof setTimeout> | null = null;
+          void Promise.race([
+            pollWhatsappDirectChannels(channelJids, sinceSec),
+            new Promise<void>((resolve) => {
+              pollTimer = setTimeout(resolve, 60_000);
+            }),
+          ])
+            .catch((err) => {
+              console.warn(
+                `[${formatBrasiliaTimestamp()}] [WhatsApp Channels] Erro no polling:`,
+                err instanceof Error ? err.message : String(err),
+              );
+            })
+            .finally(() => {
+              if (pollTimer) clearTimeout(pollTimer);
+              isPollingChannels = false;
+              channelPollStartedAtMs = 0;
+            });
+        }
       }
-    }
 
-    const schedulerStatus = radarEngine.getSchedulerStatus();
+      const schedulerStatus = radarEngine.getSchedulerStatus();
 
-    // 2. Automatically publish new real deals every 5 minutes
-    const nextDealPublishMs = state.dealFeedMeta?.nextPublishAt
-      ? new Date(state.dealFeedMeta.nextPublishAt).getTime()
-      : 0;
-    if (
-      botActiveNow &&
-      (!schedulerStatus.isPublishingScheduledDeals ||
-        (schedulerStatus.isPublishingScheduledDealsStartedAtMs > 0 &&
-          Date.now() - schedulerStatus.isPublishingScheduledDealsStartedAtMs > 180_000)) &&
-      Date.now() >= nextDealPublishMs
-    ) {
-      void radarEngine.publishScheduledDealBatch();
-    }
-
-    // 3. Automatically renew & re-verify store coupons every 30 minutes
-    const nextCouponRefreshMs = state.couponMeta?.nextRefreshAt
-      ? new Date(state.couponMeta.nextRefreshAt).getTime()
-      : 0;
-    if (!schedulerStatus.isRefreshingCoupons && Date.now() >= nextCouponRefreshMs) {
-      void radarEngine.refreshStoreCoupons();
-    }
-
-    // 3b. Re-verify active deal coupons against source status every 10 minutes
-    if (
-      !schedulerStatus.isReverifyingDealCoupons &&
-      Date.now() - lastCouponDealVerifyMs >= 10 * 60 * 1000
-    ) {
-      lastCouponDealVerifyMs = Date.now();
-      void radarEngine.reverifyActiveCouponDeals();
-    }
-
-    // 4. Automatically send active store coupons digest to the official WhatsApp group every 2 hours
-    if (
-      botActiveNow &&
-      !whatsappEngine.isSendingCouponGroupDigest() &&
-      state.botConfig.autoForwardCouponsToGroup !== false &&
-      ((canAutoHealWhatsappDirect() && Boolean(state.botConfig.whatsappGroupJid)) ||
-        Boolean(state.botConfig.whatsappWebhookUrl) ||
-        isTelegramGroupReady(state.botConfig))
-    ) {
-      const intervalMs =
-        Math.max(1, Number(state.botConfig.couponGroupIntervalHours) || 2) * 60 * 60 * 1000;
-      const lastSentMs = state.botConfig.lastCouponGroupSentAt
-        ? new Date(state.botConfig.lastCouponGroupSentAt).getTime()
+      // 2. Automatically publish new real deals every 5 minutes
+      const nextDealPublishMs = state.dealFeedMeta?.nextPublishAt
+        ? new Date(state.dealFeedMeta.nextPublishAt).getTime()
         : 0;
-      const nextDueMs = state.botConfig.nextCouponGroupSendAt
-        ? new Date(state.botConfig.nextCouponGroupSendAt).getTime()
-        : lastSentMs > 0
-          ? lastSentMs + intervalMs
-          : 0;
-      if (nextDueMs === 0 || Date.now() >= nextDueMs) {
-        void whatsappEngine.forwardCouponsToWhatsappGroup();
+      if (
+        botActiveNow &&
+        (!schedulerStatus.isPublishingScheduledDeals ||
+          (schedulerStatus.isPublishingScheduledDealsStartedAtMs > 0 &&
+            Date.now() - schedulerStatus.isPublishingScheduledDealsStartedAtMs > 135_000)) &&
+        Date.now() >= nextDealPublishMs
+      ) {
+        runBackgroundCycleSafe('publishScheduledDealBatch', () =>
+          radarEngine.publishScheduledDealBatch(),
+        );
       }
-    }
 
-    // 5. Background price monitoring for customer private WhatsApp target-price watches (every 15 min)
-    if (!isScanningCustomerWatches() && Date.now() - lastCustomerWatchScanMs >= 15 * 60 * 1000) {
-      lastCustomerWatchScanMs = Date.now();
-      void scanActiveCustomerPriceWatches();
-    }
+      // 3. Automatically renew & re-verify store coupons every 30 minutes
+      const nextCouponRefreshMs = state.couponMeta?.nextRefreshAt
+        ? new Date(state.couponMeta.nextRefreshAt).getTime()
+        : 0;
+      if (
+        (!schedulerStatus.isRefreshingCoupons ||
+          (schedulerStatus.isRefreshingCouponsStartedAtMs > 0 &&
+            Date.now() - schedulerStatus.isRefreshingCouponsStartedAtMs > 135_000)) &&
+        Date.now() >= nextCouponRefreshMs
+      ) {
+        runBackgroundCycleSafe('refreshStoreCoupons', () => radarEngine.refreshStoreCoupons());
+      }
 
-    // 6. Background price monitoring for Radar alerts
-    if (!botActiveNow) return;
-    const intervalMs = Math.max(8, state.botConfig.scanIntervalSec) * 1000;
-    if (Date.now() - lastAutoScanMs >= intervalMs) {
-      lastAutoScanMs = Date.now();
-      void radarEngine.runPriceScan();
+      // 3b. Re-verify active deal coupons against source status every 10 minutes
+      if (
+        (!schedulerStatus.isReverifyingDealCoupons ||
+          (schedulerStatus.isReverifyingDealCouponsStartedAtMs > 0 &&
+            Date.now() - schedulerStatus.isReverifyingDealCouponsStartedAtMs > 135_000)) &&
+        Date.now() - lastCouponDealVerifyMs >= 10 * 60 * 1000
+      ) {
+        lastCouponDealVerifyMs = Date.now();
+        runBackgroundCycleSafe('reverifyActiveCouponDeals', () =>
+          radarEngine.reverifyActiveCouponDeals(),
+        );
+      }
+
+      // 4. Automatically send active store coupons digest to the official WhatsApp/Telegram group every 2 hours
+      if (
+        botActiveNow &&
+        !whatsappEngine.isSendingCouponGroupDigest() &&
+        state.botConfig.autoForwardCouponsToGroup !== false &&
+        ((canAutoHealWhatsappDirect() && Boolean(state.botConfig.whatsappGroupJid)) ||
+          Boolean(state.botConfig.whatsappWebhookUrl) ||
+          isTelegramGroupReady(state.botConfig))
+      ) {
+        const intervalMs =
+          Math.max(1, Number(state.botConfig.couponGroupIntervalHours) || 2) * 60 * 60 * 1000;
+        const lastSentMs = state.botConfig.lastCouponGroupSentAt
+          ? new Date(state.botConfig.lastCouponGroupSentAt).getTime()
+          : 0;
+        const nextDueMs = state.botConfig.nextCouponGroupSendAt
+          ? new Date(state.botConfig.nextCouponGroupSendAt).getTime()
+          : lastSentMs > 0
+            ? lastSentMs + intervalMs
+            : 0;
+        if (nextDueMs === 0 || Date.now() >= nextDueMs) {
+          runBackgroundCycleSafe('forwardCouponsToWhatsappGroup', () =>
+            whatsappEngine.forwardCouponsToWhatsappGroup(),
+          );
+        }
+      }
+
+      // 5. Background price monitoring for customer private WhatsApp target-price watches (every 15 min)
+      if (!isScanningCustomerWatches() && Date.now() - lastCustomerWatchScanMs >= 15 * 60 * 1000) {
+        lastCustomerWatchScanMs = Date.now();
+        runBackgroundCycleSafe('scanActiveCustomerPriceWatches', () =>
+          scanActiveCustomerPriceWatches(),
+        );
+      }
+
+      // 6. Background price monitoring for Radar alerts
+      if (!botActiveNow) return;
+      const intervalMs = Math.max(8, state.botConfig.scanIntervalSec) * 1000;
+      if (Date.now() - lastAutoScanMs >= intervalMs) {
+        lastAutoScanMs = Date.now();
+        runBackgroundCycleSafe('runPriceScan', () => radarEngine.runPriceScan());
+      }
+    } catch (err) {
+      console.error(
+        `[${formatBrasiliaTimestamp()}] [Scheduler] Erro inesperado no tick de 3s:`,
+        err instanceof Error ? err.stack || err.message : String(err),
+      );
     }
   }, 3000);
 
@@ -1025,14 +1152,16 @@ function isRecoverableSocketOrBaileysError(err: unknown): boolean {
 
 process.on('uncaughtException', (err) => {
   const code = (err as NodeJS.ErrnoException)?.code || '';
+  const stackTrace = err instanceof Error ? err.stack || err.message : String(err || '');
   if (code === 'EADDRINUSE' || code === 'EACCES') {
-    console.error(`[${formatBrasiliaTimestamp()}] [Server] Erro fatal ao iniciar porta HTTP:`, err);
+    console.error(
+      `[${formatBrasiliaTimestamp()}] [Server] Erro fatal ao iniciar porta HTTP:\n${stackTrace}`,
+    );
     flushStateSync();
     process.exit(1);
   }
   console.error(
-    `[${formatBrasiliaTimestamp()}] [Server] Exceção capturada sem derrubar o processo:`,
-    err?.message || err,
+    `[${formatBrasiliaTimestamp()}] [Server] Exceção não capturada (uncaughtException) sem derrubar o processo:\n${stackTrace}`,
   );
   if (isRecoverableSocketOrBaileysError(err)) {
     recoverWhatsappDirectAfterSocketError(err?.message || 'uncaughtException', {force: true});
@@ -1041,7 +1170,10 @@ process.on('uncaughtException', (err) => {
 
 process.on('unhandledRejection', (reason) => {
   const msg = reason instanceof Error ? reason.message : String(reason || '');
-  console.error(`[${formatBrasiliaTimestamp()}] [Server] Promise rejeitada capturada:`, msg);
+  const stackTrace = reason instanceof Error ? reason.stack || reason.message : String(reason || '');
+  console.error(
+    `[${formatBrasiliaTimestamp()}] [Server] Promise rejeitada não tratada (unhandledRejection):\n${stackTrace}`,
+  );
   if (isRecoverableSocketOrBaileysError(reason)) {
     recoverWhatsappDirectAfterSocketError(msg || 'unhandledRejection', {force: true});
   }

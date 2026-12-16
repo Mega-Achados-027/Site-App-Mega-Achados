@@ -135,14 +135,45 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
   // Tracks coupons that failed live re-verification or were confirmed exhausted
   const deadCouponKeys = new Set<string>();
 
+  const RADAR_CYCLE_TIMEOUT_MS = 120_000;
+  const RADAR_LOCK_STUCK_MS = 135_000;
+
   let isVerifyingActiveDeals = false;
+  let isVerifyingActiveDealsStartedAtMs = 0;
   let isRepairingSearchUrlDeals = false;
   let hasCompletedInitialDealUrlRepair = false;
   let manualSearchCursor = 0;
   let isPublishingScheduledDeals = false;
   let isPublishingScheduledDealsStartedAtMs = 0;
   let isRefreshingCoupons = false;
+  let isRefreshingCouponsStartedAtMs = 0;
   let isReverifyingDealCoupons = false;
+  let isReverifyingDealCouponsStartedAtMs = 0;
+  let isScanningPrice = false;
+  let isScanningPriceStartedAtMs = 0;
+
+  async function runRadarCycleWithTimeout<T>(
+    label: string,
+    task: () => Promise<T>,
+    timeoutMs = RADAR_CYCLE_TIMEOUT_MS,
+  ): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        task(),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`[Radar Timeout] ${label} excedeu ${Math.round(timeoutMs / 1000)}s`));
+          }, timeoutMs);
+          if (typeof (timer as {unref?: () => void}).unref === 'function') {
+            (timer as {unref: () => void}).unref();
+          }
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
 
   const evaluateCouponCompatibilityForProduct = (
     cpn: StoreCoupon,
@@ -260,50 +291,73 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
   }
 
   async function verifyAndHealActiveDealsAndImages(): Promise<void> {
-    if (isVerifyingActiveDeals) return;
+    if (isVerifyingActiveDeals) {
+      if (
+        isVerifyingActiveDealsStartedAtMs > 0 &&
+        Date.now() - isVerifyingActiveDealsStartedAtMs > RADAR_LOCK_STUCK_MS
+      ) {
+        console.warn('[Radar Verify] Lock antigo detectado (>2min); liberando novo ciclo.');
+        isVerifyingActiveDeals = false;
+        isVerifyingActiveDealsStartedAtMs = 0;
+      } else {
+        return;
+      }
+    }
+    const startedAt = Date.now();
     isVerifyingActiveDeals = true;
+    isVerifyingActiveDealsStartedAtMs = startedAt;
     try {
-      const state = getState();
-      const currentDeals = [...state.announcedDeals];
-      const verifiedDeals: AnnouncedDeal[] = [];
-      let modified = false;
+      await runRadarCycleWithTimeout('verifyAndHealActiveDealsAndImages', async () => {
+        const state = getState();
+        const currentDeals = [...state.announcedDeals];
+        const verifiedDeals: AnnouncedDeal[] = [];
+        let modified = false;
 
-      for (const deal of currentDeals) {
-        const exists = await verifyDealProductExistsOnStore(deal);
-        if (!exists) {
-          modified = true;
-          continue;
+        for (const deal of currentDeals) {
+          if (Date.now() - startedAt > RADAR_CYCLE_TIMEOUT_MS - 10_000) {
+            console.warn('[Radar Verify] Tempo limite próximo; encerrando verificação parcial.');
+            verifiedDeals.push(deal);
+            continue;
+          }
+          const exists = await verifyDealProductExistsOnStore(deal);
+          if (!exists) {
+            modified = true;
+            continue;
+          }
+
+          const verifiedImg = await resolveVerifiedImageForDeal(deal);
+          if (verifiedImg && verifiedImg.imageUrl !== deal.imageUrl) {
+            verifiedDeals.push({
+              ...deal,
+              imageUrl: verifiedImg.imageUrl,
+            });
+            modified = true;
+          } else {
+            verifiedDeals.push(deal);
+          }
         }
 
-        const verifiedImg = await resolveVerifiedImageForDeal(deal);
-        if (verifiedImg && verifiedImg.imageUrl !== deal.imageUrl) {
-          verifiedDeals.push({
-            ...deal,
-            imageUrl: verifiedImg.imageUrl,
-          });
-          modified = true;
-        } else {
-          verifiedDeals.push(deal);
+        if (modified) {
+          const latest = getState();
+          latest.announcedDeals = verifiedDeals;
+          const synced = syncDealsIntoRadarProducts(
+            latest.products,
+            latest.announcedDeals,
+            latest.stores,
+          );
+          latest.products = synced.products;
+          saveState(latest);
+          broadcast('announcedDeals:synced', latest.announcedDeals);
+          broadcast('products:synced', latest.products);
         }
-      }
-
-      if (modified) {
-        const latest = getState();
-        latest.announcedDeals = verifiedDeals;
-        const synced = syncDealsIntoRadarProducts(
-          latest.products,
-          latest.announcedDeals,
-          latest.stores,
-        );
-        latest.products = synced.products;
-        saveState(latest);
-        broadcast('announcedDeals:synced', latest.announcedDeals);
-        broadcast('products:synced', latest.products);
-      }
+      });
     } catch (err) {
       console.warn('Error verifying active deals and images:', err);
     } finally {
-      isVerifyingActiveDeals = false;
+      if (isVerifyingActiveDealsStartedAtMs === startedAt) {
+        isVerifyingActiveDeals = false;
+        isVerifyingActiveDealsStartedAtMs = 0;
+      }
     }
   }
 
@@ -1249,20 +1303,20 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
     if (isPublishingScheduledDeals) {
       if (
         isPublishingScheduledDealsStartedAtMs > 0 &&
-        Date.now() - isPublishingScheduledDealsStartedAtMs > 180_000
+        Date.now() - isPublishingScheduledDealsStartedAtMs > RADAR_LOCK_STUCK_MS
       ) {
-        console.warn('[Deal Publisher] Lock antigo detectado (>3min); liberando novo ciclo.');
+        console.warn('[Deal Publisher] Lock antigo detectado (>2min); liberando novo ciclo.');
         isPublishingScheduledDeals = false;
         isPublishingScheduledDealsStartedAtMs = 0;
       } else {
         return;
       }
     }
+    const startMs = Date.now();
     isPublishingScheduledDeals = true;
-    isPublishingScheduledDealsStartedAtMs = Date.now();
+    isPublishingScheduledDealsStartedAtMs = startMs;
 
     const state = getState();
-    const startMs = Date.now();
     state.dealFeedMeta = {
       ...(state.dealFeedMeta || buildDealFeedMeta(startMs)),
       isPublishing: true,
@@ -1271,9 +1325,10 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
     broadcast('dealFeedMeta:synced', state.dealFeedMeta);
 
     try {
-      pruneExpiredAndInvalidDeals(false);
-      const activeStores = state.stores.filter((s) => s.active);
-      if (activeStores.length === 0) return;
+      await runRadarCycleWithTimeout('publishScheduledDealBatch', async () => {
+        pruneExpiredAndInvalidDeals(false);
+        const activeStores = state.stores.filter((s) => s.active);
+        if (activeStores.length === 0) return;
 
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
@@ -1517,13 +1572,16 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
       if (newlyPublished.length > 0) {
         void forwardDealsToWhatsappGroup(newlyPublished);
       }
+      });
     } catch (err) {
       console.warn('Scheduled 5-minute deal publish error:', err);
       state.dealFeedMeta = buildDealFeedMeta(Date.now(), false);
       broadcast('dealFeedMeta:synced', state.dealFeedMeta);
     } finally {
-      isPublishingScheduledDeals = false;
-      isPublishingScheduledDealsStartedAtMs = 0;
+      if (isPublishingScheduledDealsStartedAtMs === startMs) {
+        isPublishingScheduledDeals = false;
+        isPublishingScheduledDealsStartedAtMs = 0;
+      }
     }
   }
 
@@ -2228,14 +2286,25 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
   }> {
     const state = getState();
     if (isRefreshingCoupons) {
-      return {
-        coupons: state.coupons,
-        couponMeta: state.couponMeta,
-        removedExpired: [],
-        affectedDealsCount: 0,
-      };
+      if (
+        isRefreshingCouponsStartedAtMs > 0 &&
+        Date.now() - isRefreshingCouponsStartedAtMs > RADAR_LOCK_STUCK_MS
+      ) {
+        console.warn('[Radar Coupons] Lock antigo detectado (>2min); liberando novo ciclo.');
+        isRefreshingCoupons = false;
+        isRefreshingCouponsStartedAtMs = 0;
+      } else {
+        return {
+          coupons: state.coupons,
+          couponMeta: state.couponMeta,
+          removedExpired: [],
+          affectedDealsCount: 0,
+        };
+      }
     }
+    const refreshStartedAt = Date.now();
     isRefreshingCoupons = true;
+    isRefreshingCouponsStartedAtMs = refreshStartedAt;
 
     const activeStores = state.stores.filter((s) => s.active);
     state.couponMeta = {
@@ -2246,9 +2315,10 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
     broadcast('coupons:synced', {coupons: state.coupons, couponMeta: state.couponMeta});
 
     try {
-      const nowMs = Date.now();
-      const verifiedAt = new Date(nowMs).toISOString();
-      const nextRefreshAt = new Date(nowMs + COUPON_REFRESH_INTERVAL_MS).toISOString();
+      return await runRadarCycleWithTimeout('refreshStoreCoupons', async () => {
+        const nowMs = Date.now();
+        const verifiedAt = new Date(nowMs).toISOString();
+        const nextRefreshAt = new Date(nowMs + COUPON_REFRESH_INTERVAL_MS).toISOString();
 
       const finalCoupons: StoreCoupon[] = [];
 
@@ -2409,18 +2479,32 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
       if (strippedFromDealsCount > 0) {
         broadcast('announcedDeals:synced', state.announcedDeals);
       }
+        return {
+          coupons: state.coupons,
+          couponMeta: state.couponMeta,
+          removedExpired: removedExpiredCoupons.map(({id, code, storeName}) => ({
+            id,
+            code,
+            storeName,
+          })),
+          affectedDealsCount: strippedFromDealsCount,
+        };
+      });
+    } catch (err) {
+      console.warn('[Radar Coupons] Erro/timeout ao atualizar cupons das lojas:', err);
+      state.couponMeta = buildCouponMeta(state.stores, Date.now(), false);
+      broadcast('coupons:synced', {coupons: state.coupons, couponMeta: state.couponMeta});
       return {
         coupons: state.coupons,
         couponMeta: state.couponMeta,
-        removedExpired: removedExpiredCoupons.map(({id, code, storeName}) => ({
-          id,
-          code,
-          storeName,
-        })),
-        affectedDealsCount: strippedFromDealsCount,
+        removedExpired: [],
+        affectedDealsCount: 0,
       };
     } finally {
-      isRefreshingCoupons = false;
+      if (isRefreshingCouponsStartedAtMs === refreshStartedAt) {
+        isRefreshingCoupons = false;
+        isRefreshingCouponsStartedAtMs = 0;
+      }
     }
   }
 
@@ -2802,19 +2886,37 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
   }
 
   async function reverifyActiveCouponDeals(): Promise<void> {
-    if (isReverifyingDealCoupons) return;
+    if (isReverifyingDealCoupons) {
+      if (
+        isReverifyingDealCouponsStartedAtMs > 0 &&
+        Date.now() - isReverifyingDealCouponsStartedAtMs > RADAR_LOCK_STUCK_MS
+      ) {
+        console.warn('[Radar Coupon Verify] Lock antigo detectado (>2min); liberando novo ciclo.');
+        isReverifyingDealCoupons = false;
+        isReverifyingDealCouponsStartedAtMs = 0;
+      } else {
+        return;
+      }
+    }
     const couponDeals = getState().announcedDeals.filter((d) => Boolean(d.couponCode));
     if (couponDeals.length === 0) return;
 
+    const reverifyStartedAt = Date.now();
     isReverifyingDealCoupons = true;
+    isReverifyingDealCouponsStartedAtMs = reverifyStartedAt;
     try {
-      for (const deal of couponDeals.slice(0, 6)) {
-        await verifyOrCleanDealCoupon(deal.id, false);
-      }
-    } catch {
-      // Ignore transient network errors
+      await runRadarCycleWithTimeout('reverifyActiveCouponDeals', async () => {
+        for (const deal of couponDeals.slice(0, 6)) {
+          await verifyOrCleanDealCoupon(deal.id, false);
+        }
+      });
+    } catch (err) {
+      console.warn('[Radar Coupon Verify] Erro/timeout ao revalidar cupons ativos:', err);
     } finally {
-      isReverifyingDealCoupons = false;
+      if (isReverifyingDealCouponsStartedAtMs === reverifyStartedAt) {
+        isReverifyingDealCoupons = false;
+        isReverifyingDealCouponsStartedAtMs = 0;
+      }
     }
   }
 
@@ -2822,18 +2924,39 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
     updatedProducts: MonitoredProduct[];
     newAlerts: AlertNotification[];
   }> {
-    const state = getState();
-    const nowIso = new Date().toISOString();
-    const activeStoreIds = new Set(state.stores.filter((s) => s.active).map((s) => s.id));
-    const updatedProducts: MonitoredProduct[] = [];
-    const newAlerts: AlertNotification[] = [];
-
-    const candidateProducts = state.products.filter((p) => p.active);
-    if (candidateProducts.length === 0) {
-      state.botConfig.lastScanAt = nowIso;
-      saveState(state);
-      return {updatedProducts, newAlerts};
+    if (!forceDropForProductId && isScanningPrice) {
+      if (
+        isScanningPriceStartedAtMs > 0 &&
+        Date.now() - isScanningPriceStartedAtMs > RADAR_LOCK_STUCK_MS
+      ) {
+        console.warn('[Radar PriceScan] Lock antigo detectado (>2min); liberando novo ciclo.');
+        isScanningPrice = false;
+        isScanningPriceStartedAtMs = 0;
+      } else {
+        return {updatedProducts: [], newAlerts: []};
+      }
     }
+
+    const scanStartedAt = Date.now();
+    if (!forceDropForProductId) {
+      isScanningPrice = true;
+      isScanningPriceStartedAtMs = scanStartedAt;
+    }
+
+    try {
+      return await runRadarCycleWithTimeout('runPriceScan', async () => {
+        const state = getState();
+        const nowIso = new Date().toISOString();
+        const activeStoreIds = new Set(state.stores.filter((s) => s.active).map((s) => s.id));
+        const updatedProducts: MonitoredProduct[] = [];
+        const newAlerts: AlertNotification[] = [];
+
+        const candidateProducts = state.products.filter((p) => p.active);
+        if (candidateProducts.length === 0) {
+          state.botConfig.lastScanAt = nowIso;
+          saveState(state);
+          return {updatedProducts, newAlerts};
+        }
 
     const targetIds = new Set<string>();
     if (forceDropForProductId) {
@@ -3014,7 +3137,17 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
     broadcast('announcedDeals:synced', state.announcedDeals);
     broadcast('bot:updated', state.botConfig);
 
-    return {updatedProducts, newAlerts};
+        return {updatedProducts, newAlerts};
+      });
+    } catch (err) {
+      console.warn('[Radar PriceScan] Erro/timeout na varredura de preços:', err);
+      return {updatedProducts: [], newAlerts: []};
+    } finally {
+      if (!forceDropForProductId && isScanningPriceStartedAtMs === scanStartedAt) {
+        isScanningPrice = false;
+        isScanningPriceStartedAtMs = 0;
+      }
+    }
   }
 
   function refreshAffiliateLinksForStore(store: StoreConfig) {
@@ -3088,7 +3221,13 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
       isPublishingScheduledDeals,
       isPublishingScheduledDealsStartedAtMs,
       isRefreshingCoupons,
+      isRefreshingCouponsStartedAtMs,
       isReverifyingDealCoupons,
+      isReverifyingDealCouponsStartedAtMs,
+      isVerifyingActiveDeals,
+      isVerifyingActiveDealsStartedAtMs,
+      isScanningPrice,
+      isScanningPriceStartedAtMs,
     }),
   };
 }

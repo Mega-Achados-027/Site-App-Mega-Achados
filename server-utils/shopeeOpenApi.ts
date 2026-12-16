@@ -60,19 +60,27 @@ interface ShopeeGraphqlResponse {
 
 const SHOPEE_CACHE_TTL_MS = 3 * 60 * 1000;
 const SHOPEE_AUTH_COOLDOWN_MS = 30 * 60 * 1000;
+const SHOPEE_REQUEST_TIMEOUT_MS = 12_000;
 const shopeeNodesCache = new Map<string, {nodes: ShopeeProductOfferNode[]; fetchedAtMs: number}>();
 let lastMissingCredsLogMs = 0;
+let lastInvalidCredWarningFingerprint = '';
 let rejectedCredState: {fingerprint: string; rejectedAtMs: number; reason: string} | null = null;
 
 function cleanEnvSecret(raw: unknown, envKeyName: string): string {
   if (typeof raw !== 'string') return '';
-  const cleaned = raw
+  let cleaned = raw
     .replace(/[\r\n\t\u200B-\u200D\uFEFF]/g, '')
     .trim()
     .replace(new RegExp(`^${envKeyName}\\s*=\\s*`, 'i'), '')
-    .trim()
-    .replace(/^["'`]+|["'`]+$/g, '')
     .trim();
+
+  // Strip surrounding straight or curly quotes repeatedly (handles double-quoted Render env values)
+  for (let i = 0; i < 3; i++) {
+    const next = cleaned.replace(/^["'`“”‘’]+|["'`“”‘’]+$/g, '').trim();
+    if (next === cleaned) break;
+    cleaned = next;
+  }
+
   if (
     !cleaned ||
     /^(undefined|null|false|none|placeholder.*|your[_-].*|seu[_-].*|sua[_-].*|changeme|todo|<.*>)$/i.test(
@@ -84,6 +92,10 @@ function cleanEnvSecret(raw: unknown, envKeyName: string): string {
   return cleaned;
 }
 
+function isPurelyNumeric(value: string): boolean {
+  return /^\d+$/.test(value);
+}
+
 function resolveShopeeCredentials(): {
   appId: string;
   appSecret: string;
@@ -92,11 +104,34 @@ function resolveShopeeCredentials(): {
   const appId = cleanEnvSecret(process.env.SHOPEE_APP_ID, 'SHOPEE_APP_ID');
   const appSecret = cleanEnvSecret(process.env.SHOPEE_APP_SECRET, 'SHOPEE_APP_SECRET');
   if (!appId || !appSecret) return null;
+
   const fingerprint = crypto
     .createHash('sha256')
     .update(`${appId}:${appSecret}`, 'utf8')
     .digest('hex')
     .slice(0, 16);
+
+  if (!isPurelyNumeric(appId)) {
+    const looksInverted = isPurelyNumeric(appSecret);
+    const reason = looksInverted
+      ? 'SHOPEE_APP_ID não é numérico mas SHOPEE_APP_SECRET contém apenas dígitos — as duas variáveis parecem estar INVERTIDAS no painel do Render! Coloque o ID numérico em SHOPEE_APP_ID e a chave secreta alfanumérica em SHOPEE_APP_SECRET.'
+      : 'SHOPEE_APP_ID inválido (deve conter apenas dígitos numéricos). Verifique as variáveis de ambiente no painel do Render.';
+
+    if (lastInvalidCredWarningFingerprint !== fingerprint) {
+      lastInvalidCredWarningFingerprint = fingerprint;
+      console.warn(
+        `[${formatBrasiliaTimestamp()}] [Shopee OpenAPI] ${reason} Shopee desabilitada temporariamente sem afetar Mercado Livre, Amazon, Magalu ou KaBuM.`,
+      );
+    }
+
+    rejectedCredState = {
+      fingerprint,
+      rejectedAtMs: Date.now(),
+      reason,
+    };
+    return null;
+  }
+
   return {appId, appSecret, fingerprint};
 }
 
@@ -132,18 +167,18 @@ async function callShopeeGraphql(query: string): Promise<ShopeeGraphqlResponse['
   const creds = resolveShopeeCredentials();
   if (!creds) {
     throw new Error(
-      'Configure SHOPEE_APP_ID e SHOPEE_APP_SECRET no .env (painel de afiliados Shopee > Open API)',
+      rejectedCredState?.reason ||
+        'Configure SHOPEE_APP_ID (numérico) e SHOPEE_APP_SECRET nas variáveis de ambiente (Painel de Afiliados Shopee > Open API)',
     );
   }
   const {appId, appSecret, fingerprint} = creds;
 
-  if (!/^\d{5,20}$/.test(appId)) {
-    rejectedCredState = {
-      fingerprint,
-      rejectedAtMs: Date.now(),
-      reason: 'SHOPEE_APP_ID inválido (esperado apenas números; verifique se não trocou App ID com App Secret)',
-    };
-    throw new Error(`Shopee API [10020]: ${rejectedCredState.reason}`);
+  if (
+    rejectedCredState &&
+    rejectedCredState.fingerprint === fingerprint &&
+    Date.now() - rejectedCredState.rejectedAtMs < SHOPEE_AUTH_COOLDOWN_MS
+  ) {
+    throw new Error(`Shopee API [cooldown]: ${rejectedCredState.reason}`);
   }
 
   // Compact JSON without spaces to match Python json.dumps({"query": query}, separators=(",", ":"))
@@ -159,11 +194,18 @@ async function callShopeeGraphql(query: string): Promise<ShopeeGraphqlResponse['
       Authorization: `SHA256 Credential=${appId}, Timestamp=${ts}, Signature=${signature}`,
     },
     body: payload,
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(SHOPEE_REQUEST_TIMEOUT_MS),
   });
 
   const rawText = await resp.text();
   if (!resp.ok) {
+    if (resp.status === 401 || resp.status === 403) {
+      rejectedCredState = {
+        fingerprint,
+        rejectedAtMs: Date.now(),
+        reason: `HTTP ${resp.status}: ${rawText.slice(0, 180)}`,
+      };
+    }
     throw new Error(`Shopee API HTTP ${resp.status}: ${rawText.slice(0, 220)}`);
   }
 
@@ -176,7 +218,7 @@ async function callShopeeGraphql(query: string): Promise<ShopeeGraphqlResponse['
 
   if (Array.isArray(parsed.errors) && parsed.errors.length > 0) {
     const errStr = JSON.stringify(parsed.errors);
-    if (/10020|10021|Invalid Credential|Invalid Signature/i.test(errStr)) {
+    if (/10020|10021|Invalid Credential|Invalid Signature|AppId not found/i.test(errStr)) {
       rejectedCredState = {
         fingerprint,
         rejectedAtMs: Date.now(),

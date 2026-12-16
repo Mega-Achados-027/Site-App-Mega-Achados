@@ -1210,7 +1210,7 @@ export function getWhatsappDirectStatus(): WhatsappDirectPublicStatus {
 export function isWhatsappDirectConnected(): boolean {
   if (currentStatus !== 'connected' || !activeSock) return false;
   const wsState = getUnderlyingWsReadyState(activeSock);
-  if (wsState === 2 || wsState === 3) {
+  if (wsState !== null && wsState !== 1) {
     return false;
   }
   return true;

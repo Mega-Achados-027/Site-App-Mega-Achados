@@ -135,8 +135,14 @@ interface SingleDispatchOutcome {
 
 const WHATSAPP_QUEUE_MIN_DELAY_SEC = 30;
 const WHATSAPP_QUEUE_MAX_DELAY_SEC = 100;
-const WHATSAPP_SEND_TIMEOUT_MS = 25_000;
-const WHATSAPP_ITEM_TOTAL_TIMEOUT_MS = 55_000;
+const WHATSAPP_SEND_TIMEOUT_MS = 30_000;
+const TELEGRAM_SEND_TIMEOUT_MS = 30_000;
+const STAGE_STEP_TIMEOUT_MS = 30_000;
+const WHATSAPP_ITEM_TOTAL_TIMEOUT_MS = 75_000;
+const QUEUE_WORKER_STUCK_MS = 3 * 60 * 1000;
+const MIRROR_INGRESS_JOB_TIMEOUT_MS = 90_000;
+const MIRROR_INGRESS_STUCK_MS = 2 * 60 * 1000;
+const COUPON_DIGEST_STUCK_MS = 3 * 60 * 1000;
 const MAX_CONSECUTIVE_ITEM_FAILURES = 2;
 const QUEUE_WATCHDOG_INTERVAL_MS = 2 * 60 * 1000;
 const QUEUE_STALL_WITHOUT_WA_SEND_MS = 5 * 60 * 1000;
@@ -215,6 +221,8 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
   const mirrorIngressQueue: IncomingMirrorJob[] = [];
   const mirrorIngressQueuedIds = new Set<string>();
   let isMirrorIngressRunning = false;
+  let mirrorIngressStartedAtMs = 0;
+  let activeMirrorIngressToken = 0;
 
   let isWhatsappQueueWorkerRunning = false;
   let isSendingCurrentItem = false;
@@ -227,7 +235,9 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
   let lastPendingGroupRequeueMs = 0;
   let consecutiveWhatsappQueueFailures = 0;
   let isSendingCouponGroupDigest = false;
+  let couponDigestStartedAtMs = 0;
   let isQueueWatchdogRunning = false;
+  let queueWatchdogStartedAtMs = 0;
   let queueWatchdogInterval: ReturnType<typeof setInterval> | null = null;
 
   let whatsappQueueStatus: WhatsappQueueStatus = {
@@ -300,6 +310,8 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
   function getQueueRuntimeMeta() {
     return {
       pendingCount: whatsappGroupQueue.length,
+      mirrorIngressPendingCount: mirrorIngressQueue.length,
+      isMirrorIngressRunning,
       isProcessing: whatsappQueueStatus.isProcessing,
       isSending: isSendingCurrentItem,
       isWorkerRunning: isWhatsappQueueWorkerRunning,
@@ -639,28 +651,42 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
 
     let telegramSent = Boolean(options?.skipTelegram);
     if (!isUnshortenedMlDeal && !telegramSent) {
-      const tgResult = await sendToConfiguredTelegramGroup(state.botConfig, {
-        text: message,
-        imageUrl: verifiedImage?.imageUrl || effectiveDeal.imageUrl,
-        imageBuffer: verifiedImage?.buffer,
-        imageMimetype: verifiedImage?.mimetype,
-        contextLabel: 'deal',
-      });
-      if (tgResult) {
-        if (tgResult.ok) {
-          telegramSent = true;
-          if (waSentOk || !whatsappConfigured) {
-            status = 'webhook_sent';
-            commitPeriodGreetingSent(periodKeyToCommit);
+      try {
+        const tgResult = await raceWithSendTimeout(
+          sendToConfiguredTelegramGroup(state.botConfig, {
+            text: message,
+            imageUrl: verifiedImage?.imageUrl || effectiveDeal.imageUrl,
+            imageBuffer: verifiedImage?.buffer,
+            imageMimetype: verifiedImage?.mimetype,
+            contextLabel: 'deal',
+          }),
+          TELEGRAM_SEND_TIMEOUT_MS,
+          `sendMessage Telegram ("${effectiveDeal.productName.slice(0, 50)}")`,
+        );
+        if (tgResult) {
+          if (tgResult.ok) {
+            telegramSent = true;
+            if (waSentOk || !whatsappConfigured) {
+              status = 'webhook_sent';
+              commitPeriodGreetingSent(periodKeyToCommit);
+            }
+            lastAttemptDetail = lastAttemptDetail
+              ? `${lastAttemptDetail} • ${tgResult.detail}`
+              : tgResult.detail;
+          } else {
+            lastAttemptDetail = lastAttemptDetail
+              ? `${lastAttemptDetail} • ${tgResult.detail}`
+              : tgResult.detail;
           }
-          lastAttemptDetail = lastAttemptDetail
-            ? `${lastAttemptDetail} • ${tgResult.detail}`
-            : tgResult.detail;
-        } else {
-          lastAttemptDetail = lastAttemptDetail
-            ? `${lastAttemptDetail} • ${tgResult.detail}`
-            : tgResult.detail;
         }
+      } catch (tgErr) {
+        const tgErrMsg = tgErr instanceof Error ? tgErr.message : String(tgErr);
+        console.error(
+          `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Timeout/erro no envio Telegram para "${effectiveDeal.productName}": ${tgErrMsg}`,
+        );
+        lastAttemptDetail = lastAttemptDetail
+          ? `${lastAttemptDetail} • Erro Telegram: ${tgErrMsg}`
+          : `Erro Telegram: ${tgErrMsg}`;
       }
     }
 
@@ -888,12 +914,22 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         const hasTelegramForQueue = isTelegramGroupReady(latestBotConfig);
         if (groupJidForQueue && !isWhatsappDirectConnected()) {
           if (canAutoHealWhatsappDirect()) {
-            await ensureWhatsappDirectConnected(15_000);
+            try {
+              await raceWithSendTimeout(
+                ensureWhatsappDirectConnected(15_000),
+                20_000,
+                'reconexão pré-envio do WhatsApp',
+              );
+            } catch (recErr) {
+              console.warn(
+                `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Timeout/erro ao aguardar reconexão pré-envio: ${recErr instanceof Error ? recErr.message : String(recErr)}`,
+              );
+            }
             if (myWorkerToken !== activeQueueWorkerToken) return;
           }
           if (!isWhatsappDirectConnected() && !hasWebhookForQueue && !hasTelegramForQueue) {
             console.warn(
-              `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] WhatsApp offline sem Webhook/Telegram alternativo; pausando consumo até reconexão.`,
+              `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Socket WhatsApp offline sem Webhook/Telegram alternativo; mantendo ${whatsappGroupQueue.length} item(ns) na fila até reconexão.`,
             );
             break;
           }
@@ -1055,7 +1091,17 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
             console.warn(
               `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] 2+ falhas seguidas no WhatsApp — acionando verificação de saúde do socket.`,
             );
-            await runWhatsappDirectHealthCheck({autoHeal: true, source: 'watchdog'});
+            try {
+              await raceWithSendTimeout(
+                runWhatsappDirectHealthCheck({autoHeal: true, source: 'watchdog'}),
+                20_000,
+                'health-check pós-falhas da fila',
+              );
+            } catch (hcErr) {
+              console.warn(
+                `[${formatBrasiliaTimestamp()}] [WhatsApp Queue] Timeout/erro no health-check pós-falhas: ${hcErr instanceof Error ? hcErr.message : String(hcErr)}`,
+              );
+            }
           }
         }
 
@@ -1145,20 +1191,62 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
    * WebSocket is actually disconnected/unhealthy (never tears down a healthy open WebSocket!).
    */
   async function runWhatsappQueueStallWatchdog(): Promise<void> {
-    if (isQueueWatchdogRunning) return;
+    const nowAtStart = Date.now();
+    if (isQueueWatchdogRunning) {
+      if (queueWatchdogStartedAtMs > 0 && nowAtStart - queueWatchdogStartedAtMs > 90_000) {
+        console.warn(
+          `[${formatBrasiliaTimestamp()}] [Watchdog] Lock anterior do watchdog preso (>90s) — liberando para nova verificação.`,
+        );
+        isQueueWatchdogRunning = false;
+        queueWatchdogStartedAtMs = 0;
+      } else {
+        return;
+      }
+    }
+
+    // Always inspect mirror ingress & coupon digest locks even if WhatsApp groupJid is absent
+    if (
+      isMirrorIngressRunning &&
+      mirrorIngressStartedAtMs > 0 &&
+      nowAtStart - mirrorIngressStartedAtMs > MIRROR_INGRESS_STUCK_MS
+    ) {
+      console.warn(
+        `[${formatBrasiliaTimestamp()}] [Watchdog] Fila de entrada do espelhamento travada (>2min) — destravando e retomando (${mirrorIngressQueue.length} pendente(s)).`,
+      );
+      activeMirrorIngressToken += 1;
+      isMirrorIngressRunning = false;
+      mirrorIngressStartedAtMs = 0;
+      if (mirrorIngressQueue.length > 0) {
+        void drainMirrorIngressQueue();
+      }
+    }
+
+    if (
+      isSendingCouponGroupDigest &&
+      couponDigestStartedAtMs > 0 &&
+      nowAtStart - couponDigestStartedAtMs > COUPON_DIGEST_STUCK_MS
+    ) {
+      console.warn(
+        `[${formatBrasiliaTimestamp()}] [Watchdog] Envio de resumo de cupons travado (>3min) — liberando flag.`,
+      );
+      isSendingCouponGroupDigest = false;
+      couponDigestStartedAtMs = 0;
+    }
+
     const state = getState();
     if (!state.botConfig.enabled || !isWithinBotSchedule(state.botConfig)) return;
 
     const groupJid = String(state.botConfig.whatsappGroupJid || '').trim();
-    if (!groupJid) return;
+    const hasWebhook = Boolean(parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || ''));
+    const hasTelegram = isTelegramGroupReady(state.botConfig);
+    if (!groupJid && !hasWebhook && !hasTelegram) return;
 
     const waStatus = getWhatsappDirectStatus();
-    // Never force-reconnect if session was explicitly logged out (401) and needs a fresh QR scan
-    if (waStatus.status === 'disconnected' && /401|deslogada/i.test(waStatus.lastError || '')) {
-      return;
-    }
+    const waExplicitlyLoggedOut =
+      waStatus.status === 'disconnected' && /401|deslogada/i.test(waStatus.lastError || '');
 
     isQueueWatchdogRunning = true;
+    queueWatchdogStartedAtMs = nowAtStart;
     try {
       const now = Date.now();
       const pendingCount = whatsappGroupQueue.length;
@@ -1170,6 +1258,11 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       const sinceLastWaSendMs =
         lastWhatsappSuccessfulSendAtMs > 0 ? now - lastWhatsappSuccessfulSendAtMs : pendingDurationMs;
 
+      const workerStuckOver3Min =
+        (isWhatsappQueueWorkerRunning || whatsappQueueStatus.isProcessing) &&
+        whatsappQueueWorkerStartedAtMs > 0 &&
+        now - whatsappQueueWorkerStartedAtMs > QUEUE_WORKER_STUCK_MS;
+
       const queueStalledOver5Min =
         pendingCount > 0 &&
         pendingDurationMs >= QUEUE_STALL_WITHOUT_WA_SEND_MS &&
@@ -1178,20 +1271,39 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       const itemHungOver60s =
         isSendingCurrentItem &&
         whatsappQueueItemStartedAtMs > 0 &&
-        now - whatsappQueueItemStartedAtMs > 60_000;
+        now - whatsappQueueItemStartedAtMs > 70_000;
 
-      const health = await runWhatsappDirectHealthCheck({autoHeal: true, source: 'watchdog'});
+      let health: Awaited<ReturnType<typeof runWhatsappDirectHealthCheck>> | null = null;
+      if (groupJid && !waExplicitlyLoggedOut) {
+        try {
+          health = await raceWithSendTimeout(
+            runWhatsappDirectHealthCheck({autoHeal: true, source: 'watchdog'}),
+            20_000,
+            'watchdog health-check WhatsApp',
+          );
+        } catch (hcErr) {
+          console.warn(
+            `[${formatBrasiliaTimestamp()}] [Watchdog] Timeout/erro no health-check do WhatsApp: ${hcErr instanceof Error ? hcErr.message : String(hcErr)}`,
+          );
+        }
+      }
+
       const socketUnresponsive =
+        Boolean(groupJid) &&
+        !waExplicitlyLoggedOut &&
         canAutoHealWhatsappDirect() &&
-        (!isWhatsappDirectConnected() || !health.healthy || Boolean(health.isZombieSuspected));
+        (!isWhatsappDirectConnected() ||
+          (health !== null && (!health.healthy || Boolean(health.isZombieSuspected))));
 
-      if (queueStalledOver5Min || itemHungOver60s) {
+      if (workerStuckOver3Min || queueStalledOver5Min || itemHungOver60s) {
         const stalledMin = Math.round(pendingDurationMs / 60_000);
-        const reason = queueStalledOver5Min
-          ? `watchdog-queue-stalled-${stalledMin}min`
-          : 'watchdog-item-hung-60s';
+        const reason = workerStuckOver3Min
+          ? 'watchdog-isProcessing-stuck-3min'
+          : queueStalledOver5Min
+            ? `watchdog-queue-stalled-${stalledMin}min`
+            : 'watchdog-item-hung-70s';
         console.warn(
-          `[${formatBrasiliaTimestamp()}] [Watchdog 2min] Fila travada (${reason}, pendentes=${pendingCount}, itemPreso=${itemHungOver60s}, socketHealthy=${health.healthy}, zombie=${Boolean(health.isZombieSuspected)}). Destravando worker e descartando item preso.`,
+          `[${formatBrasiliaTimestamp()}] [Watchdog] Fila travada (${reason}, pendentes=${pendingCount}, workerPreso=${workerStuckOver3Min}, itemPreso=${itemHungOver60s}, socketHealthy=${health?.healthy ?? 'n/a'}, zombie=${Boolean(health?.isZombieSuspected)}). Forçando destravamento e retomando fila.`,
         );
 
         activeQueueWorkerToken += 1;
@@ -1201,7 +1313,10 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         whatsappQueueItemStartedAtMs = 0;
         consecutiveWhatsappQueueFailures = 0;
 
-        discardStuckHeadQueueItem(`Watchdog detectou travamento (${reason})`);
+        // Only discard head item if socket is healthy/not needed — if socket is offline, preserve item for reconnect!
+        if (!socketUnresponsive || hasWebhook || hasTelegram) {
+          discardStuckHeadQueueItem(`Watchdog detectou travamento (${reason})`);
+        }
 
         whatsappQueueStatus = {
           ...whatsappQueueStatus,
@@ -1216,10 +1331,6 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         // ONLY trigger non-blocking reconnect if the socket is ACTUALLY disconnected or unhealthy!
         if (socketUnresponsive && !isWhatsappDirectReconnecting()) {
           recoverWhatsappDirectAfterSocketError(reason, {force: true});
-        } else {
-          console.log(
-            `[${formatBrasiliaTimestamp()}] [Watchdog 2min] Socket WhatsApp está saudável/conectado — mantendo conexão ativa sem reconexão forçada.`,
-          );
         }
 
         queuePendingSinceMs = whatsappGroupQueue.length > 0 ? Date.now() : 0;
@@ -1228,17 +1339,23 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         }
       } else if (pendingCount > 0 && socketUnresponsive && !isWhatsappDirectReconnecting()) {
         console.warn(
-          `[${formatBrasiliaTimestamp()}] [Watchdog 2min] Socket WhatsApp indisponível com ${pendingCount} item(ns) pendente(s) — acionando reconexão não-bloqueante.`,
+          `[${formatBrasiliaTimestamp()}] [Watchdog] Socket WhatsApp indisponível com ${pendingCount} item(ns) pendente(s) — acionando reconexão não-bloqueante.`,
         );
         recoverWhatsappDirectAfterSocketError('watchdog-socket-unresponsive', {force: true});
+      } else if (pendingCount > 0 && !isWhatsappQueueWorkerRunning) {
+        console.log(
+          `[${formatBrasiliaTimestamp()}] [Watchdog] Retomando worker ocioso com ${pendingCount} item(ns) na fila.`,
+        );
+        void runWhatsappGroupQueueWorker();
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(
-        `[${formatBrasiliaTimestamp()}] [Watchdog 2min] Erro ao executar verificação da fila/socket: ${msg}`,
+        `[${formatBrasiliaTimestamp()}] [Watchdog] Erro ao executar verificação da fila/socket: ${msg}`,
       );
     } finally {
       isQueueWatchdogRunning = false;
+      queueWatchdogStartedAtMs = 0;
     }
   }
 
@@ -1330,22 +1447,44 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
   }
 
   function tickWhatsappQueue(botActiveNow: boolean) {
-    if (!botActiveNow) return;
     const now = Date.now();
+    // Always protect mirror ingress queue against stuck locks
     if (
-      isWhatsappQueueWorkerRunning &&
-      whatsappQueueItemStartedAtMs > 0 &&
-      now - whatsappQueueItemStartedAtMs > 70_000
+      isMirrorIngressRunning &&
+      mirrorIngressStartedAtMs > 0 &&
+      now - mirrorIngressStartedAtMs > MIRROR_INGRESS_STUCK_MS
     ) {
       console.warn(
-        `[${formatBrasiliaTimestamp()}] [Scheduler Watchdog] Worker da fila travado em um item há >70s — liberando lock e descartando item travado.`,
+        `[${formatBrasiliaTimestamp()}] [Scheduler Watchdog] Mirror ingress travado (>2min) — liberando lock e retomando.`,
+      );
+      activeMirrorIngressToken += 1;
+      isMirrorIngressRunning = false;
+      mirrorIngressStartedAtMs = 0;
+      if (mirrorIngressQueue.length > 0) {
+        void drainMirrorIngressQueue();
+      }
+    }
+
+    if (!botActiveNow) return;
+    if (
+      (isWhatsappQueueWorkerRunning &&
+        whatsappQueueItemStartedAtMs > 0 &&
+        now - whatsappQueueItemStartedAtMs > 80_000) ||
+      ((isWhatsappQueueWorkerRunning || whatsappQueueStatus.isProcessing) &&
+        whatsappQueueWorkerStartedAtMs > 0 &&
+        now - whatsappQueueWorkerStartedAtMs > QUEUE_WORKER_STUCK_MS)
+    ) {
+      console.warn(
+        `[${formatBrasiliaTimestamp()}] [Scheduler Watchdog] Worker da fila travado (item>80s ou isProcessing>3min) — liberando lock e retomando fila.`,
       );
       activeQueueWorkerToken += 1;
       isWhatsappQueueWorkerRunning = false;
       isSendingCurrentItem = false;
       whatsappQueueWorkerStartedAtMs = 0;
       whatsappQueueItemStartedAtMs = 0;
-      discardStuckHeadQueueItem('Timeout >70s no processamento do item');
+      if (isWhatsappDirectConnected()) {
+        discardStuckHeadQueueItem('Timeout no processamento do item na fila');
+      }
       whatsappQueueStatus = {
         ...whatsappQueueStatus,
         isProcessing: false,
@@ -1913,7 +2052,20 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       }
     }
 
-    const upgraded = await upgradeMlUrlsInTextToOfficialShortlinks(effectiveMessage);
+    let upgraded: {text: string; hasUnconvertedMlUrl: boolean};
+    try {
+      upgraded = await raceWithSendTimeout(
+        upgradeMlUrlsInTextToOfficialShortlinks(effectiveMessage),
+        STAGE_STEP_TIMEOUT_MS,
+        `conversão de link ML (${opts.sourceMessageId})`,
+      );
+    } catch (upgradeErr) {
+      const errMsg = upgradeErr instanceof Error ? upgradeErr.message : String(upgradeErr);
+      console.warn(
+        `[${formatBrasiliaTimestamp()}] [Mirror Queue] Timeout/erro na conversão ML (${opts.sourceMessageId}): ${errMsg}`,
+      );
+      upgraded = {text: effectiveMessage, hasUnconvertedMlUrl: /mercadolivre\.com\.br/i.test(effectiveMessage)};
+    }
     if (upgraded.hasUnconvertedMlUrl) {
       updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
         status: 'failed',
@@ -2005,15 +2157,27 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     let telegramSent = Boolean(opts.skipTelegram);
     let tgDetail = '';
     if (!telegramSent) {
-      const tgResult = await sendToConfiguredTelegramGroup(state.botConfig, {
-        text: messageToSend,
-        imageBuffer: verifiedImageBuffer,
-        imageMimetype: verifiedImageMimetype,
-        contextLabel: 'mirror',
-      });
-      if (tgResult) {
-        telegramSent = Boolean(tgResult.ok);
-        tgDetail = tgResult.detail || '';
+      try {
+        const tgResult = await raceWithSendTimeout(
+          sendToConfiguredTelegramGroup(state.botConfig, {
+            text: messageToSend,
+            imageBuffer: verifiedImageBuffer,
+            imageMimetype: verifiedImageMimetype,
+            contextLabel: 'mirror',
+          }),
+          TELEGRAM_SEND_TIMEOUT_MS,
+          `sendMessage Telegram Espelho (${opts.sourceMessageId})`,
+        );
+        if (tgResult) {
+          telegramSent = Boolean(tgResult.ok);
+          tgDetail = tgResult.detail || '';
+        }
+      } catch (tgErr) {
+        const errMsg = tgErr instanceof Error ? tgErr.message : String(tgErr);
+        console.error(
+          `[${formatBrasiliaTimestamp()}] [Mirror Queue] Timeout/erro no envio Telegram (${opts.sourceMessageId}): ${errMsg}`,
+        );
+        tgDetail = `Erro Telegram: ${errMsg}`;
       }
     }
 
@@ -2340,11 +2504,27 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     // we never copy a single ambiguous image onto multiple unrelated products.
     let nativeIncomingMedia: IncomingWhatsappMediaBuffer | null = null;
     if (opts.preserveImage !== false && opts.hasImage && !wasSplit) {
-      let downloaded = await opts.downloadImage();
-      if (!downloaded) {
-        // Retry once after short delay in case of transient WhatsApp media CDN hiccup
-        await new Promise((resolve) => setTimeout(resolve, 650));
-        downloaded = await opts.downloadImage();
+      let downloaded: IncomingWhatsappMediaBuffer | null = null;
+      try {
+        downloaded = await raceWithSendTimeout(
+          opts.downloadImage(),
+          STAGE_STEP_TIMEOUT_MS,
+          `download de imagem recebida (${opts.messageId})`,
+        );
+        if (!downloaded) {
+          // Retry once after short delay in case of transient WhatsApp media CDN hiccup
+          await new Promise((resolve) => setTimeout(resolve, 650));
+          downloaded = await raceWithSendTimeout(
+            opts.downloadImage(),
+            15_000,
+            `retry download imagem (${opts.messageId})`,
+          );
+        }
+      } catch (dlErr) {
+        console.warn(
+          `[${formatBrasiliaTimestamp()}] [Mirror] Timeout/erro ao baixar imagem da mensagem ${opts.messageId} (prosseguindo com fallback): ${dlErr instanceof Error ? dlErr.message : String(dlErr)}`,
+        );
+        downloaded = null;
       }
       if (
         downloaded &&
@@ -2374,11 +2554,23 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         continue;
       }
 
-      const conversion = await convertGroupPromoMessageWithAffiliates(isolatedBlockText, {
-        replaceCompetitorInvites: opts.replaceCompetitorInvites,
-        appendFooter: opts.appendFooter,
-        sourceName: opts.sourceName,
-      });
+      let conversion: Awaited<ReturnType<typeof convertGroupPromoMessageWithAffiliates>>;
+      try {
+        conversion = await raceWithSendTimeout(
+          convertGroupPromoMessageWithAffiliates(isolatedBlockText, {
+            replaceCompetitorInvites: opts.replaceCompetitorInvites,
+            appendFooter: opts.appendFooter,
+            sourceName: opts.sourceName,
+          }),
+          STAGE_STEP_TIMEOUT_MS,
+          `conversão de links do espelho (${isolatedOfferId})`,
+        );
+      } catch (convErr) {
+        console.warn(
+          `[${formatBrasiliaTimestamp()}] [Mirror] Timeout/erro ao converter links de ${isolatedOfferId} — pulando oferta: ${convErr instanceof Error ? convErr.message : String(convErr)}`,
+        );
+        continue;
+      }
 
       if (opts.onlyWithConvertedAffiliateLink && conversion.convertedLinks.length === 0) {
         continue;
@@ -2413,10 +2605,18 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
             ownerMessageId: isolatedOfferId,
           };
         } else if (conversion.convertedLinks.length > 0) {
-          offerMedia = await resolveFallbackProductImageForMirror(
-            conversion.convertedLinks,
-            isolatedOfferId,
-          );
+          try {
+            offerMedia = await raceWithSendTimeout(
+              resolveFallbackProductImageForMirror(conversion.convertedLinks, isolatedOfferId),
+              STAGE_STEP_TIMEOUT_MS,
+              `download de imagem fallback do espelho (${isolatedOfferId})`,
+            );
+          } catch (fbImgErr) {
+            console.warn(
+              `[${formatBrasiliaTimestamp()}] [Mirror] Timeout/erro na imagem fallback de ${isolatedOfferId} (seguindo sem imagem): ${fbImgErr instanceof Error ? fbImgErr.message : String(fbImgErr)}`,
+            );
+            offerMedia = null;
+          }
         }
       }
 
@@ -2429,15 +2629,25 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       if (conversion.convertedLinks.length > 0) {
         const primaryLink = conversion.convertedLinks[0];
         const mirrorPrice = extractLowestBrlPriceFromPromoText(conversion.convertedMessage);
-        const mirrorDedup = await checkAndReserveProductForPost({
-          url: primaryLink.resolvedUrl,
-          fallbackUrl: primaryLink.originalUrl || primaryLink.convertedUrl,
-          store: primaryLink.storeName,
-          title: firstLine,
-          price: mirrorPrice,
-        });
-        if (!mirrorDedup.allowed) {
-          continue;
+        try {
+          const mirrorDedup = await raceWithSendTimeout(
+            checkAndReserveProductForPost({
+              url: primaryLink.resolvedUrl,
+              fallbackUrl: primaryLink.originalUrl || primaryLink.convertedUrl,
+              store: primaryLink.storeName,
+              title: firstLine,
+              price: mirrorPrice,
+            }),
+            12_000,
+            `dedup externo do espelho (${isolatedOfferId})`,
+          );
+          if (!mirrorDedup.allowed) {
+            continue;
+          }
+        } catch (dedupErr) {
+          console.warn(
+            `[${formatBrasiliaTimestamp()}] [Mirror] Timeout/erro no dedup externo (${isolatedOfferId}), prosseguindo: ${dedupErr instanceof Error ? dedupErr.message : String(dedupErr)}`,
+          );
         }
       }
 
@@ -2459,27 +2669,52 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
   }
 
   async function drainMirrorIngressQueue(): Promise<void> {
-    if (isMirrorIngressRunning) return;
+    if (isMirrorIngressRunning) {
+      if (
+        mirrorIngressStartedAtMs > 0 &&
+        Date.now() - mirrorIngressStartedAtMs > MIRROR_INGRESS_STUCK_MS
+      ) {
+        console.warn(
+          `[${formatBrasiliaTimestamp()}] [Mirror Ingress] Lock travado (>2min); forçando liberação e retomando processamento.`,
+        );
+        activeMirrorIngressToken += 1;
+        isMirrorIngressRunning = false;
+        mirrorIngressStartedAtMs = 0;
+      } else {
+        return;
+      }
+    }
+    const myIngressToken = ++activeMirrorIngressToken;
     isMirrorIngressRunning = true;
+    mirrorIngressStartedAtMs = Date.now();
     try {
       while (mirrorIngressQueue.length > 0) {
+        if (myIngressToken !== activeMirrorIngressToken) return;
         const nextJob = mirrorIngressQueue.shift();
         if (!nextJob) break;
         const ingressKey = `${nextJob.sourceJid}:${nextJob.messageId}`;
         mirrorIngressQueuedIds.delete(ingressKey);
+        mirrorIngressStartedAtMs = Date.now();
         try {
-          await processIncomingMirrorSource(nextJob);
+          await raceWithSendTimeout(
+            processIncomingMirrorSource(nextJob),
+            MIRROR_INGRESS_JOB_TIMEOUT_MS,
+            `processamento de espelho (${nextJob.messageId})`,
+          );
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
           console.warn(
-            `[${formatBrasiliaTimestamp()}] [Mirror Ingress] Falha ao processar mensagem ${nextJob.messageId}: ${errMsg}`,
+            `[${formatBrasiliaTimestamp()}] [Mirror Ingress] Falha/timeout ao processar mensagem ${nextJob.messageId} (pulando para próxima): ${errMsg}`,
           );
         }
       }
     } finally {
-      isMirrorIngressRunning = false;
-      if (mirrorIngressQueue.length > 0) {
-        void drainMirrorIngressQueue();
+      if (myIngressToken === activeMirrorIngressToken) {
+        isMirrorIngressRunning = false;
+        mirrorIngressStartedAtMs = 0;
+        if (mirrorIngressQueue.length > 0) {
+          void drainMirrorIngressQueue();
+        }
       }
     }
   }
@@ -2714,25 +2949,42 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     }
 
     isSendingCouponGroupDigest = true;
+    couponDigestStartedAtMs = Date.now();
     try {
       const activeCoupons = state.coupons.filter((c) => c.active);
       if (activeCoupons.length === 0) {
-        await refreshStoreCoupons();
+        await raceWithSendTimeout(
+          refreshStoreCoupons(),
+          STAGE_STEP_TIMEOUT_MS,
+          'atualização de cupons antes do resumo',
+        ).catch(() => []);
       }
       const finalCoupons = getState().coupons.filter((c) => c.active);
       if (finalCoupons.length === 0) {
         return {ok: false, detail: 'Nenhum cupom ativo encontrado no momento.', couponsCount: 0};
       }
 
-      const baseMessage = await buildGroupCouponsDigestMessage(finalCoupons, groupName);
+      const baseMessage = await raceWithSendTimeout(
+        buildGroupCouponsDigestMessage(finalCoupons, groupName),
+        STAGE_STEP_TIMEOUT_MS,
+        'montagem da mensagem de cupons',
+      );
       const {message, periodKeyToCommit} = applyFirstPeriodGreeting(baseMessage);
       let sentOk = false;
       let detail = '';
 
       if (hasDirectQrReady) {
-        const directRes = await sendWhatsappDirectToGroup(groupJid, message);
-        sentOk = directRes.ok;
-        detail = directRes.detail;
+        try {
+          const directRes = await raceWithSendTimeout(
+            sendWhatsappDirectToGroup(groupJid, message),
+            WHATSAPP_SEND_TIMEOUT_MS,
+            'envio de cupons no WhatsApp',
+          );
+          sentOk = directRes.ok;
+          detail = directRes.detail;
+        } catch (waErr) {
+          detail = waErr instanceof Error ? waErr.message : String(waErr);
+        }
       }
 
       if (!sentOk && parsedWebhook) {
@@ -2740,7 +2992,7 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
           const resp = await fetch(parsedWebhook.toString(), {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            signal: AbortSignal.timeout(8000),
+            signal: AbortSignal.timeout(10_000),
             body: JSON.stringify({
               event: 'megaachados027.group_coupons_digest',
               targetType: 'group',
@@ -2762,17 +3014,26 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         }
       }
 
-      const tgResult = await sendToConfiguredTelegramGroup(state.botConfig, {
-        text: message,
-        contextLabel: 'coupons',
-      });
-      if (tgResult) {
-        if (tgResult.ok) {
-          sentOk = true;
-          detail = detail ? `${detail} • ${tgResult.detail}` : tgResult.detail;
-        } else {
-          detail = detail ? `${detail} • ${tgResult.detail}` : tgResult.detail;
+      try {
+        const tgResult = await raceWithSendTimeout(
+          sendToConfiguredTelegramGroup(state.botConfig, {
+            text: message,
+            contextLabel: 'coupons',
+          }),
+          TELEGRAM_SEND_TIMEOUT_MS,
+          'envio de cupons no Telegram',
+        );
+        if (tgResult) {
+          if (tgResult.ok) {
+            sentOk = true;
+            detail = detail ? `${detail} • ${tgResult.detail}` : tgResult.detail;
+          } else {
+            detail = detail ? `${detail} • ${tgResult.detail}` : tgResult.detail;
+          }
         }
+      } catch (tgErr) {
+        const tgErrMsg = tgErr instanceof Error ? tgErr.message : String(tgErr);
+        detail = detail ? `${detail} • Erro Telegram: ${tgErrMsg}` : `Erro Telegram: ${tgErrMsg}`;
       }
 
       const nowMs = Date.now();
@@ -2815,8 +3076,15 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
           detail || (sentOk ? 'Cupons enviados no grupo!' : 'Falha ao enviar cupons no grupo.'),
         couponsCount: Math.min(8, finalCoupons.length),
       };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.error(
+        `[${formatBrasiliaTimestamp()}] [WhatsApp Coupons] Erro/timeout ao enviar resumo de cupons: ${errMsg}`,
+      );
+      return {ok: false, detail: `Erro ao enviar cupons: ${errMsg}`, couponsCount: 0};
     } finally {
       isSendingCouponGroupDigest = false;
+      couponDigestStartedAtMs = 0;
     }
   }
 
