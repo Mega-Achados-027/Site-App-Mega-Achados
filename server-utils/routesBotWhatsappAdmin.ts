@@ -2996,18 +2996,25 @@ export function registerBotWhatsappAdminRoutes(
 
     const existingTgToken = sanitizeTelegramToken(state.botConfig.telegramBotToken);
     const nextTelegramBotToken =
-      incomingTgToken || existingTgToken || envDefaults.telegramBotToken;
+      existingTgToken || incomingTgToken || envDefaults.telegramBotToken;
     const existingTgChatId = sanitizeTelegramChatId(state.botConfig.telegramChatId);
     const nextTelegramChatId =
-      incomingTgChatId || existingTgChatId || envDefaults.telegramChatId;
+      existingTgChatId || incomingTgChatId || envDefaults.telegramChatId;
+    const existingTgGroupName = String(state.botConfig.telegramGroupName || '').trim();
     const nextTelegramGroupName =
-      incomingTgGroupName ||
-      String(state.botConfig.telegramGroupName || '').trim() ||
-      envDefaults.telegramGroupName;
-    const nextTelegramGroupEnabled =
-      incomingTgEnabled !== null
+      existingTgGroupName || incomingTgGroupName || envDefaults.telegramGroupName;
+    const serverHasTelegramConfig = Boolean(
+      existingTgToken ||
+        existingTgChatId ||
+        envDefaults.hasEnvTelegramEnabled ||
+        envDefaults.hasEnvTelegramBotToken ||
+        envDefaults.hasEnvTelegramChatId,
+    );
+    const nextTelegramGroupEnabled = serverHasTelegramConfig
+      ? Boolean(state.botConfig.telegramGroupEnabled)
+      : incomingTgEnabled !== null
         ? incomingTgEnabled
-        : Boolean(state.botConfig.telegramGroupEnabled);
+        : envDefaults.telegramGroupEnabled;
 
     integrationConfigTouchedOnServer = true;
     state.botConfig = {

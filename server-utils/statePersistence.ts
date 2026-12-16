@@ -390,7 +390,11 @@ export function resolveBotIntegrationEnvDefaults(): BotIntegrationEnvDefaults {
 
   const telegramBotToken = sanitizeTelegramToken(process.env.TELEGRAM_BOT_TOKEN);
   const telegramChatId = sanitizeTelegramChatId(process.env.TELEGRAM_CHAT_ID);
-  const telegramGroupName = String(process.env.TELEGRAM_GROUP_NAME || '').trim().slice(0, 100);
+  const telegramGroupName = String(
+    process.env.TELEGRAM_CHAT_NAME || process.env.TELEGRAM_GROUP_NAME || '',
+  )
+    .trim()
+    .slice(0, 100);
   const explicitTelegramEnabled = parseOptionalEnvBoolean(process.env.TELEGRAM_ENABLED);
   const telegramGroupEnabled =
     explicitTelegramEnabled !== null
@@ -643,21 +647,25 @@ export function createStatePersistence(dataDir: string) {
             rawBotConfig.scanIntervalSec >= 8
               ? Math.max(8, Math.min(300, Math.round(rawBotConfig.scanIntervalSec)))
               : envDefaults.scanIntervalSec;
-          const resolvedTelegramBotToken =
-            sanitizeTelegramToken(rawBotConfig.telegramBotToken) || envDefaults.telegramBotToken;
-          const resolvedTelegramChatId =
-            sanitizeTelegramChatId(rawBotConfig.telegramChatId) || envDefaults.telegramChatId;
-          const resolvedTelegramGroupName =
-            typeof rawBotConfig.telegramGroupName === 'string' &&
-            rawBotConfig.telegramGroupName.trim()
+          const rawDiskTelegramToken = sanitizeTelegramToken(rawBotConfig.telegramBotToken);
+          const rawDiskTelegramChatId = sanitizeTelegramChatId(rawBotConfig.telegramChatId);
+          const rawDiskTelegramGroupName =
+            typeof rawBotConfig.telegramGroupName === 'string'
               ? rawBotConfig.telegramGroupName.trim().slice(0, 100)
-              : envDefaults.telegramGroupName;
+              : '';
+          const localTelegramCredentialsEmpty = !rawDiskTelegramToken && !rawDiskTelegramChatId;
+          const resolvedTelegramBotToken = rawDiskTelegramToken || envDefaults.telegramBotToken;
+          const resolvedTelegramChatId = rawDiskTelegramChatId || envDefaults.telegramChatId;
+          const resolvedTelegramGroupName = rawDiskTelegramGroupName || envDefaults.telegramGroupName;
           const resolvedTelegramEnabled =
             typeof rawBotConfig.telegramGroupEnabled === 'boolean'
-              ? rawBotConfig.telegramGroupEnabled ||
-                (!sanitizeTelegramToken(rawBotConfig.telegramBotToken) &&
-                  envDefaults.telegramGroupEnabled)
+              ? localTelegramCredentialsEmpty
+                ? rawBotConfig.telegramGroupEnabled || envDefaults.telegramGroupEnabled
+                : rawBotConfig.telegramGroupEnabled
               : envDefaults.telegramGroupEnabled;
+          console.log(
+            `[BotIntegration] Configuração carregada do disco/env · Telegram=${resolvedTelegramEnabled ? 'ATIVO' : 'inativo'} (token=${resolvedTelegramBotToken ? (rawDiskTelegramToken ? 'disco' : 'env') : 'vazio'}, chatId=${resolvedTelegramChatId ? (rawDiskTelegramChatId ? 'disco' : 'env') : 'vazio'}, nome="${resolvedTelegramGroupName || '-'}")`,
+          );
           const botConfig: BotConfig = {
             ...rawBotConfig,
             scanIntervalSec: resolvedScanIntervalSec,

@@ -211,12 +211,23 @@ function formatDuration(minutes: number): string {
 function normalizeIsoDateInput(raw: string): string {
   const trimmed = String(raw || '').trim();
   if (!trimmed) return '';
-  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (isoMatch) return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
-  const brMatch = trimmed.match(/^(\d{2})[\/\-](\d{2})[\/\-](\d{4})$/);
-  if (brMatch) return `${brMatch[3]}-${brMatch[2]}-${brMatch[1]}`;
+  const isoMatch = trimmed.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (isoMatch) {
+    return `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}`;
+  }
+  const brMatch = trimmed.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+  if (brMatch) {
+    return `${brMatch[3]}-${brMatch[2].padStart(2, '0')}-${brMatch[1].padStart(2, '0')}`;
+  }
   return trimmed;
 }
+
+const FRIENDLY_AVAILABILITY_ERROR_CODES = new Set([
+  'GOOGLE_DATE_UNAVAILABLE',
+  'GOOGLE_DATE_OUT_OF_HORIZON',
+  'GOOGLE_DATE_IN_PAST',
+  'GOOGLE_ERROR_RESPONSE_13',
+]);
 
 export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
   botConfig,
@@ -259,6 +270,7 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
+  const [isAvailabilityNotice, setIsAvailabilityNotice] = useState<boolean>(false);
   const [result, setResult] = useState<FlightComparisonResult | null>(null);
   const [alertTargetPrice, setAlertTargetPrice] = useState<string>('');
   const [creatingAlert, setCreatingAlert] = useState<boolean>(false);
@@ -350,6 +362,7 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
     setLoading(true);
     setError(null);
     setErrorCode(null);
+    setIsAvailabilityNotice(false);
     setAlertSavedMsg(null);
     setAirlineFilter('all');
     setTicketModeFilter('all');
@@ -374,14 +387,21 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
       const data = (await resp.json().catch(() => ({}))) as Partial<FlightComparisonResult> & {
         error?: string;
         errorCode?: string;
+        isAvailabilityNotice?: boolean;
       };
       if (!resp.ok) {
+        const nextCode = data.errorCode || `HTTP_${resp.status}`;
+        const friendlyNotice =
+          Boolean(data.isAvailabilityNotice) || FRIENDLY_AVAILABILITY_ERROR_CODES.has(nextCode);
         setResult(null);
+        setIsAvailabilityNotice(friendlyNotice);
         setError(
-          data.error ||
-            `Falha ao consultar tarifas ao vivo (HTTP ${resp.status}). Tente novamente em instantes.`,
+          nextCode === 'GOOGLE_ERROR_RESPONSE_13'
+            ? 'As tarifas ao vivo para esta data ainda não estão disponíveis ou excedem o limite de consulta ao vivo do Google Voos (~11 meses de antecedência). Experimente uma data mais próxima.'
+            : data.error ||
+                `Falha ao consultar tarifas ao vivo (HTTP ${resp.status}). Tente novamente em instantes.`,
         );
-        setErrorCode(data.errorCode || `HTTP_${resp.status}`);
+        setErrorCode(nextCode);
         return;
       }
       const typed = data as FlightComparisonResult;
@@ -391,6 +411,7 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
       );
     } catch (err) {
       setResult(null);
+      setIsAvailabilityNotice(false);
       setError(
         `Erro de comunicação ao buscar tarifas aéreas ao vivo${err instanceof Error && err.message ? ` (${err.message})` : ''}.`,
       );
@@ -1024,23 +1045,57 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
         {error && (
           <div
             role="alert"
-            className="rounded-xl border border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-500/10 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            className={`rounded-xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+              isAvailabilityNotice
+                ? 'border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10'
+                : 'border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-500/10'
+            }`}
           >
             <div className="flex items-start gap-2.5">
-              <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+              <AlertCircle
+                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                  isAvailabilityNotice
+                    ? 'text-amber-600 dark:text-amber-400'
+                    : 'text-red-600 dark:text-red-400'
+                }`}
+              />
               <div className="space-y-0.5">
-                <p className="text-xs font-semibold text-red-800 dark:text-red-300">
-                  Erro ao consultar tarifas ao vivo
-                  {errorCode ? ` (${errorCode})` : ''}
+                <p
+                  className={`text-xs font-semibold ${
+                    isAvailabilityNotice
+                      ? 'text-amber-900 dark:text-amber-200'
+                      : 'text-red-800 dark:text-red-300'
+                  }`}
+                >
+                  {isAvailabilityNotice
+                    ? 'Tarifas ainda não disponíveis para estas datas'
+                    : 'Não foi possível consultar as tarifas ao vivo'}
+                  {!isAvailabilityNotice &&
+                  errorCode &&
+                  !errorCode.startsWith('GOOGLE_ERROR_RESPONSE_')
+                    ? ` (${errorCode})`
+                    : ''}
                 </p>
-                <p className="text-xs text-red-700 dark:text-red-200 leading-relaxed">{error}</p>
+                <p
+                  className={`text-xs leading-relaxed ${
+                    isAvailabilityNotice
+                      ? 'text-amber-800 dark:text-amber-100/90'
+                      : 'text-red-700 dark:text-red-200'
+                  }`}
+                >
+                  {error}
+                </p>
               </div>
             </div>
             <button
               type="button"
               disabled={loading}
               onClick={() => void runSearch({forceRefresh: true})}
-              className="min-h-[34px] px-3.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 transition-colors"
+              className={`min-h-[34px] px-3.5 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 transition-colors ${
+                isAvailabilityNotice
+                  ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                  : 'bg-red-600 hover:bg-red-700 text-white'
+              }`}
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
               <span>Tentar novamente</span>

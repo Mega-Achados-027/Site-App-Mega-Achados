@@ -543,7 +543,7 @@ async function startServer() {
           groupMirror: result.groupMirror,
           channelMirror: result.channelMirror,
         });
-        broadcast('bot:updated', sanitizeBotConfigForClient(state.botConfig));
+        broadcast('bot:updated', state.botConfig);
         if (result.fallbackToDefaultTarget) {
           console.warn(
             `[${formatBrasiliaTimestamp()}] [WhatsApp Bootstrap] Grupo salvo estava vazio ou inválido; fallback automático ativado para "${result.targetGroupName}" (${result.targetGroupJid}).`,

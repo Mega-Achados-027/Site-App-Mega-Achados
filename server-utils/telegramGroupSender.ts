@@ -66,7 +66,9 @@ export function validateTelegramChatId(chatId: string): {valid: boolean; error?:
  * and telegramBotTokenConfigured accurately computed.
  */
 export function sanitizeBotConfigForClient(botConfig: BotConfig): BotConfig {
-  const hasToken = sanitizeTelegramToken(botConfig.telegramBotToken).length > 0;
+  const hasToken =
+    sanitizeTelegramToken(botConfig.telegramBotToken).length > 0 ||
+    (botConfig.telegramBotToken === undefined && Boolean(botConfig.telegramBotTokenConfigured));
   const {telegramBotToken: _removed, ...rest} = botConfig;
   return {
     ...rest,
