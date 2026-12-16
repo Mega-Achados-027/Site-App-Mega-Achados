@@ -1,4 +1,4 @@
-import React, {useEffect, useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   AlertCircle,
   Check,
@@ -36,7 +36,10 @@ interface AdminManualDealPublisherPanelProps {
 interface InspectManualDealResponse {
   ok?: boolean;
   rawUrl?: string;
+  finalUrl?: string;
   affiliateUrl?: string;
+  affiliateConverted?: boolean;
+  affiliateConversionError?: string;
   storeId?: string;
   storeName?: string;
   productName?: string;
@@ -55,6 +58,22 @@ interface InspectManualDealResponse {
   template?: string;
   groupName?: string;
   error?: string;
+}
+
+const CAPTCHA_URL_BLOCK_RE =
+  /(?:\/captcha\/|web-risk-verification|account-verification|security-check)/i;
+
+function isCaptchaOrBlockedUrl(value: string | null | undefined): boolean {
+  return Boolean(value && CAPTCHA_URL_BLOCK_RE.test(value));
+}
+
+function isValidOfficialMlLink(value: string | null | undefined): boolean {
+  return Boolean(
+    value &&
+      /^https?:\/\/(?:meli\.la\/[A-Za-z0-9_-]+|www\.mercadolivre\.com\/sec\/[A-Za-z0-9_-]+|mercadolivre\.com\/sec\/[A-Za-z0-9_-]+)/i.test(
+        value.trim(),
+      ),
+  );
 }
 
 function parsePriceInput(val: string): number {
@@ -100,7 +119,10 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
     whatsappGroupName || 'Grupo VIP Mega Achados 027',
   );
   const [usedMlOfficialShortlink, setUsedMlOfficialShortlink] = useState(false);
+  const [affiliateConverted, setAffiliateConverted] = useState(false);
+  const [affiliateConversionError, setAffiliateConversionError] = useState<string | null>(null);
   const [mlWarning, setMlWarning] = useState<string | null>(null);
+  const affiliateInputRef = useRef<HTMLInputElement | null>(null);
 
   const [customMessageOverride, setCustomMessageOverride] = useState<string | null>(null);
   const [publishingMode, setPublishingMode] = useState<'send_now' | 'enqueue' | null>(null);
@@ -170,6 +192,23 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
   const effectiveMessage =
     customMessageOverride !== null ? customMessageOverride : autoFormattedMessage;
 
+  const hasBlockedCaptchaLink = useMemo(
+    () =>
+      isCaptchaOrBlockedUrl(affiliateUrl) ||
+      isCaptchaOrBlockedUrl(rawUrl) ||
+      isCaptchaOrBlockedUrl(effectiveMessage),
+    [affiliateUrl, rawUrl, effectiveMessage],
+  );
+
+  const isEffectivelyConverted = useMemo(() => {
+    const trimmed = affiliateUrl.trim();
+    if (!trimmed || isCaptchaOrBlockedUrl(trimmed)) return false;
+    if (storeId === 'mercadolivre') {
+      return isValidOfficialMlLink(trimmed) || (affiliateConverted && usedMlOfficialShortlink);
+    }
+    return affiliateConverted;
+  }, [affiliateUrl, storeId, affiliateConverted, usedMlOfficialShortlink]);
+
   if (!isAdmin) {
     return null;
   }
@@ -187,6 +226,7 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
     setInspecting(true);
     setFeedback(null);
     setMlWarning(null);
+    setAffiliateConversionError(null);
 
     try {
       const headers = await getAdminAuthHeaders();
@@ -207,11 +247,29 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
         return;
       }
 
+      const nextStoreId = data.storeId || 'mercadolivre';
+      const nextRawUrl = data.rawUrl || trimmed;
+      const nextAffiliateUrl = data.affiliateUrl || nextRawUrl;
+      const nextHasCaptcha = isCaptchaOrBlockedUrl(nextAffiliateUrl);
+      const nextUsedMlShort =
+        !nextHasCaptcha &&
+        (Boolean(data.usedMlOfficialShortlink) || isValidOfficialMlLink(nextAffiliateUrl));
+      const nextConverted =
+        !nextHasCaptcha &&
+        (typeof data.affiliateConverted === 'boolean'
+          ? data.affiliateConverted
+          : nextStoreId === 'mercadolivre'
+            ? nextUsedMlShort
+            : true);
+      const nextConversionErr = nextHasCaptcha
+        ? 'Link de CAPTCHA/verificação detectado. Atualize os cookies na aba Afiliados ou cole o link meli.la manualmente.'
+        : data.affiliateConversionError || data.mlWarning || null;
+
       setHasInspected(true);
       setExpanded(true);
       setCustomMessageOverride(null);
-      setRawUrl(data.rawUrl || trimmed);
-      setAffiliateUrl(data.affiliateUrl || data.rawUrl || trimmed);
+      setRawUrl(nextRawUrl);
+      setAffiliateUrl(nextHasCaptcha ? nextRawUrl : nextAffiliateUrl);
       if (data.storeId) setStoreId(data.storeId);
       if (data.storeName) setStoreName(data.storeName);
       setProductName(data.productName || '');
@@ -237,13 +295,16 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
       if (data.template) setServerTemplate(data.template);
       if (data.groupName) setServerGroupName(data.groupName);
 
-      setUsedMlOfficialShortlink(Boolean(data.usedMlOfficialShortlink));
-      setMlWarning(data.mlWarning || null);
+      setUsedMlOfficialShortlink(nextUsedMlShort);
+      setAffiliateConverted(nextConverted);
+      setAffiliateConversionError(nextConverted ? null : nextConversionErr);
+      setMlWarning(nextConverted ? null : nextConversionErr);
 
       setFeedback({
-        type: data.mlWarning ? 'warning' : 'success',
-        text: data.mlWarning
-          ? `Link analisado e preenchido automaticamente! Atenção: ${data.mlWarning}`
+        type: !nextConverted ? 'error' : nextConversionErr ? 'warning' : 'success',
+        text: !nextConverted
+          ? nextConversionErr ||
+            'Falha na conversão de afiliado (sessão expirada ou bloqueio do Mercado Livre). Atualize os cookies na aba Afiliados ou cole o link meli.la manualmente.'
           : `Tudo preenchido automaticamente (${data.storeName || 'Loja'}) — valor, foto, cupom e seu link de afiliado já estão prontos! É só clicar em Postar Agora no Grupo.`,
       });
     } catch {
@@ -311,6 +372,18 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
     const cleanRaw = rawUrl.trim() || urlInput.trim();
     if (!cleanRaw) {
       setFeedback({type: 'error', text: 'Cole e converta o link do produto primeiro.'});
+      return;
+    }
+    if (
+      isCaptchaOrBlockedUrl(affiliateUrl) ||
+      isCaptchaOrBlockedUrl(cleanRaw) ||
+      isCaptchaOrBlockedUrl(effectiveMessage)
+    ) {
+      setFeedback({
+        type: 'error',
+        text: 'Envio bloqueado: o link contém uma página de CAPTCHA/verificação do Mercado Livre (/captcha/ ou web-risk-verification). Cole o link meli.la válido no campo "Link de Afiliado no Anúncio".',
+      });
+      affiliateInputRef.current?.focus();
       return;
     }
     if (!productName.trim() || productName.trim().length < 3) {
@@ -492,8 +565,8 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
             </div>
           )}
 
-          {/* Converted Affiliate Link Banner */}
-          {affiliateUrl && (
+          {/* Converted Affiliate Link Banner — Green ONLY when actually converted and free of CAPTCHA */}
+          {affiliateUrl && isEffectivelyConverted && !hasBlockedCaptchaLink && (
             <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 dark:bg-emerald-950/20 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="min-w-0 space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
@@ -502,25 +575,14 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
                     Seu Link de Afiliado Convertido ({storeName})
                   </span>
                   {storeId === 'mercadolivre' && (
-                    <span
-                      className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                        usedMlOfficialShortlink || isShortAffiliateUrl(affiliateUrl)
-                          ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
-                          : 'bg-amber-500/20 text-amber-700 dark:text-yellow-300'
-                      }`}
-                    >
-                      {usedMlOfficialShortlink || isShortAffiliateUrl(affiliateUrl)
-                        ? 'Prefixo Oficial meli.la Ativo'
-                        : 'Sem prefixo meli.la (verifique aba Afiliados)'}
+                    <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
+                      Prefixo Oficial meli.la Ativo
                     </span>
                   )}
                 </div>
                 <p className="text-xs font-mono-num text-zinc-800 dark:text-zinc-200 truncate">
                   {affiliateUrl}
                 </p>
-                {mlWarning && (
-                  <p className="text-[11px] text-amber-700 dark:text-yellow-300">{mlWarning}</p>
-                )}
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
@@ -551,6 +613,40 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
                   <span>Abrir</span>
                 </a>
               </div>
+            </div>
+          )}
+
+          {/* Failed / Pending Conversion Warning Banner */}
+          {hasInspected && (!isEffectivelyConverted || hasBlockedCaptchaLink) && (
+            <div className="rounded-xl border border-red-500/35 bg-red-500/5 dark:bg-red-950/25 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-red-700 dark:text-red-400">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    {hasBlockedCaptchaLink
+                      ? 'Link Bloqueado por CAPTCHA / Verificação de Segurança'
+                      : `Link de Afiliado NÃO Convertido (${storeName})`}
+                  </span>
+                </div>
+                <p className="text-xs text-red-700 dark:text-red-300 leading-relaxed">
+                  {hasBlockedCaptchaLink
+                    ? 'O link atual aponta para uma tela de CAPTCHA/verificação (/captcha/ ou web-risk-verification) e o envio no WhatsApp está bloqueado. Cole seu link meli.la válido manualmente abaixo.'
+                    : affiliateConversionError ||
+                      mlWarning ||
+                      'Falha na conversão de afiliado (sessão expirada ou bloqueio do Mercado Livre). Atualize os cookies na aba Afiliados ou cole o link meli.la manualmente.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  affiliateInputRef.current?.focus();
+                  affiliateInputRef.current?.select();
+                }}
+                className="min-h-[36px] px-3.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0 transition-colors"
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                <span>Colar meli.la Manualmente</span>
+              </button>
             </div>
           )}
 
@@ -667,11 +763,28 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
                     Link de Afiliado no Anúncio
                   </label>
                   <input
+                    ref={affiliateInputRef}
                     type="text"
                     value={affiliateUrl}
-                    onChange={(e) => setAffiliateUrl(e.target.value)}
+                    onChange={(e) => {
+                      const nextVal = e.target.value;
+                      setAffiliateUrl(nextVal);
+                      if (isCaptchaOrBlockedUrl(nextVal)) {
+                        setAffiliateConverted(false);
+                        setUsedMlOfficialShortlink(false);
+                      } else if (storeId === 'mercadolivre' && isValidOfficialMlLink(nextVal)) {
+                        setAffiliateConverted(true);
+                        setUsedMlOfficialShortlink(true);
+                        setAffiliateConversionError(null);
+                        setMlWarning(null);
+                      }
+                    }}
                     placeholder="https://meli.la/..."
-                    className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs font-mono-num text-zinc-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500 dark:focus:ring-yellow-400"
+                    className={`w-full min-h-[40px] px-3 rounded-xl border bg-zinc-50 dark:bg-[#0B0C10] text-xs font-mono-num text-zinc-950 dark:text-white focus:outline-none focus:ring-2 ${
+                      hasBlockedCaptchaLink || (hasInspected && !isEffectivelyConverted)
+                        ? 'border-red-500/70 focus:ring-red-500'
+                        : 'border-zinc-200 dark:border-zinc-700 focus:ring-amber-500 dark:focus:ring-yellow-400'
+                    }`}
                   />
                 </div>
               </div>
@@ -740,11 +853,20 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
               />
 
               <div className="flex flex-col gap-2">
+                {hasBlockedCaptchaLink && (
+                  <p className="text-[11px] font-semibold text-red-600 dark:text-red-400 flex items-center gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      Envio bloqueado: remova a URL de CAPTCHA/verificação antes de postar no grupo.
+                    </span>
+                  </p>
+                )}
+
                 <button
                   type="button"
-                  disabled={publishingMode !== null}
+                  disabled={publishingMode !== null || hasBlockedCaptchaLink}
                   onClick={() => void handlePublish('send_now')}
-                  className="w-full min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2 transition-colors shadow-sm"
+                  className="w-full min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2 transition-colors shadow-sm"
                 >
                   {publishingMode === 'send_now' ? (
                     <>
@@ -762,9 +884,9 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <button
                     type="button"
-                    disabled={publishingMode !== null}
+                    disabled={publishingMode !== null || hasBlockedCaptchaLink}
                     onClick={() => void handlePublish('enqueue')}
-                    className="min-h-[38px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#13141A] hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-bold text-zinc-800 dark:text-zinc-200 inline-flex items-center justify-center gap-1.5 transition-colors"
+                    className="min-h-[38px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#13141A] hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 disabled:cursor-not-allowed text-xs font-bold text-zinc-800 dark:text-zinc-200 inline-flex items-center justify-center gap-1.5 transition-colors"
                   >
                     {publishingMode === 'enqueue' ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />

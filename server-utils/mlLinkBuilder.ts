@@ -554,8 +554,17 @@ function findShortUrlInJson(obj: unknown, depth = 0): {shortUrl: string | null; 
       (typeof rec.origin_url === 'string' && rec.origin_url) ||
       null;
 
-    if (directShort && /^https?:\/\//i.test(directShort)) {
-      return {shortUrl: directShort.trim(), longUrl: directLong ? directLong.trim() : null};
+    if (
+      directShort &&
+      isOfficialMlShortUrl(directShort) &&
+      !/(?:\/captcha\/|web-risk-verification|account-verification|security-check)/i.test(directShort)
+    ) {
+      const safeLong =
+        directLong &&
+        !/(?:\/captcha\/|web-risk-verification|account-verification|security-check)/i.test(directLong)
+          ? directLong.trim()
+          : null;
+      return {shortUrl: directShort.trim(), longUrl: safeLong};
     }
 
     for (const val of Object.values(rec)) {
@@ -747,25 +756,32 @@ export async function generateMlAffiliateLinkWithSession(
 
       if (response.status === 401 || response.status === 403) {
         lastErr =
-          'Sessão do Mercado Livre expirada ou sem permissão (401/403). Gere um novo "Copiar como cURL" no Gerador de Links e reconecte.';
+          'Falha na conversão de afiliado (sessão expirada ou bloqueio do Mercado Livre). Atualize os cookies na aba Afiliados ou cole o link meli.la manualmente.';
         continue;
       }
 
       if (response.status >= 300 && response.status < 400) {
         lastErr =
-          'O Mercado Livre redirecionou para login/verificação. Copie o cURL atualizado da chamada createLink na sua conta logada.';
+          'Falha na conversão de afiliado (sessão expirada ou bloqueio do Mercado Livre). Atualize os cookies na aba Afiliados ou cole o link meli.la manualmente.';
         continue;
       }
 
       const contentType = response.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
-        lastErr = `Resposta inesperada do Mercado Livre (HTTP ${response.status}). Verifique se o cURL ou Cookie está atualizado.`;
+        lastErr =
+          'Falha na conversão de afiliado (sessão expirada ou bloqueio do Mercado Livre). Atualize os cookies na aba Afiliados ou cole o link meli.la manualmente.';
         continue;
       }
 
       const json = (await response.json()) as unknown;
       const found = findShortUrlInJson(json);
-      if (found.shortUrl) {
+      if (
+        found.shortUrl &&
+        isOfficialMlShortUrl(found.shortUrl) &&
+        !/(?:\/captcha\/|web-risk-verification|account-verification|security-check)/i.test(
+          found.shortUrl,
+        )
+      ) {
         setBoundedShortlinkCache(cacheKey, found.shortUrl);
         persistShortlinkCache();
         session.verified = true;
@@ -788,11 +804,16 @@ export async function generateMlAffiliateLinkWithSession(
           (typeof errObj.error === 'string' && errObj.error) ||
           '';
         if (msg) {
-          lastErr = `Mercado Livre respondeu: ${msg}`;
+          lastErr = /service validation failed|unauthorized|forbidden|captcha|verification|cookie|session|token/i.test(
+            msg,
+          )
+            ? `Falha na conversão de afiliado (sessão expirada ou bloqueio do Mercado Livre: ${msg}). Atualize os cookies na aba Afiliados ou cole o link meli.la manualmente.`
+            : `Falha na conversão de afiliado (${msg}). Atualize os cookies na aba Afiliados ou cole o link meli.la manualmente.`;
         }
       }
     } catch {
-      lastErr = 'Tempo esgotado ou erro de rede ao consultar o Gerador de Links do Mercado Livre.';
+      lastErr =
+        'Falha na conversão de afiliado (tempo esgotado ou bloqueio do Mercado Livre). Atualize os cookies na aba Afiliados ou cole o link meli.la manualmente.';
     } finally {
       clearTimeout(timeout);
     }

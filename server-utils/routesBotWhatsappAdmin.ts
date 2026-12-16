@@ -24,11 +24,14 @@ import {parseSafePublicWebhookUrl} from './emailWebhookAlerts.ts';
 import {
   canonicalizeShopeeProductUrl,
   containsBlockedShopeeSearchUrl,
+  extractFallbackTitleFromUrlSlug,
+  isCaptchaOrSecurityWallUrl,
   isDirectShopeeProductUrl,
   isShopeeSearchUrl,
   normalizeKnownAffiliatePath,
   normalizeShopeeImageUrl,
   parseSafePublicHttpUrl,
+  recoverCleanUrlFromCaptchaWall,
   stripCompetitorAffiliateParams,
   unwrapPromoShortlinkUrl,
 } from './mirrorUrlUtils.ts';
@@ -1426,7 +1429,17 @@ export function registerBotWhatsappAdminRoutes(
     }
 
     try {
-      const unwrappedUrl = await unwrapPromoShortlinkUrl(candidateUrl);
+      const safeOriginalUrl = recoverCleanUrlFromCaptchaWall(candidateUrl);
+      if (isCaptchaOrSecurityWallUrl(safeOriginalUrl)) {
+        res.status(400).json({
+          error:
+            'O link informado aponta para uma página de CAPTCHA/verificação de segurança do Mercado Livre sem URL de produto recuperável. Copie o link direto do produto ou seu link meli.la.',
+        });
+        return;
+      }
+
+      const rawUnwrappedUrl = await unwrapPromoShortlinkUrl(safeOriginalUrl);
+      const unwrappedUrl = recoverCleanUrlFromCaptchaWall(rawUnwrappedUrl, safeOriginalUrl);
       const normalizedResolved = normalizeKnownAffiliatePath(unwrappedUrl);
 
       const [meta, promobitVal] = await Promise.all([
@@ -1434,7 +1447,13 @@ export function registerBotWhatsappAdminRoutes(
         fetchPromobitUrlValidation(normalizedResolved).catch(() => null),
       ]);
 
-      const finalProductUrl = normalizeKnownAffiliatePath(meta?.finalUrl || normalizedResolved);
+      const recoveredFinalUrl = recoverCleanUrlFromCaptchaWall(
+        meta?.finalUrl || normalizedResolved,
+        normalizedResolved,
+      );
+      const finalProductUrl = normalizeKnownAffiliatePath(
+        isCaptchaOrSecurityWallUrl(recoveredFinalUrl) ? safeOriginalUrl : recoveredFinalUrl,
+      );
       if (isFakeProductUrl(finalProductUrl)) {
         res.status(400).json({
           error:
@@ -1514,8 +1533,12 @@ export function registerBotWhatsappAdminRoutes(
       let affiliateUrl = matchedStore
         ? buildAffiliateUrl(cleanProductUrl, matchedStore)
         : cleanProductUrl;
-      let usedMlOfficialShortlink = isOfficialMlShortUrl(affiliateUrl);
+      affiliateUrl = recoverCleanUrlFromCaptchaWall(affiliateUrl, cleanProductUrl);
+      let usedMlOfficialShortlink =
+        isOfficialMlShortUrl(affiliateUrl) && !isCaptchaOrSecurityWallUrl(affiliateUrl);
+      let affiliateConverted = !isMlStore && Boolean(affiliateUrl && !isCaptchaOrSecurityWallUrl(affiliateUrl));
       let mlWarning: string | undefined;
+      let affiliateConversionError: string | undefined;
 
       if (isShopeeHost && isShopeeOpenApiConfigured()) {
         try {
@@ -1523,8 +1546,13 @@ export function registerBotWhatsappAdminRoutes(
             cleanProductUrl,
             matchedStore || undefined,
           );
-          if (shopeeConv?.affiliateUrl && !containsBlockedShopeeSearchUrl(shopeeConv.affiliateUrl)) {
+          if (
+            shopeeConv?.affiliateUrl &&
+            !containsBlockedShopeeSearchUrl(shopeeConv.affiliateUrl) &&
+            !isCaptchaOrSecurityWallUrl(shopeeConv.affiliateUrl)
+          ) {
             affiliateUrl = shopeeConv.affiliateUrl;
+            affiliateConverted = true;
           }
         } catch {
           // Keep direct affiliate link if Shopee Open API fails transiently
@@ -1532,30 +1560,65 @@ export function registerBotWhatsappAdminRoutes(
       }
 
       if (isMlStore) {
-        const cachedShort = getCachedMlShortUrl(cleanProductUrl);
-        if (cachedShort) {
-          affiliateUrl = cachedShort;
-          usedMlOfficialShortlink = true;
-        } else if (isMlSessionConnected()) {
-          try {
-            let gen = await generateMlAffiliateLinkWithSession(cleanProductUrl);
-            if (!gen.ok || !gen.shortUrl) {
-              gen = await generateMlAffiliateLinkWithSession(cleanProductUrl, {bypassCache: true});
+        affiliateConverted = usedMlOfficialShortlink;
+        if (!usedMlOfficialShortlink) {
+          const cachedShort = getCachedMlShortUrl(cleanProductUrl);
+          if (cachedShort && isOfficialMlShortUrl(cachedShort) && !isCaptchaOrSecurityWallUrl(cachedShort)) {
+            affiliateUrl = cachedShort;
+            usedMlOfficialShortlink = true;
+            affiliateConverted = true;
+          } else if (isMlSessionConnected()) {
+            try {
+              let gen = await generateMlAffiliateLinkWithSession(cleanProductUrl);
+              if (!gen.ok || !gen.shortUrl) {
+                gen = await generateMlAffiliateLinkWithSession(cleanProductUrl, {bypassCache: true});
+              }
+              if (
+                gen.ok &&
+                gen.shortUrl &&
+                isOfficialMlShortUrl(gen.shortUrl) &&
+                !isCaptchaOrSecurityWallUrl(gen.shortUrl)
+              ) {
+                affiliateUrl = gen.shortUrl;
+                usedMlOfficialShortlink = true;
+                affiliateConverted = true;
+              } else {
+                affiliateUrl = cleanProductUrl;
+                usedMlOfficialShortlink = false;
+                affiliateConverted = false;
+                affiliateConversionError =
+                  gen.error ||
+                  'Falha na conversão de afiliado (sessão expirada ou bloqueio do Mercado Livre). Atualize os cookies na aba Afiliados ou cole o link meli.la manualmente.';
+                mlWarning = affiliateConversionError;
+              }
+            } catch {
+              affiliateUrl = cleanProductUrl;
+              usedMlOfficialShortlink = false;
+              affiliateConverted = false;
+              affiliateConversionError =
+                'Falha na conversão de afiliado (sessão expirada ou bloqueio do Mercado Livre). Atualize os cookies na aba Afiliados ou cole o link meli.la manualmente.';
+              mlWarning = affiliateConversionError;
             }
-            if (gen.ok && gen.shortUrl) {
-              affiliateUrl = gen.shortUrl;
-              usedMlOfficialShortlink = true;
-            } else if (gen.error) {
-              mlWarning = gen.error;
-            }
-          } catch {
-            mlWarning =
-              'Não foi possível gerar o link curto meli.la agora. Verifique o Gerador Oficial do Mercado Livre na aba Afiliados.';
+          } else {
+            affiliateUrl = cleanProductUrl;
+            usedMlOfficialShortlink = false;
+            affiliateConverted = false;
+            affiliateConversionError =
+              'Falha na conversão de afiliado (Gerador Oficial Mercado Livre desconectado). Atualize os cookies na aba Afiliados ou cole o link meli.la manualmente.';
+            mlWarning = affiliateConversionError;
           }
-        } else {
-          mlWarning =
-            'Gerador Oficial Mercado Livre (meli.la) desconectado. Conecte seu cURL na aba "Afiliados" para gerar o link com prefixo meli.la.';
         }
+      }
+
+      // Final anti-CAPTCHA guard on affiliateUrl
+      if (isCaptchaOrSecurityWallUrl(affiliateUrl)) {
+        affiliateUrl = cleanProductUrl;
+        usedMlOfficialShortlink = false;
+        affiliateConverted = false;
+        affiliateConversionError =
+          affiliateConversionError ||
+          'Falha na conversão de afiliado (bloqueio/CAPTCHA do Mercado Livre). Atualize os cookies na aba Afiliados ou cole o link meli.la manualmente.';
+        mlWarning = affiliateConversionError;
       }
 
       const storeId =
@@ -1569,10 +1632,13 @@ export function registerBotWhatsappAdminRoutes(
         meta?.title && !/^produto de /i.test(meta.title) && meta.title.trim().length >= 4
           ? meta.title.trim()
           : null;
+      const slugFallbackTitle =
+        extractFallbackTitleFromUrlSlug(cleanProductUrl) ||
+        extractFallbackTitleFromUrlSlug(safeOriginalUrl);
       let productName =
         effectivePromobitVal?.title && (!metaTitleValid || isShopeeHost)
           ? effectivePromobitVal.title
-          : metaTitleValid || effectivePromobitVal?.title || '';
+          : metaTitleValid || effectivePromobitVal?.title || slugFallbackTitle || '';
 
       let extractedPrice =
         meta?.extractedPrice && Number.isFinite(meta.extractedPrice) && meta.extractedPrice > 0
@@ -1727,10 +1793,20 @@ export function registerBotWhatsappAdminRoutes(
               : buildSafeStoreInstallments(matchedStore?.installmentsInfo || '10x sem juros', extractedPrice)
             : '';
 
+      if (!productName) {
+        productName =
+          extractFallbackTitleFromUrlSlug(cleanProductUrl) ||
+          extractFallbackTitleFromUrlSlug(safeOriginalUrl) ||
+          '';
+      }
+
       res.json({
         ok: true,
         rawUrl: cleanProductUrl,
+        finalUrl: cleanProductUrl,
         affiliateUrl,
+        affiliateConverted,
+        affiliateConversionError,
         storeId,
         storeName,
         productName,
@@ -1797,6 +1873,25 @@ export function registerBotWhatsappAdminRoutes(
       res.status(400).json({error: 'Informe um link válido do produto.'});
       return;
     }
+    const safePublishRawUrl = recoverCleanUrlFromCaptchaWall(rawUrlInput);
+    if (isCaptchaOrSecurityWallUrl(safePublishRawUrl)) {
+      res.status(400).json({
+        error:
+          'Bloqueado: o link do produto aponta para uma página de CAPTCHA/verificação (/captcha/ ou web-risk-verification). Informe o link limpo do produto.',
+      });
+      return;
+    }
+    if (
+      typeof body.affiliateUrl === 'string' &&
+      body.affiliateUrl.trim() &&
+      isCaptchaOrSecurityWallUrl(body.affiliateUrl.trim())
+    ) {
+      res.status(400).json({
+        error:
+          'Bloqueado: o Link de Afiliado contém uma página de CAPTCHA/verificação (/captcha/ ou web-risk-verification). Atualize os cookies ou cole o link meli.la manualmente.',
+      });
+      return;
+    }
     if (!productName || productName.length < 3) {
       res.status(400).json({error: 'Informe o nome do produto para montar a postagem.'});
       return;
@@ -1808,12 +1903,12 @@ export function registerBotWhatsappAdminRoutes(
 
     const matchedStore =
       state.stores.find((s) => s.id === storeIdInput) ||
-      matchConfiguredStore(state.stores, new URL(rawUrlInput).hostname) ||
+      matchConfiguredStore(state.stores, new URL(safePublishRawUrl).hostname) ||
       state.stores[0];
 
     const cleanProductUrl = matchedStore
-      ? stripCompetitorAffiliateParams(rawUrlInput, matchedStore)
-      : rawUrlInput;
+      ? stripCompetitorAffiliateParams(safePublishRawUrl, matchedStore)
+      : safePublishRawUrl;
 
     const isShopeeStore =
       matchedStore?.id === 'shopee' ||
@@ -1851,6 +1946,14 @@ export function registerBotWhatsappAdminRoutes(
         : matchedStore
           ? buildAffiliateUrl(cleanProductUrl, matchedStore)
           : cleanProductUrl;
+
+    if (isCaptchaOrSecurityWallUrl(affiliateUrl)) {
+      res.status(400).json({
+        error:
+          'Bloqueado: o link final de afiliado contém uma página de CAPTCHA/verificação. Cole um link válido antes de postar.',
+      });
+      return;
+    }
 
     if (isShopeeStore && !isOfficialShopeeAffiliateUrl(affiliateUrl) && isShopeeOpenApiConfigured()) {
       try {

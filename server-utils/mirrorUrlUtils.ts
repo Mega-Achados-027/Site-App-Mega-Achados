@@ -472,8 +472,172 @@ function tryExtractMlProductFromRefParam(parsed: URL): string | null {
   return null;
 }
 
+const CAPTCHA_OR_SECURITY_WALL_RE =
+  /(?:\/captcha\/|web-risk-verification|account-verification|security-check|\/verify\/captcha|\/security\/check|\/errors\/validatecaptcha)/i;
+
+export function isCaptchaOrSecurityWallUrl(rawUrl: string | null | undefined): boolean {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return false;
+  if (CAPTCHA_OR_SECURITY_WALL_RE.test(trimmed)) return true;
+  try {
+    const parsed = new URL(trimmed);
+    const combined = `${parsed.pathname}${parsed.search}`.toLowerCase();
+    return CAPTCHA_OR_SECURITY_WALL_RE.test(combined);
+  } catch {
+    return false;
+  }
+}
+
+export function recoverCleanUrlFromCaptchaWall(
+  rawUrl: string,
+  fallbackOriginalUrl?: string,
+): string {
+  const trimmed = String(rawUrl || '').trim();
+  const fallbackTrimmed = String(fallbackOriginalUrl || '').trim();
+  const safeFallback =
+    fallbackTrimmed && !isCaptchaOrSecurityWallUrl(fallbackTrimmed) ? fallbackTrimmed : '';
+
+  if (!trimmed) return safeFallback;
+  if (!isCaptchaOrSecurityWallUrl(trimmed)) return trimmed;
+
+  try {
+    const parsed = new URL(trimmed);
+    const recoveryParams = ['go_url', 'go', 'next', 'url', 'redirect', 'redirect_url', 'redir', 'target'];
+    for (const key of recoveryParams) {
+      const val = parsed.searchParams.get(key);
+      if (!val) continue;
+      let decoded = val.trim();
+      for (let i = 0; i < 3; i++) {
+        try {
+          const next = decodeURIComponent(decoded).trim();
+          if (next === decoded) break;
+          decoded = next;
+        } catch {
+          break;
+        }
+      }
+      if (!decoded) continue;
+      let candidate: string | null = null;
+      if (/^https?:\/\//i.test(decoded)) {
+        candidate = decoded;
+      } else if (decoded.startsWith('/') && !decoded.startsWith('//')) {
+        try {
+          candidate = new URL(decoded, parsed.origin).toString();
+        } catch {
+          candidate = null;
+        }
+      }
+      if (
+        candidate &&
+        !isCaptchaOrSecurityWallUrl(candidate) &&
+        parseSafePublicHttpUrl(candidate)
+      ) {
+        return normalizeKnownAffiliatePath(candidate);
+      }
+    }
+  } catch {
+    // Fall through to safeFallback
+  }
+
+  return safeFallback ? normalizeKnownAffiliatePath(safeFallback) : trimmed;
+}
+
+const SLUG_TITLE_LOWERCASE_PT_WORDS = new Set([
+  'de', 'da', 'do', 'das', 'dos', 'e', 'em', 'no', 'na', 'nos', 'nas',
+  'com', 'sem', 'para', 'por', 'ou', 'a', 'o', 'as', 'os',
+]);
+
+const SLUG_NON_PRODUCT_SEGMENTS_RE =
+  /^(p|dp|gp|product|produto|produtos|item|items|offer|oferta|ofertas|s|b|c|gz|sec|social|captcha|wall|web-risk-verification|account-verification|security-check|verify|verification|login|signin|buyer|redirect|error|errors|MLB-?\d+|B0[A-Z0-9]{8}|i\.\d+\.\d+)$/i;
+
+export function extractFallbackTitleFromUrlSlug(rawUrl: string): string {
+  const cleanUrl = recoverCleanUrlFromCaptchaWall(rawUrl);
+  if (!cleanUrl || isCaptchaOrSecurityWallUrl(cleanUrl)) return '';
+
+  let parsed: URL;
+  try {
+    parsed = new URL(cleanUrl);
+  } catch {
+    return '';
+  }
+
+  const segments = parsed.pathname
+    .split('/')
+    .map((seg) => {
+      try {
+        return decodeURIComponent(seg).trim();
+      } catch {
+        return seg.trim();
+      }
+    })
+    .filter((seg) => {
+      if (seg.length < 6) return false;
+      if (SLUG_NON_PRODUCT_SEGMENTS_RE.test(seg)) return false;
+      const cleaned = seg
+        .replace(/\.(html?|php|aspx)$/i, '')
+        .replace(/-i\.\d+\.\d+$/i, '')
+        .replace(/-?_JM$/i, '')
+        .replace(/^MLB-?\d+-/i, '');
+      const parts = cleaned.split(/[-_+]+/).filter((w) => w.length >= 2);
+      return parts.length >= 2;
+    })
+    .sort((a, b) => b.length - a.length);
+
+  if (segments.length === 0) return '';
+
+  const rawSlug = segments[0]
+    .replace(/\.(html?|php|aspx)$/i, '')
+    .replace(/-i\.\d+\.\d+$/i, '')
+    .replace(/-?_JM$/i, '')
+    .replace(/^MLB-?\d+-/i, '')
+    .replace(/\bwi[-_]fi\b/gi, 'Wi-Fi')
+    .replace(/\busb[-_]c\b/gi, 'USB-C');
+
+  const words = rawSlug
+    .split(/[-_+]+/)
+    .map((w) => w.trim())
+    .filter((w) => w.length > 0 && !/^(?:MLB\d+|JM)$/i.test(w));
+
+  if (words.length < 2) return '';
+
+  const formatted = words
+    .map((word, idx) => {
+      if (word === 'Wi-Fi' || word === 'USB-C') return word;
+      const lower = word.toLowerCase();
+      if (idx > 0 && SLUG_TITLE_LOWERCASE_PT_WORDS.has(lower)) {
+        return lower;
+      }
+      if (/^(?:tv|hd|fhd|uhd|4k|8k|5g|4g|3g|led|oled|qled|rgb|ssd|hdd|ddr\d|usb|hdmi|nfc|gps|pix|bt|pro|max|plus|air|mini)$/i.test(lower)) {
+        return lower.length <= 4 ? lower.toUpperCase() : lower[0].toUpperCase() + lower.slice(1);
+      }
+      if (/^\d+(?:pa|mah|gb|tb|mb|hz|w|v|l|ml|kg|g|cm|mm|pol)$/i.test(lower)) {
+        return lower.replace(/^(\d+)(.+)$/, (_, num: string, unit: string) => {
+          const u = unit.toLowerCase();
+          if (u === 'mah') return `${num}mAh`;
+          if (u === 'pa') return `${num}Pa`;
+          if (u === 'gb' || u === 'tb' || u === 'mb' || u === 'w' || u === 'v' || u === 'l') {
+            return `${num}${u.toUpperCase()}`;
+          }
+          if (u === 'hz') return `${num}Hz`;
+          return `${num}${u}`;
+        });
+      }
+      if (/^[a-z]\d+[a-z0-9]*$/i.test(lower) && lower.length <= 6) {
+        return lower.toUpperCase();
+      }
+      return lower.charAt(0).toUpperCase() + lower.slice(1);
+    })
+    .join(' ')
+    .replace(/\bWi Fi\b/g, 'Wi-Fi')
+    .replace(/\bUsb C\b/g, 'USB-C')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return formatted.slice(0, 140);
+}
+
 const REDIRECT_QUERY_PARAMS = [
-  'ued', 'url', 'u', 'redirect', 'redirect_url', 'target', 'dest', 'destination',
+  'go_url', 'ued', 'url', 'u', 'redirect', 'redirect_url', 'target', 'dest', 'destination',
   'link', 'to', 'next', 'redir', 'murl', 'ulp', 'go', 'origin_link', 'original_link',
   'dl_target_url', 'deep_link_value', 'af_dp', 'af_web_dp', 'share_url', 'fallback_url',
 ];
@@ -730,21 +894,35 @@ export function stripCompetitorAffiliateParams(rawUrl: string, store: StoreConfi
 }
 
 export async function unwrapPromoShortlinkUrl(rawUrl: string, hintTitle?: string): Promise<string> {
-  const initialParsed = parseSafePublicHttpUrl(rawUrl);
-  if (!initialParsed) return rawUrl;
+  const initialRecovered = recoverCleanUrlFromCaptchaWall(rawUrl);
+  const initialParsed = parseSafePublicHttpUrl(initialRecovered);
+  if (!initialParsed) return initialRecovered;
 
   const embedded = extractEmbeddedRedirectTarget(initialParsed);
   let currentUrl = normalizeKnownAffiliatePath(embedded || initialParsed.toString());
+  let lastCleanUrl = !isCaptchaOrSecurityWallUrl(currentUrl)
+    ? currentUrl
+    : initialParsed.toString();
   const signal = AbortSignal.timeout(12_000);
 
   try {
     for (let hop = 0; hop < 12; hop++) {
+      if (isCaptchaOrSecurityWallUrl(currentUrl)) {
+        const recovered = recoverCleanUrlFromCaptchaWall(currentUrl, lastCleanUrl);
+        if (isCaptchaOrSecurityWallUrl(recovered) || recovered === lastCleanUrl) {
+          return normalizeKnownAffiliatePath(lastCleanUrl);
+        }
+        currentUrl = normalizeKnownAffiliatePath(recovered);
+      }
+
       const parsed = parseSafePublicHttpUrl(currentUrl);
       if (!parsed) break;
+      lastCleanUrl = currentUrl;
 
       const innerEmbedded = extractEmbeddedRedirectTarget(parsed);
-      if (innerEmbedded && innerEmbedded !== currentUrl) {
+      if (innerEmbedded && innerEmbedded !== currentUrl && !isCaptchaOrSecurityWallUrl(innerEmbedded)) {
         currentUrl = normalizeKnownAffiliatePath(innerEmbedded);
+        lastCleanUrl = currentUrl;
         continue;
       }
 
@@ -791,7 +969,17 @@ export async function unwrapPromoShortlinkUrl(rawUrl: string, hintTitle?: string
           ? location
           : new URL(location, currentUrl).toString();
         if (!parseSafePublicHttpUrl(nextUrl)) break;
+        if (isCaptchaOrSecurityWallUrl(nextUrl)) {
+          const recovered = recoverCleanUrlFromCaptchaWall(nextUrl, lastCleanUrl);
+          if (!isCaptchaOrSecurityWallUrl(recovered) && recovered !== currentUrl) {
+            currentUrl = normalizeKnownAffiliatePath(recovered);
+            lastCleanUrl = currentUrl;
+            continue;
+          }
+          return normalizeKnownAffiliatePath(lastCleanUrl);
+        }
         currentUrl = normalizeKnownAffiliatePath(nextUrl);
+        lastCleanUrl = currentUrl;
         continue;
       }
 
@@ -887,8 +1075,14 @@ export async function unwrapPromoShortlinkUrl(rawUrl: string, hintTitle?: string
           .replace(/&amp;/g, '&')
           .trim();
 
-        if (nextCandidate && nextCandidate !== currentUrl && parseSafePublicHttpUrl(nextCandidate)) {
+        if (
+          nextCandidate &&
+          nextCandidate !== currentUrl &&
+          !isCaptchaOrSecurityWallUrl(nextCandidate) &&
+          parseSafePublicHttpUrl(nextCandidate)
+        ) {
           currentUrl = normalizeKnownAffiliatePath(nextCandidate);
+          lastCleanUrl = currentUrl;
           if (
             mlEmbeddedProduct ||
             shopeeEmbeddedProduct ||
@@ -907,7 +1101,9 @@ export async function unwrapPromoShortlinkUrl(rawUrl: string, hintTitle?: string
     // Return best URL resolved so far
   }
 
-  return normalizeKnownAffiliatePath(currentUrl);
+  return normalizeKnownAffiliatePath(
+    recoverCleanUrlFromCaptchaWall(currentUrl, lastCleanUrl),
+  );
 }
 
 const COMPETITOR_SOCIAL_HOSTS = new Set([

@@ -144,6 +144,7 @@ async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
 
 function unwrapEmbeddedDestinationUrl(urlObj: URL): string | null {
   const EMBEDDED_PARAMS = [
+    'go_url',
     'go',
     'next',
     'url',
@@ -162,12 +163,21 @@ function unwrapEmbeddedDestinationUrl(urlObj: URL): string | null {
     const val = urlObj.searchParams.get(param);
     if (!val) continue;
     let decoded = val.trim();
-    try {
-      if (decoded.startsWith('http%3A') || decoded.startsWith('https%3A')) {
-        decoded = decodeURIComponent(decoded);
+    for (let i = 0; i < 3; i++) {
+      try {
+        const nextDecoded = decodeURIComponent(decoded).trim();
+        if (nextDecoded === decoded) break;
+        decoded = nextDecoded;
+      } catch {
+        break;
       }
-    } catch {
-      // ignore decode error
+    }
+    if (decoded.startsWith('/') && !decoded.startsWith('//')) {
+      try {
+        decoded = new URL(decoded, urlObj.origin).toString();
+      } catch {
+        continue;
+      }
     }
     if (/^https?:\/\//i.test(decoded)) {
       return decoded;
@@ -177,10 +187,15 @@ function unwrapEmbeddedDestinationUrl(urlObj: URL): string | null {
 }
 
 function isLoginOrVerificationWallUrl(urlObj: URL): boolean {
+  const pathAndSearch = `${urlObj.pathname}${urlObj.search}`.toLowerCase();
   const pathLower = urlObj.pathname.toLowerCase();
   return (
+    pathLower.includes('/captcha/') ||
+    pathAndSearch.includes('web-risk-verification') ||
     pathLower.includes('/gz/account-verification') ||
     pathLower.includes('/account-verification') ||
+    pathAndSearch.includes('account-verification') ||
+    pathAndSearch.includes('security-check') ||
     pathLower.includes('/buyer/login') ||
     pathLower.includes('/verify/captcha') ||
     pathLower.includes('/verify/traffic') ||
@@ -401,7 +416,7 @@ function formatSlugToReadableTitle(slug: string): string {
 }
 
 const NON_PRODUCT_SLUG_SEGMENT_RE =
-  /^(dp|p|gp|product|produto|produtos|item|items|offer|oferta|ofertas|s|b|c|gz|sec|social|universal-link|opaanlp|account-verification|verification|login|signin|buyer|verify|captcha|traffic|security|check|auth|checkout|cart|carrinho|navigation|splash|redirect|error|errors|validatecaptcha|MLB-?\d+|B0[A-Z0-9]{8}|i\.\d+\.\d+|[a-z0-9]{5,10})$/i;
+  /^(dp|p|gp|product|produto|produtos|item|items|offer|oferta|ofertas|s|b|c|gz|sec|social|universal-link|opaanlp|account-verification|web-risk-verification|security-check|verification|wall|login|signin|buyer|verify|captcha|traffic|security|check|auth|checkout|cart|carrinho|navigation|splash|redirect|error|errors|validatecaptcha|MLB-?\d+|B0[A-Z0-9]{8}|i\.\d+\.\d+|[a-z0-9]{5,10})$/i;
 
 function extractTitleFromUrlSlug(urlObj: URL): string {
   // Also check if an embedded destination URL inside query params has a richer product slug
@@ -1414,15 +1429,26 @@ export async function extractProductMetadataFromAnyUrl(
   }
 
   // Pick the best non-wall URL from visitedUrls for domain & slug analysis
-  let bestProductUrlObj = new URL(finalUrl);
+  let bestProductUrlObj = initialSafe;
+  try {
+    const candidateFinal = new URL(finalUrl);
+    if (!isLoginOrVerificationWallUrl(candidateFinal)) {
+      bestProductUrlObj = candidateFinal;
+    }
+  } catch {
+    // keep initialSafe
+  }
   for (let i = visitedUrls.length - 1; i >= 0; i--) {
     try {
       const candidateObj = new URL(visitedUrls[i]);
       const unwrapped = unwrapEmbeddedDestinationUrl(candidateObj);
       if (unwrapped) {
-        bestProductUrlObj = new URL(unwrapped);
-        finalUrl = bestProductUrlObj.toString();
-        break;
+        const unwrappedObj = new URL(unwrapped);
+        if (!isLoginOrVerificationWallUrl(unwrappedObj)) {
+          bestProductUrlObj = unwrappedObj;
+          finalUrl = bestProductUrlObj.toString();
+          break;
+        }
       }
       if (!isLoginOrVerificationWallUrl(candidateObj)) {
         bestProductUrlObj = candidateObj;
@@ -1431,6 +1457,22 @@ export async function extractProductMetadataFromAnyUrl(
     } catch {
       // ignore invalid url
     }
+  }
+  if (isLoginOrVerificationWallUrl(bestProductUrlObj)) {
+    const unwrappedInitial = unwrapEmbeddedDestinationUrl(bestProductUrlObj);
+    if (unwrappedInitial) {
+      try {
+        const recoveredObj = new URL(unwrappedInitial);
+        if (!isLoginOrVerificationWallUrl(recoveredObj)) {
+          bestProductUrlObj = recoveredObj;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  if (isLoginOrVerificationWallUrl(bestProductUrlObj) && !isLoginOrVerificationWallUrl(initialSafe)) {
+    bestProductUrlObj = initialSafe;
   }
 
   const sourceDomain = bestProductUrlObj.hostname.toLowerCase().replace(/^www\./, '');
