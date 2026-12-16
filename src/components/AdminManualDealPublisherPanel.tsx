@@ -47,6 +47,9 @@ interface InspectManualDealResponse {
   imageUrl?: string;
   announcedPrice?: number | null;
   referencePrice?: number | null;
+  formattedPrice?: string;
+  formattedReferencePrice?: string;
+  priceExtractionLayer?: string;
   installments?: string;
   couponCode?: string;
   couponLabel?: string;
@@ -274,17 +277,21 @@ export const AdminManualDealPublisherPanel: React.FC<AdminManualDealPublisherPan
       if (data.storeName) setStoreName(data.storeName);
       setProductName(data.productName || '');
       setImageUrlInput(data.imageUrl || '');
-      setPriceInput(
-        typeof data.announcedPrice === 'number' && data.announcedPrice > 0
-          ? data.announcedPrice.toFixed(2).replace('.', ',')
-          : '',
-      );
-      setOldPriceInput(
-        typeof data.referencePrice === 'number' && data.referencePrice > 0
-          ? data.referencePrice.toFixed(2).replace('.', ',')
-          : '',
-      );
-      setInstallmentsInput(data.installments || '');
+      const formattedOfferPrice =
+        data.formattedPrice && data.formattedPrice.trim()
+          ? data.formattedPrice.trim()
+          : typeof data.announcedPrice === 'number' && data.announcedPrice > 0
+            ? data.announcedPrice.toFixed(2).replace('.', ',')
+            : '';
+      const formattedPrevPrice =
+        data.formattedReferencePrice && data.formattedReferencePrice.trim()
+          ? data.formattedReferencePrice.trim()
+          : typeof data.referencePrice === 'number' && data.referencePrice > 0
+            ? data.referencePrice.toFixed(2).replace('.', ',')
+            : '';
+      setPriceInput(formattedOfferPrice);
+      setOldPriceInput(formattedPrevPrice);
+      setInstallmentsInput((data.installments || '').trim());
       setCouponInput((data.couponCode || '').trim().toUpperCase());
       setCouponStatusLabel(
         data.couponLabel ||

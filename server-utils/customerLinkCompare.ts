@@ -15,6 +15,13 @@ import {
 } from '../src/utils/productMatcher.ts';
 import { sanitizeCoherentInstallments } from '../src/utils/affiliate.ts';
 import { getMlSessionCookieForMlHost } from './mlLinkBuilder.ts';
+import {
+  extractMercadoLivrePricingLayered,
+  extractMercadoLivreUrlInfo,
+  isMercadoLivreShortlinkUrl,
+  isMercadoLivreUrl,
+  type MlPriceExtractionLayer,
+} from './mlPriceExtractor.ts';
 
 export interface ExtractedUrlProductMetadata {
   finalUrl: string;
@@ -35,6 +42,8 @@ export interface ExtractedUrlProductMetadata {
   specs?: string[];
   identity?: ProductIdentity;
   isValidProduct: boolean;
+  priceExtractionLayer?: MlPriceExtractionLayer;
+  priceExtractionDiagnostics?: string[];
 }
 
 export interface PersistedPriceSnapshot {
@@ -51,7 +60,7 @@ const DATA_DIR = path.resolve(process.cwd(), 'data');
 const WATCHES_DB_FILE = path.join(DATA_DIR, 'customer-watches-db.json');
 const MAX_SNAPSHOT_KEYS = 600;
 const MAX_SNAPSHOTS_PER_KEY = 60;
-const MAX_HTML_BYTES = 1_200_000;
+const MAX_HTML_BYTES = 3_200_000;
 const MAX_REDIRECT_HOPS = 5;
 
 let saveWatchesTimer: ReturnType<typeof setTimeout> | null = null;
@@ -239,10 +248,13 @@ async function fetchPublicHtmlWithSafeRedirects(rawUrl: string): Promise<{
         'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
       };
 
-      // Attach Mercado Livre session cookie if available to bypass ML datacenter account-verification walls
+      // Attach Mercado Livre session cookie (and matching User-Agent) if available to bypass ML datacenter account-verification walls
       const mlCookie = getMlSessionCookieForMlHost(safeUrl.hostname);
       if (mlCookie?.cookie) {
         headers.Cookie = mlCookie.cookie;
+        if (mlCookie.userAgent) {
+          headers['User-Agent'] = mlCookie.userAgent;
+        }
       }
 
       const res = await fetch(safeUrl.toString(), {
@@ -1416,7 +1428,16 @@ export async function extractProductMetadataFromAnyUrl(
   const trimmed = rawUrl.trim();
   const initialSafe = await assertSafePublicUrl(trimmed);
 
-  let finalUrl = initialSafe.toString();
+  // For direct Mercado Livre product URLs, always scrape the clean tracking-free URL (never meli.la with extra redirects)
+  let fetchTargetUrl = initialSafe.toString();
+  if (isMercadoLivreUrl(fetchTargetUrl) && !isMercadoLivreShortlinkUrl(fetchTargetUrl)) {
+    const mlCleanInfo = extractMercadoLivreUrlInfo(fetchTargetUrl);
+    if (mlCleanInfo.cleanUrl && !mlCleanInfo.isShortlink) {
+      fetchTargetUrl = mlCleanInfo.cleanUrl;
+    }
+  }
+
+  let finalUrl = fetchTargetUrl;
   let html = '';
   let visitedUrls: string[] = [finalUrl];
   try {
@@ -1626,6 +1647,50 @@ export async function extractProductMetadataFromAnyUrl(
     }
   }
 
+  let priceExtractionLayer: MlPriceExtractionLayer | undefined;
+  let priceExtractionDiagnostics: string[] | undefined;
+
+  // Mercado Livre 4-layer extraction on clean product URL (__PRELOADED_STATE__ -> JSON-LD/Meta -> CSS -> ML API)
+  const isMercadoLivreDomain =
+    sourceDomain.includes('mercadolivre.') ||
+    sourceDomain.includes('mercadolibre.') ||
+    sourceDomain === 'meli.la';
+  if (isMercadoLivreDomain) {
+    const mlCleanCandidate = bestProductUrlObj.toString();
+    const mlData = await extractMercadoLivrePricingLayered({
+      cleanProductUrl: mlCleanCandidate,
+      rawOriginalUrl: trimmed,
+      prefetchedHtml: html && !isMercadoLivreShortlinkUrl(fetchTargetUrl) ? html : undefined,
+    });
+    priceExtractionLayer = mlData.priceLayer;
+    priceExtractionDiagnostics = mlData.layerDiagnostics;
+    if (mlData.price !== null) {
+      extractedPrice = mlData.price;
+    }
+    if (
+      mlData.originalPrice !== null &&
+      (!extractedPrice || mlData.originalPrice > extractedPrice * 1.01)
+    ) {
+      referencePrice = mlData.originalPrice;
+    }
+    if (mlData.installments) {
+      installments = mlData.installments;
+    }
+    if (!title && mlData.title) {
+      title = cleanProductTitle(mlData.title);
+    }
+    if (!imageUrl && mlData.imageUrl) {
+      imageUrl = mlData.imageUrl;
+    }
+    if (!couponCode && mlData.couponCode) {
+      couponCode = mlData.couponCode;
+      couponLabel = mlData.couponLabel || undefined;
+    }
+    if (!sku && (mlData.catalogProductId || mlData.itemId)) {
+      sku = mlData.catalogProductId || mlData.itemId || undefined;
+    }
+  }
+
   // Mercado Livre MLB ID extraction from URL
   if (!sku && (sourceDomain.includes('mercadolivre.') || sourceDomain.includes('mercadolibre.'))) {
     const mlbMatch = bestProductUrlObj.href.match(/\b(MLB-?\d{6,14})\b/i);
@@ -1683,6 +1748,8 @@ export async function extractProductMetadataFromAnyUrl(
     specs: identity.allSpecTokens,
     identity,
     isValidProduct,
+    priceExtractionLayer,
+    priceExtractionDiagnostics,
   };
 }
 

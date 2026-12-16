@@ -41,6 +41,13 @@ import {
   isMlSessionConnected,
   isOfficialMlShortUrl,
 } from './mlLinkBuilder.ts';
+import {
+  extractMercadoLivrePricingLayered,
+  extractMercadoLivreUrlInfo,
+  formatBrlInputValue,
+  isMercadoLivreShortlinkUrl,
+  isMercadoLivreUrl,
+} from './mlPriceExtractor.ts';
 import {recordProductPosted} from './postedProductDedupStore.ts';
 import type {RadarDealsEngine} from './radarDealsEngine.ts';
 import {
@@ -1443,14 +1450,20 @@ export function registerBotWhatsappAdminRoutes(
       const unwrappedUrl = recoverCleanUrlFromCaptchaWall(rawUnwrappedUrl, safeOriginalUrl);
       const normalizedResolved = normalizeKnownAffiliatePath(unwrappedUrl);
 
+      // Step 1 (independent from meli.la affiliate conversion): build clean product URL for scraping
+      const scrapeTargetUrl =
+        isMercadoLivreUrl(normalizedResolved) && !isMercadoLivreShortlinkUrl(normalizedResolved)
+          ? extractMercadoLivreUrlInfo(normalizedResolved).cleanUrl || normalizedResolved
+          : normalizedResolved;
+
       const [meta, promobitVal] = await Promise.all([
-        extractProductMetadataFromAnyUrl(normalizedResolved).catch(() => null),
-        fetchPromobitUrlValidation(normalizedResolved).catch(() => null),
+        extractProductMetadataFromAnyUrl(scrapeTargetUrl).catch(() => null),
+        fetchPromobitUrlValidation(scrapeTargetUrl).catch(() => null),
       ]);
 
       const recoveredFinalUrl = recoverCleanUrlFromCaptchaWall(
-        meta?.finalUrl || normalizedResolved,
-        normalizedResolved,
+        meta?.finalUrl || scrapeTargetUrl,
+        scrapeTargetUrl,
       );
       const finalProductUrl = normalizeKnownAffiliatePath(
         isCaptchaOrSecurityWallUrl(recoveredFinalUrl) ? safeOriginalUrl : recoveredFinalUrl,
@@ -1629,10 +1642,32 @@ export function registerBotWhatsappAdminRoutes(
         meta?.sourceStoreName ||
         (isMlStore ? 'Mercado Livre' : 'Loja Oficial');
 
+      // If ML link was initially a meli.la shortlink and only resolved inside meta/finalUrl,
+      // run the 4-layer extractor directly on the clean product URL (never on meli.la)
+      let mlExtraLayerData: Awaited<ReturnType<typeof extractMercadoLivrePricingLayered>> | null = null;
+      if (
+        isMlStore &&
+        !isMercadoLivreShortlinkUrl(cleanProductUrl) &&
+        (!meta?.extractedPrice || !meta?.referencePrice || !meta?.installments)
+      ) {
+        const alreadyRanCleanMl =
+          Boolean(meta?.priceExtractionLayer) &&
+          !isMercadoLivreShortlinkUrl(scrapeTargetUrl) &&
+          Boolean(meta?.extractedPrice);
+        if (!alreadyRanCleanMl) {
+          mlExtraLayerData = await extractMercadoLivrePricingLayered({
+            cleanProductUrl,
+            rawOriginalUrl: safeOriginalUrl,
+          }).catch(() => null);
+        }
+      }
+
       const metaTitleValid =
         meta?.title && !/^produto de /i.test(meta.title) && meta.title.trim().length >= 4
           ? meta.title.trim()
-          : null;
+          : mlExtraLayerData?.title && mlExtraLayerData.title.trim().length >= 4
+            ? mlExtraLayerData.title.trim()
+            : null;
       const slugFallbackTitle =
         extractFallbackTitleFromUrlSlug(cleanProductUrl) ||
         extractFallbackTitleFromUrlSlug(safeOriginalUrl);
@@ -1642,31 +1677,39 @@ export function registerBotWhatsappAdminRoutes(
           : metaTitleValid || effectivePromobitVal?.title || slugFallbackTitle || '';
 
       let extractedPrice =
-        meta?.extractedPrice && Number.isFinite(meta.extractedPrice) && meta.extractedPrice > 0
-          ? Math.round(meta.extractedPrice * 100) / 100
-          : effectivePromobitVal?.price && effectivePromobitVal.price > 0
-            ? effectivePromobitVal.price
-            : hintedPrice;
+        mlExtraLayerData?.price && Number.isFinite(mlExtraLayerData.price) && mlExtraLayerData.price > 0
+          ? Math.round(mlExtraLayerData.price * 100) / 100
+          : meta?.extractedPrice && Number.isFinite(meta.extractedPrice) && meta.extractedPrice > 0
+            ? Math.round(meta.extractedPrice * 100) / 100
+            : effectivePromobitVal?.price && effectivePromobitVal.price > 0
+              ? effectivePromobitVal.price
+              : hintedPrice;
 
       let referencePrice =
-        meta?.referencePrice &&
-        Number.isFinite(meta.referencePrice) &&
+        mlExtraLayerData?.originalPrice &&
+        Number.isFinite(mlExtraLayerData.originalPrice) &&
         extractedPrice &&
-        meta.referencePrice > extractedPrice
-          ? Math.round(meta.referencePrice * 100) / 100
-          : effectivePromobitVal?.oldPrice &&
+        mlExtraLayerData.originalPrice > extractedPrice
+          ? Math.round(mlExtraLayerData.originalPrice * 100) / 100
+          : meta?.referencePrice &&
+              Number.isFinite(meta.referencePrice) &&
               extractedPrice &&
-              effectivePromobitVal.oldPrice > extractedPrice
-            ? effectivePromobitVal.oldPrice
-            : hintedOldPrice && extractedPrice && hintedOldPrice > extractedPrice
-              ? hintedOldPrice
-              : null;
+              meta.referencePrice > extractedPrice
+            ? Math.round(meta.referencePrice * 100) / 100
+            : effectivePromobitVal?.oldPrice &&
+                extractedPrice &&
+                effectivePromobitVal.oldPrice > extractedPrice
+              ? effectivePromobitVal.oldPrice
+              : hintedOldPrice && extractedPrice && hintedOldPrice > extractedPrice
+                ? hintedOldPrice
+                : null;
 
-      let imageUrl = meta?.imageUrl || effectivePromobitVal?.imageUrl || '';
+      let imageUrl = meta?.imageUrl || mlExtraLayerData?.imageUrl || effectivePromobitVal?.imageUrl || '';
       let detectedCouponCode =
-        meta?.couponCode || effectivePromobitVal?.couponCode || hintedCoupon || '';
+        meta?.couponCode || mlExtraLayerData?.couponCode || effectivePromobitVal?.couponCode || hintedCoupon || '';
       let detectedCouponLabel =
         meta?.couponLabel ||
+        mlExtraLayerData?.couponLabel ||
         (detectedCouponCode ? `Cupom ${detectedCouponCode} detectado automaticamente no link` : '');
 
       if (!extractedPrice || !productName || !imageUrl) {
@@ -1780,9 +1823,12 @@ export function registerBotWhatsappAdminRoutes(
         referencePrice = Math.round(extractedPrice * 1.22 * 100) / 100;
       }
 
+      const rawMlInstallments = (mlExtraLayerData?.installments || meta?.installments || '').trim();
       const metaCoherentInstallments =
-        meta?.installments && extractedPrice && extractedPrice > 0
-          ? sanitizeCoherentInstallments(meta.installments, extractedPrice)
+        rawMlInstallments && extractedPrice && extractedPrice > 0
+          ? isMlStore
+            ? rawMlInstallments
+            : sanitizeCoherentInstallments(rawMlInstallments, extractedPrice)
           : '';
       const defaultInstallments = metaCoherentInstallments
         ? metaCoherentInstallments
@@ -1801,6 +1847,19 @@ export function registerBotWhatsappAdminRoutes(
           '';
       }
 
+      const formattedPrice = formatBrlInputValue(extractedPrice);
+      const formattedReferencePrice = formatBrlInputValue(referencePrice);
+      const priceExtractionLayer =
+        mlExtraLayerData?.priceLayer && mlExtraLayerData.priceLayer !== 'none'
+          ? mlExtraLayerData.priceLayer
+          : meta?.priceExtractionLayer || (extractedPrice ? 'generic' : 'none');
+
+      if (isMlStore) {
+        console.log(
+          `[Manual Deal Inspect][ML] url=${cleanProductUrl} | layer=${priceExtractionLayer} | por=${formattedPrice || 'vazio'} | de=${formattedReferencePrice || 'vazio'} | parcelamento=${defaultInstallments || 'vazio'} | afiliado=${affiliateConverted ? affiliateUrl : 'nao_convertido'}`,
+        );
+      }
+
       res.json({
         ok: true,
         rawUrl: cleanProductUrl,
@@ -1815,6 +1874,9 @@ export function registerBotWhatsappAdminRoutes(
         imageUrl,
         announcedPrice: extractedPrice,
         referencePrice,
+        formattedPrice,
+        formattedReferencePrice,
+        priceExtractionLayer,
         installments: defaultInstallments,
         couponCode: detectedCouponCode,
         couponLabel: detectedCouponLabel,
