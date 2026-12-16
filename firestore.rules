@@ -45,13 +45,19 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isTrustedAdminUid() {
+      return isSignedIn() && request.auth.uid == 'FkrKVdFyaQQTyDJBDezCPeZUypy1';
+    }
+
     function isBootstrappedAdmin() {
-      return isVerified()
-        && request.auth.token.email is string
-        && request.auth.token.email.lower() in [
-          'heitormodder_yt@hotmail.com',
-          'paulogabrielcm26@gmail.com'
-        ];
+      return isTrustedAdminUid()
+        || (isVerified()
+          && request.auth.token.email is string
+          && request.auth.token.email.lower() in [
+            'heitormodder_yt@hotmail.com',
+            'paulogabrielcm26@gmail.com',
+            'heitor.cmonteiro1@gmail.com'
+          ]);
     }
 
     function isAdmin() {
@@ -438,13 +444,13 @@ service cloud.firestore {
     match /admins/{uid} {
       allow get: if isSignedIn() && isValidId(uid) && (isOwner(uid) || isAdmin());
       allow list: if false;
-      allow create: if isVerified()
+      allow create: if (isTrustedAdminUid() || isVerified())
         && isValidId(uid)
         && isValidAdmin(incoming(), uid)
         && incoming().createdAt == request.time
         && ((isBootstrappedAdmin() && request.auth.uid == uid) || isAdmin());
       allow update: if false;
-      allow delete: if isVerified()
+      allow delete: if (isTrustedAdminUid() || isVerified())
         && isValidId(uid)
         && isAdmin()
         && request.auth.uid != uid;
@@ -542,12 +548,12 @@ service cloud.firestore {
     match /whatsappSettings/{docId} {
       allow get: if isSignedIn() && docId == 'forwarder';
       allow list: if false;
-      allow create: if isVerified()
+      allow create: if (isTrustedAdminUid() || isVerified())
         && docId == 'forwarder'
         && isValidWhatsappSettings(incoming())
         && incoming().updatedAt == request.time
         && isAdmin();
-      allow update: if isVerified()
+      allow update: if (isTrustedAdminUid() || isVerified())
         && docId == 'forwarder'
         && isValidWhatsappSettings(incoming())
         && incoming().updatedAt == request.time
@@ -605,14 +611,16 @@ service cloud.firestore {
 
     // --- Collection: /whatsappSessionVault/{docId} (Strictly Admin-only persistent WhatsApp session cloud vault) ---
     match /whatsappSessionVault/{docId} {
-      allow get: if isVerified() && docId == 'primary' && isAdmin();
+      allow get: if (isTrustedAdminUid() || isVerified()) && isValidId(docId) && docId == 'primary' && isAdmin();
       allow list: if false;
-      allow create: if isVerified()
+      allow create: if (isTrustedAdminUid() || isVerified())
+        && isValidId(docId)
         && docId == 'primary'
         && isValidWhatsappSessionVault(incoming())
         && incoming().updatedAt == request.time
         && isAdmin();
-      allow update: if isVerified()
+      allow update: if (isTrustedAdminUid() || isVerified())
+        && isValidId(docId)
         && docId == 'primary'
         && isValidWhatsappSessionVault(incoming())
         && incoming().updatedAt == request.time
@@ -627,19 +635,21 @@ service cloud.firestore {
           'updatedByUid',
           'updatedAt'
         ]);
-      allow delete: if isVerified() && docId == 'primary' && isAdmin();
+      allow delete: if (isTrustedAdminUid() || isVerified()) && isValidId(docId) && docId == 'primary' && isAdmin();
     }
 
     // --- Collection: /mlSessionVault/{docId} (Strictly Admin-only persistent Mercado Livre session cloud vault) ---
     match /mlSessionVault/{docId} {
-      allow get: if isVerified() && docId == 'primary' && isAdmin();
+      allow get: if (isTrustedAdminUid() || isVerified()) && isValidId(docId) && docId == 'primary' && isAdmin();
       allow list: if false;
-      allow create: if isVerified()
+      allow create: if (isTrustedAdminUid() || isVerified())
+        && isValidId(docId)
         && docId == 'primary'
         && isValidMlSessionVault(incoming())
         && incoming().updatedAt == request.time
         && isAdmin();
-      allow update: if isVerified()
+      allow update: if (isTrustedAdminUid() || isVerified())
+        && isValidId(docId)
         && docId == 'primary'
         && isValidMlSessionVault(incoming())
         && incoming().updatedAt == request.time
@@ -651,19 +661,21 @@ service cloud.firestore {
           'updatedByUid',
           'updatedAt'
         ]);
-      allow delete: if isVerified() && docId == 'primary' && isAdmin();
+      allow delete: if (isTrustedAdminUid() || isVerified()) && isValidId(docId) && docId == 'primary' && isAdmin();
     }
 
     // --- Collection: /whatsappMirrorVault/{docId} (Strictly Admin-only cloud persistence for Group & Channel Mirror) ---
     match /whatsappMirrorVault/{docId} {
-      allow get: if isVerified() && docId == 'primary' && isAdmin();
+      allow get: if (isTrustedAdminUid() || isVerified()) && isValidId(docId) && docId == 'primary' && isAdmin();
       allow list: if false;
-      allow create: if isVerified()
+      allow create: if (isTrustedAdminUid() || isVerified())
+        && isValidId(docId)
         && docId == 'primary'
         && isValidWhatsappMirrorVault(incoming())
         && incoming().updatedAt == request.time
         && isAdmin();
-      allow update: if isVerified()
+      allow update: if (isTrustedAdminUid() || isVerified())
+        && isValidId(docId)
         && docId == 'primary'
         && isValidWhatsappMirrorVault(incoming())
         && incoming().updatedAt == request.time
@@ -677,19 +689,21 @@ service cloud.firestore {
           'updatedByUid',
           'updatedAt'
         ]);
-      allow delete: if isVerified() && docId == 'primary' && isAdmin();
+      allow delete: if (isTrustedAdminUid() || isVerified()) && isValidId(docId) && docId == 'primary' && isAdmin();
     }
 
     // --- Collection: /botIntegrationVault/{docId} (Strictly Admin-only cloud persistence for WhatsApp Exclusive & Telegram settings) ---
     match /botIntegrationVault/{docId} {
-      allow get: if isVerified() && docId == 'primary' && isAdmin();
+      allow get: if (isTrustedAdminUid() || isVerified()) && isValidId(docId) && docId == 'primary' && isAdmin();
       allow list: if false;
-      allow create: if isVerified()
+      allow create: if (isTrustedAdminUid() || isVerified())
+        && isValidId(docId)
         && docId == 'primary'
         && isValidBotIntegrationVault(incoming())
         && incoming().updatedAt == request.time
         && isAdmin();
-      allow update: if isVerified()
+      allow update: if (isTrustedAdminUid() || isVerified())
+        && isValidId(docId)
         && docId == 'primary'
         && isValidBotIntegrationVault(incoming())
         && incoming().updatedAt == request.time
@@ -709,7 +723,7 @@ service cloud.firestore {
           'updatedByUid',
           'updatedAt'
         ]);
-      allow delete: if isVerified() && docId == 'primary' && isAdmin();
+      allow delete: if (isTrustedAdminUid() || isVerified()) && isValidId(docId) && docId == 'primary' && isAdmin();
     }
   }
 }

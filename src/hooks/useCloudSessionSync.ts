@@ -1,6 +1,6 @@
 import {useEffect, useRef} from 'react';
 import {useAuth} from '../contexts/AuthContext.tsx';
-import {auth} from '../firebase.ts';
+import {auth, isTrustedAdminUid} from '../firebase.ts';
 import type {
   WhatsappChannelMirrorConfig,
   WhatsappGroupMirrorConfig,
@@ -11,6 +11,7 @@ import {
   computeMirrorConfigSignature,
   countResolvedMirrorJids,
   isBotIntegrationDefault,
+  isCloudVaultPermissionDenied,
   isMirrorConfigDefault,
   readBotIntegrationFromCloud,
   readWhatsappMirrorFromCloud,
@@ -49,7 +50,13 @@ export function useCloudSessionSync() {
   const lastSyncStartRef = useRef(0);
 
   useEffect(() => {
-    if (!authReady || !isAdmin || !auth.currentUser?.emailVerified) {
+    const canUseCloudVault = Boolean(
+      authReady &&
+        isAdmin &&
+        auth.currentUser &&
+        (auth.currentUser.emailVerified || isTrustedAdminUid(auth.currentUser.uid)),
+    );
+    if (!canUseCloudVault) {
       lastWaAutoHealMsRef.current = 0;
       localHealAttemptsRef.current = 0;
       noCloudBackupBootIdRef.current = null;
@@ -170,11 +177,12 @@ export function useCloudSessionSync() {
               }
 
               if (
-                lastBackedUpWaBootIdRef.current !== currentBootId ||
-                (waStatus.sessionRevision || 1) > lastBackedUpWaRevisionRef.current
+                !isCloudVaultPermissionDenied('whatsappSessionVault/primary') &&
+                (lastBackedUpWaBootIdRef.current !== currentBootId ||
+                  (waStatus.sessionRevision || 1) > lastBackedUpWaRevisionRef.current)
               ) {
                 const saved = await saveWhatsappSessionToCloud(headers);
-                if (!cancelled && saved.ok) {
+                if (!cancelled && (saved.ok || saved.permissionDenied)) {
                   lastBackedUpWaBootIdRef.current = currentBootId;
                   lastBackedUpWaRevisionRef.current =
                     saved.revision || waStatus.sessionRevision || 1;
@@ -257,34 +265,45 @@ export function useCloudSessionSync() {
         }
 
         // 2. Mercado Livre Link Builder session
-        try {
-          const mlRes = await fetch('/api/admin/mercadolivre-session', {headers});
-          if (mlRes.ok && !cancelled) {
-            const mlStatus = (await mlRes.json()) as {connected?: boolean};
-            if (!mlStatus.connected && lastMlRestoredBootIdRef.current !== currentBootId) {
-              const restoredMl = await restoreMlSessionFromCloud(headers);
-              if (!cancelled && (restoredMl.restored || !restoredMl.error)) {
-                lastMlRestoredBootIdRef.current = currentBootId;
-                if (restoredMl.restored) {
-                  void fetch('/api/admin/mercadolivre-session/sync-deals', {
-                    method: 'POST',
-                    headers,
-                  }).catch(() => {});
+        if (!isCloudVaultPermissionDenied('mlSessionVault/primary')) {
+          try {
+            const mlRes = await fetch('/api/admin/mercadolivre-session', {headers});
+            if (mlRes.ok && !cancelled) {
+              const mlStatus = (await mlRes.json()) as {connected?: boolean};
+              if (!mlStatus.connected && lastMlRestoredBootIdRef.current !== currentBootId) {
+                const restoredMl = await restoreMlSessionFromCloud(headers);
+                if (
+                  !cancelled &&
+                  (restoredMl.restored ||
+                    !restoredMl.error ||
+                    isCloudVaultPermissionDenied('mlSessionVault/primary'))
+                ) {
+                  lastMlRestoredBootIdRef.current = currentBootId;
+                  if (restoredMl.restored) {
+                    void fetch('/api/admin/mercadolivre-session/sync-deals', {
+                      method: 'POST',
+                      headers,
+                    }).catch(() => {});
+                  }
+                }
+              } else if (mlStatus.connected && backedUpMlBootIdRef.current !== currentBootId) {
+                const saved = await saveMlSessionToCloud(headers);
+                if (!cancelled && (saved.ok || saved.permissionDenied)) {
+                  backedUpMlBootIdRef.current = currentBootId;
                 }
               }
-            } else if (mlStatus.connected && backedUpMlBootIdRef.current !== currentBootId) {
-              const saved = await saveMlSessionToCloud(headers);
-              if (!cancelled && saved.ok) {
-                backedUpMlBootIdRef.current = currentBootId;
-              }
             }
+          } catch {
+            // Non-fatal ML sync check
           }
-        } catch {
-          // Non-fatal ML sync check
         }
 
-        // 3. WhatsApp Group & Channel Mirror Configs (once per serverBootId, or again if real JIDs were reconciled)
-        if (!cancelled && syncedMirrorBootIdRef.current !== currentBootId) {
+        // 3. WhatsApp Group & Channel Mirror Configs (once per serverBootId, never looping on permission-denied)
+        if (
+          !cancelled &&
+          syncedMirrorBootIdRef.current !== currentBootId &&
+          !isCloudVaultPermissionDenied('whatsappMirrorVault/primary')
+        ) {
           try {
             const mirrorStateRes = await fetch('/api/admin/whatsapp-mirror/cloud-state', {headers});
             if (mirrorStateRes.ok && !cancelled) {
@@ -319,7 +338,10 @@ export function useCloudSessionSync() {
 
                 const cloudRecord = await readWhatsappMirrorFromCloud();
                 if (!cancelled) {
-                  if (cloudRecord) {
+                  if (isCloudVaultPermissionDenied('whatsappMirrorVault/primary')) {
+                    syncedMirrorBootIdRef.current = effectiveBootId;
+                    lastMirrorSignatureRef.current = serverSig;
+                  } else if (cloudRecord) {
                     const cloudIsDefault = isMirrorConfigDefault(
                       cloudRecord.groupMirror,
                       cloudRecord.channelMirror,
@@ -368,7 +390,7 @@ export function useCloudSessionSync() {
                       lastMirrorSignatureRef.current !== serverSig
                     ) {
                       const saved = await saveWhatsappMirrorToCloud(headers, serverSnapshot);
-                      if (!cancelled && saved.ok) {
+                      if (!cancelled && (saved.ok || saved.permissionDenied)) {
                         syncedMirrorBootIdRef.current = effectiveBootId;
                         lastMirrorSignatureRef.current = saved.signature || serverSig;
                       }
@@ -382,7 +404,7 @@ export function useCloudSessionSync() {
                     Boolean(serverSnapshot.targetGroupJid)
                   ) {
                     const saved = await saveWhatsappMirrorToCloud(headers, serverSnapshot);
-                    if (!cancelled && saved.ok) {
+                    if (!cancelled && (saved.ok || saved.permissionDenied)) {
                       syncedMirrorBootIdRef.current = effectiveBootId;
                       lastMirrorSignatureRef.current = saved.signature || serverSig;
                     }
@@ -394,12 +416,19 @@ export function useCloudSessionSync() {
               }
             }
           } catch {
-            // Non-fatal mirror sync check — next tick or boot will retry
+            // Non-fatal mirror sync check — keep server fallback state
+            if (isCloudVaultPermissionDenied('whatsappMirrorVault/primary')) {
+              syncedMirrorBootIdRef.current = currentBootId;
+            }
           }
         }
 
-        // 4. WhatsApp Exclusive & Telegram Integration Configs (once per serverBootId)
-        if (!cancelled && syncedIntegrationBootIdRef.current !== currentBootId) {
+        // 4. WhatsApp Exclusive & Telegram Integration Configs (once per serverBootId, never looping on permission-denied)
+        if (
+          !cancelled &&
+          syncedIntegrationBootIdRef.current !== currentBootId &&
+          !isCloudVaultPermissionDenied('botIntegrationVault/primary')
+        ) {
           try {
             const integrationRes = await fetch('/api/admin/bot-integration/cloud-state', {
               headers,
@@ -421,7 +450,10 @@ export function useCloudSessionSync() {
                 const cloudRecord = await readBotIntegrationFromCloud();
 
                 if (!cancelled) {
-                  if (cloudRecord) {
+                  if (isCloudVaultPermissionDenied('botIntegrationVault/primary')) {
+                    syncedIntegrationBootIdRef.current = effectiveBootId;
+                    lastIntegrationSignatureRef.current = serverSig;
+                  } else if (cloudRecord) {
                     const cloudIsDefault = isBotIntegrationDefault(cloudRecord);
                     const cloudSig = computeBotIntegrationSignature(cloudRecord);
                     const serverMissingTelegram =
@@ -448,7 +480,7 @@ export function useCloudSessionSync() {
                       lastIntegrationSignatureRef.current !== serverSig
                     ) {
                       const saved = await saveBotIntegrationToCloud(headers, serverSnap);
-                      if (!cancelled && saved.ok) {
+                      if (!cancelled && (saved.ok || saved.permissionDenied)) {
                         syncedIntegrationBootIdRef.current = effectiveBootId;
                         lastIntegrationSignatureRef.current = saved.signature || serverSig;
                       }
@@ -458,7 +490,7 @@ export function useCloudSessionSync() {
                     }
                   } else if (!serverIsDefault) {
                     const saved = await saveBotIntegrationToCloud(headers, serverSnap);
-                    if (!cancelled && saved.ok) {
+                    if (!cancelled && (saved.ok || saved.permissionDenied)) {
                       syncedIntegrationBootIdRef.current = effectiveBootId;
                       lastIntegrationSignatureRef.current = saved.signature || serverSig;
                     }
@@ -470,7 +502,10 @@ export function useCloudSessionSync() {
               }
             }
           } catch {
-            // Non-fatal integration sync check — next tick or boot will retry
+            // Non-fatal integration sync check — keep server fallback state
+            if (isCloudVaultPermissionDenied('botIntegrationVault/primary')) {
+              syncedIntegrationBootIdRef.current = currentBootId;
+            }
           }
         }
       } catch {

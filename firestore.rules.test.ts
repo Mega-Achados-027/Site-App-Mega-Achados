@@ -285,4 +285,13 @@ export const DIRTY_DOZEN_PAYLOADS: DirtyDozenCase[] = [
     blockingRuleClause:
       "docId == 'primary' && cfg.sourceGroups.size() <= 15 && item.jid.matches('^.+@g\\\\.us$')",
   },
+  {
+    id: 18,
+    name: 'Non-Admin Read or Write on Bot Integration Vault',
+    operation: 'get',
+    path: '/botIntegrationVault/primary',
+    actor: {uid: 'memberA', email: 'cliente@exemplo.com', emailVerified: true},
+    expectedOutcome: 'PERMISSION_DENIED',
+    blockingRuleClause: "(isTrustedAdminUid() || isVerified()) && isValidId(docId) && docId == 'primary' && isAdmin()",
+  },
 ];

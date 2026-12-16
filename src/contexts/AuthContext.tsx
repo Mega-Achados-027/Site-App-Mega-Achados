@@ -30,6 +30,9 @@ import {
   googleProvider,
   handleFirestoreError,
   isAdminEmail,
+  isFirestorePermissionDeniedError,
+  isTrustedAdminUid,
+  logFirestorePermissionWarningOnce,
 } from '../firebase.ts';
 import type {WhatsappForwarderSettings, WhatsappSubscriber} from '../types.ts';
 import {normalizePhoneE164, normalizeWhatsappInviteUrl} from '../utils/phone.ts';
@@ -227,10 +230,10 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
   const syncUserDocuments = useCallback(async (fbUser: User, draft?: PendingSignupDraft | null) => {
     const uid = fbUser.uid;
     const email = (fbUser.email || '').trim().slice(0, 160);
-    const isBootstrap = fbUser.emailVerified && isAdminEmail(email);
+    const isBootstrap = isTrustedAdminUid(uid) || (fbUser.emailVerified && isAdminEmail(email));
 
     let adminFlag = isBootstrap;
-    let firestoreAdminGranted = false;
+    let firestoreAdminGranted = isTrustedAdminUid(uid);
 
     const adminPath = `admins/${uid}`;
     try {
@@ -248,14 +251,19 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
           adminFlag = true;
           firestoreAdminGranted = true;
         } catch (writeErr) {
-          console.warn(
-            `[Auth] Nao foi possivel registrar ${adminPath} no Firestore (publique firestore.rules atualizadas no console do Firebase):`,
-            writeErr,
-          );
+          if (isFirestorePermissionDeniedError(writeErr)) {
+            logFirestorePermissionWarningOnce(writeErr, OperationType.WRITE, adminPath);
+          } else {
+            console.warn(`[Auth] Nao foi possivel registrar ${adminPath} no Firestore:`, writeErr);
+          }
         }
       }
     } catch (err) {
-      handleFirestoreError(err, OperationType.GET, adminPath);
+      if (isFirestorePermissionDeniedError(err)) {
+        logFirestorePermissionWarningOnce(err, OperationType.GET, adminPath);
+      } else {
+        console.warn(`[Auth] Falha ao consultar ${adminPath} — continuando com fallback:`, err);
+      }
     }
 
     // Fallback check against server-side ADMIN_EMAILS env var so newly configured admins get UI access immediately
@@ -335,7 +343,17 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
         };
       }
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, userPath);
+      if (isFirestorePermissionDeniedError(err)) {
+        logFirestorePermissionWarningOnce(err, OperationType.WRITE, userPath);
+      } else {
+        console.warn(`[Auth] Falha ao sincronizar ${userPath} — usando perfil local de fallback:`, err);
+      }
+      resolvedProfile = {
+        uid,
+        displayName: sanitizeDisplayName(draft?.displayName || fbUser.displayName, email),
+        role: adminFlag ? 'admin' : 'member',
+        preferredCategories: sanitizeCategories(draft?.preferredCategories),
+      };
     }
 
     if (email.length >= 3) {
@@ -353,7 +371,11 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
           });
         }
       } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, privatePath);
+        if (isFirestorePermissionDeniedError(err)) {
+          logFirestorePermissionWarningOnce(err, OperationType.WRITE, privatePath);
+        } else {
+          console.warn(`[Auth] Falha não bloqueante ao sincronizar ${privatePath}:`, err);
+        }
       }
     }
 
@@ -384,7 +406,11 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
             });
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, subPath);
+          if (isFirestorePermissionDeniedError(err)) {
+            logFirestorePermissionWarningOnce(err, OperationType.WRITE, subPath);
+          } else {
+            console.warn(`[Auth] Falha não bloqueante ao sincronizar ${subPath}:`, err);
+          }
         }
       }
     }
@@ -510,7 +536,12 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
         setSavedDeals(items);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, dealsPath);
+        if (isFirestorePermissionDeniedError(error)) {
+          logFirestorePermissionWarningOnce(error, OperationType.LIST, dealsPath);
+          setSavedDeals([]);
+          return;
+        }
+        console.warn(`[Firestore] Listener ${dealsPath} interrompido:`, error);
       },
     );
 
@@ -549,7 +580,12 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
         });
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, settingsPath);
+        if (isFirestorePermissionDeniedError(error)) {
+          logFirestorePermissionWarningOnce(error, OperationType.GET, settingsPath);
+          setForwarderSettings(null);
+          return;
+        }
+        console.warn(`[Firestore] Listener ${settingsPath} interrompido:`, error);
       },
     );
 
@@ -585,7 +621,12 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
         });
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, subPath);
+        if (isFirestorePermissionDeniedError(error)) {
+          logFirestorePermissionWarningOnce(error, OperationType.GET, subPath);
+          setWhatsappSubscription(null);
+          return;
+        }
+        console.warn(`[Firestore] Listener ${subPath} interrompido:`, error);
       },
     );
 
@@ -624,7 +665,12 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
         setAdminSubscribers(items);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, subsPath);
+        if (isFirestorePermissionDeniedError(error)) {
+          logFirestorePermissionWarningOnce(error, OperationType.LIST, subsPath);
+          setAdminSubscribers([]);
+          return;
+        }
+        console.warn(`[Firestore] Listener ${subsPath} interrompido:`, error);
       },
     );
 

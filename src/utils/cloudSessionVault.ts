@@ -1,5 +1,13 @@
 import {deleteDoc, doc, getDoc, serverTimestamp, setDoc} from 'firebase/firestore';
-import {OperationType, auth, db, handleFirestoreError} from '../firebase.ts';
+import {
+  OperationType,
+  auth,
+  db,
+  handleFirestoreError,
+  isFirestorePermissionDeniedError,
+  isTrustedAdminUid,
+  logFirestorePermissionWarningOnce,
+} from '../firebase.ts';
 
 import type {
   WhatsappChannelMirrorConfig,
@@ -23,6 +31,20 @@ const WA_BUNDLE_RE = /^WA[ZE]1:[A-Za-z0-9+/=]+$/;
 const ML_BUNDLE_RE = /^ML[ZE]1:[A-Za-z0-9+/=]+$/;
 const GROUP_JID_RE = /^.+@g\.us$/;
 const CHANNEL_JID_RE = /^.+@newsletter$/;
+
+const permissionDeniedVaults = new Set<string>();
+
+function getVaultDenialKey(vaultPath: string, uid?: string | null): string {
+  return `${uid || auth.currentUser?.uid || 'anon'}:${vaultPath}`;
+}
+
+export function isCloudVaultPermissionDenied(vaultPath: string, uid?: string | null): boolean {
+  return permissionDeniedVaults.has(getVaultDenialKey(vaultPath, uid));
+}
+
+function markCloudVaultPermissionDenied(vaultPath: string, uid?: string | null): void {
+  permissionDeniedVaults.add(getVaultDenialKey(vaultPath, uid));
+}
 
 export interface CloudWhatsappBackupRecord {
   sessionBundle: string;
@@ -56,16 +78,20 @@ export interface CloudWhatsappMirrorRecord {
 
 function getVerifiedAdminUid(): string | null {
   const user = auth.currentUser;
-  if (!user || !user.emailVerified || !user.uid) return null;
+  if (!user || !user.uid) return null;
+  if (!user.emailVerified && !isTrustedAdminUid(user.uid)) return null;
   return user.uid;
 }
 
 export async function saveWhatsappSessionToCloud(
   authHeaders: Record<string, string>,
   overrides?: {groupJid?: string; groupName?: string},
-): Promise<{ok: boolean; revision?: number; error?: string}> {
+): Promise<{ok: boolean; revision?: number; permissionDenied?: boolean; error?: string}> {
   const uid = getVerifiedAdminUid();
   if (!uid) return {ok: false, error: 'Sessão Firebase Admin não verificada.'};
+  if (isCloudVaultPermissionDenied(WA_VAULT_PATH, uid)) {
+    return {ok: false, permissionDenied: true, error: 'Permissão Firestore indisponível para sessão WhatsApp.'};
+  }
 
   try {
     const res = await fetch('/api/admin/whatsapp-direct/session-backup', {
@@ -119,6 +145,15 @@ export async function saveWhatsappSessionToCloud(
     try {
       await setDoc(doc(db, 'whatsappSessionVault', 'primary'), payload);
     } catch (err) {
+      if (isFirestorePermissionDeniedError(err)) {
+        markCloudVaultPermissionDenied(WA_VAULT_PATH, uid);
+        logFirestorePermissionWarningOnce(err, OperationType.WRITE, WA_VAULT_PATH);
+        return {
+          ok: false,
+          permissionDenied: true,
+          error: 'Permissão Firestore indisponível — usando sessão local do servidor.',
+        };
+      }
       handleFirestoreError(err, OperationType.WRITE, WA_VAULT_PATH);
     }
     return {ok: true, revision: payload.revision};
@@ -132,7 +167,7 @@ export async function saveWhatsappSessionToCloud(
 
 export async function readWhatsappSessionFromCloud(): Promise<CloudWhatsappBackupRecord | null> {
   const uid = getVerifiedAdminUid();
-  if (!uid) return null;
+  if (!uid || isCloudVaultPermissionDenied(WA_VAULT_PATH, uid)) return null;
 
   try {
     const snap = await getDoc(doc(db, 'whatsappSessionVault', 'primary'));
@@ -149,7 +184,12 @@ export async function readWhatsappSessionFromCloud(): Promise<CloudWhatsappBacku
       revision: Number(data.revision) || 1,
     };
   } catch (err) {
-    handleFirestoreError(err, OperationType.GET, WA_VAULT_PATH);
+    if (isFirestorePermissionDeniedError(err)) {
+      markCloudVaultPermissionDenied(WA_VAULT_PATH, uid);
+      logFirestorePermissionWarningOnce(err, OperationType.GET, WA_VAULT_PATH);
+      return null;
+    }
+    console.warn(`[Firestore] Falha ao ler ${WA_VAULT_PATH} — usando fallback do servidor:`, err);
     return null;
   }
 }
@@ -209,19 +249,27 @@ export async function restoreWhatsappSessionFromCloud(
 
 export async function clearWhatsappSessionFromCloud(): Promise<void> {
   const uid = getVerifiedAdminUid();
-  if (!uid) return;
+  if (!uid || isCloudVaultPermissionDenied(WA_VAULT_PATH, uid)) return;
   try {
     await deleteDoc(doc(db, 'whatsappSessionVault', 'primary'));
   } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, WA_VAULT_PATH);
+    if (isFirestorePermissionDeniedError(err)) {
+      markCloudVaultPermissionDenied(WA_VAULT_PATH, uid);
+      logFirestorePermissionWarningOnce(err, OperationType.DELETE, WA_VAULT_PATH);
+      return;
+    }
+    console.warn(`[Firestore] Falha ao limpar ${WA_VAULT_PATH}:`, err);
   }
 }
 
 export async function saveMlSessionToCloud(
   authHeaders: Record<string, string>,
-): Promise<{ok: boolean; error?: string}> {
+): Promise<{ok: boolean; permissionDenied?: boolean; error?: string}> {
   const uid = getVerifiedAdminUid();
   if (!uid) return {ok: false, error: 'Sessão Firebase Admin não verificada.'};
+  if (isCloudVaultPermissionDenied(ML_VAULT_PATH, uid)) {
+    return {ok: false, permissionDenied: true, error: 'Permissão Firestore indisponível para sessão ML.'};
+  }
 
   try {
     const res = await fetch('/api/admin/mercadolivre-session/backup', {
@@ -253,6 +301,15 @@ export async function saveMlSessionToCloud(
     try {
       await setDoc(doc(db, 'mlSessionVault', 'primary'), payload);
     } catch (err) {
+      if (isFirestorePermissionDeniedError(err)) {
+        markCloudVaultPermissionDenied(ML_VAULT_PATH, uid);
+        logFirestorePermissionWarningOnce(err, OperationType.WRITE, ML_VAULT_PATH);
+        return {
+          ok: false,
+          permissionDenied: true,
+          error: 'Permissão Firestore indisponível — usando sessão ML local do servidor.',
+        };
+      }
       handleFirestoreError(err, OperationType.WRITE, ML_VAULT_PATH);
     }
     return {ok: true};
@@ -266,7 +323,7 @@ export async function saveMlSessionToCloud(
 
 async function readMlSessionFromCloud(): Promise<CloudMlBackupRecord | null> {
   const uid = getVerifiedAdminUid();
-  if (!uid) return null;
+  if (!uid || isCloudVaultPermissionDenied(ML_VAULT_PATH, uid)) return null;
 
   try {
     const snap = await getDoc(doc(db, 'mlSessionVault', 'primary'));
@@ -280,7 +337,12 @@ async function readMlSessionFromCloud(): Promise<CloudMlBackupRecord | null> {
       verified: Boolean(data.verified),
     };
   } catch (err) {
-    handleFirestoreError(err, OperationType.GET, ML_VAULT_PATH);
+    if (isFirestorePermissionDeniedError(err)) {
+      markCloudVaultPermissionDenied(ML_VAULT_PATH, uid);
+      logFirestorePermissionWarningOnce(err, OperationType.GET, ML_VAULT_PATH);
+      return null;
+    }
+    console.warn(`[Firestore] Falha ao ler ${ML_VAULT_PATH} — usando fallback do servidor:`, err);
     return null;
   }
 }
@@ -331,11 +393,16 @@ export async function restoreMlSessionFromCloud(
 
 export async function clearMlSessionFromCloud(): Promise<void> {
   const uid = getVerifiedAdminUid();
-  if (!uid) return;
+  if (!uid || isCloudVaultPermissionDenied(ML_VAULT_PATH, uid)) return;
   try {
     await deleteDoc(doc(db, 'mlSessionVault', 'primary'));
   } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, ML_VAULT_PATH);
+    if (isFirestorePermissionDeniedError(err)) {
+      markCloudVaultPermissionDenied(ML_VAULT_PATH, uid);
+      logFirestorePermissionWarningOnce(err, OperationType.DELETE, ML_VAULT_PATH);
+      return;
+    }
+    console.warn(`[Firestore] Falha ao limpar ${ML_VAULT_PATH}:`, err);
   }
 }
 
@@ -502,9 +569,16 @@ function computeNextMirrorRevision(): number {
 export async function saveWhatsappMirrorToCloud(
   authHeaders: Record<string, string>,
   snapshotOverride?: CloudMirrorSnapshotInput,
-): Promise<{ok: boolean; signature?: string; error?: string}> {
+): Promise<{ok: boolean; signature?: string; permissionDenied?: boolean; error?: string}> {
   const uid = getVerifiedAdminUid();
   if (!uid) return {ok: false, error: 'Sessão Firebase Admin não verificada.'};
+  if (isCloudVaultPermissionDenied(MIRROR_VAULT_PATH, uid)) {
+    return {
+      ok: false,
+      permissionDenied: true,
+      error: 'Permissão Firestore indisponível — usando configuração de espelho do servidor.',
+    };
+  }
 
   try {
     let source = snapshotOverride;
@@ -559,6 +633,15 @@ export async function saveWhatsappMirrorToCloud(
     try {
       await setDoc(doc(db, 'whatsappMirrorVault', 'primary'), payload);
     } catch (err) {
+      if (isFirestorePermissionDeniedError(err)) {
+        markCloudVaultPermissionDenied(MIRROR_VAULT_PATH, uid);
+        logFirestorePermissionWarningOnce(err, OperationType.WRITE, MIRROR_VAULT_PATH);
+        return {
+          ok: false,
+          permissionDenied: true,
+          error: 'Permissão Firestore indisponível — usando configuração de espelho do servidor.',
+        };
+      }
       handleFirestoreError(err, OperationType.WRITE, MIRROR_VAULT_PATH);
     }
 
@@ -579,7 +662,7 @@ export async function saveWhatsappMirrorToCloud(
 
 export async function readWhatsappMirrorFromCloud(): Promise<CloudWhatsappMirrorRecord | null> {
   const uid = getVerifiedAdminUid();
-  if (!uid) return null;
+  if (!uid || isCloudVaultPermissionDenied(MIRROR_VAULT_PATH, uid)) return null;
 
   try {
     const snap = await getDoc(doc(db, 'whatsappMirrorVault', 'primary'));
@@ -600,7 +683,12 @@ export async function readWhatsappMirrorFromCloud(): Promise<CloudWhatsappMirror
     lastMirrorRevisionCounter = Math.max(lastMirrorRevisionCounter, record.revision);
     return record;
   } catch (err) {
-    handleFirestoreError(err, OperationType.GET, MIRROR_VAULT_PATH);
+    if (isFirestorePermissionDeniedError(err)) {
+      markCloudVaultPermissionDenied(MIRROR_VAULT_PATH, uid);
+      logFirestorePermissionWarningOnce(err, OperationType.GET, MIRROR_VAULT_PATH);
+      return null;
+    }
+    console.warn(`[Firestore] Falha ao ler ${MIRROR_VAULT_PATH} — usando fallback do servidor:`, err);
     return null;
   }
 }
@@ -736,9 +824,16 @@ function computeNextBotIntegrationRevision(): number {
 export async function saveBotIntegrationToCloud(
   authHeaders: Record<string, string>,
   snapshotOverride?: Partial<CloudBotIntegrationSnapshot>,
-): Promise<{ok: boolean; signature?: string; error?: string}> {
+): Promise<{ok: boolean; signature?: string; permissionDenied?: boolean; error?: string}> {
   const uid = getVerifiedAdminUid();
   if (!uid) return {ok: false, error: 'Sessão Firebase Admin não verificada.'};
+  if (isCloudVaultPermissionDenied(BOT_INTEGRATION_VAULT_PATH, uid)) {
+    return {
+      ok: false,
+      permissionDenied: true,
+      error: 'Permissão Firestore indisponível — usando configurações do servidor.',
+    };
+  }
 
   try {
     let source: Partial<CloudBotIntegrationSnapshot> | undefined = snapshotOverride;
@@ -774,6 +869,15 @@ export async function saveBotIntegrationToCloud(
     try {
       await setDoc(doc(db, 'botIntegrationVault', 'primary'), payload);
     } catch (err) {
+      if (isFirestorePermissionDeniedError(err)) {
+        markCloudVaultPermissionDenied(BOT_INTEGRATION_VAULT_PATH, uid);
+        logFirestorePermissionWarningOnce(err, OperationType.WRITE, BOT_INTEGRATION_VAULT_PATH);
+        return {
+          ok: false,
+          permissionDenied: true,
+          error: 'Permissão Firestore indisponível — usando configurações do servidor.',
+        };
+      }
       handleFirestoreError(err, OperationType.WRITE, BOT_INTEGRATION_VAULT_PATH);
     }
 
@@ -797,7 +901,7 @@ export async function saveBotIntegrationToCloud(
 
 export async function readBotIntegrationFromCloud(): Promise<CloudBotIntegrationRecord | null> {
   const uid = getVerifiedAdminUid();
-  if (!uid) return null;
+  if (!uid || isCloudVaultPermissionDenied(BOT_INTEGRATION_VAULT_PATH, uid)) return null;
 
   try {
     const snap = await getDoc(doc(db, 'botIntegrationVault', 'primary'));
@@ -817,7 +921,15 @@ export async function readBotIntegrationFromCloud(): Promise<CloudBotIntegration
     );
     return record;
   } catch (err) {
-    handleFirestoreError(err, OperationType.GET, BOT_INTEGRATION_VAULT_PATH);
+    if (isFirestorePermissionDeniedError(err)) {
+      markCloudVaultPermissionDenied(BOT_INTEGRATION_VAULT_PATH, uid);
+      logFirestorePermissionWarningOnce(err, OperationType.GET, BOT_INTEGRATION_VAULT_PATH);
+      return null;
+    }
+    console.warn(
+      `[Firestore] Falha ao ler ${BOT_INTEGRATION_VAULT_PATH} — usando fallback do servidor:`,
+      err,
+    );
     return null;
   }
 }

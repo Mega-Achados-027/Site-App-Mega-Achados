@@ -499,8 +499,10 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
 
   const fetchSnapshot = useCallback(async () => {
     const startPerf = performance.now();
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 12_000);
     try {
-      const resp = await fetch('/api/state');
+      const resp = await fetch('/api/state', {signal: controller.signal});
       if (!resp.ok) throw new Error('Falha ao carregar estado do servidor.');
       const rawText = await resp.text();
       const parseStart = performance.now();
@@ -563,6 +565,7 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
         errorDetail: errMsg,
       });
     } finally {
+      window.clearTimeout(timeoutId);
       setIsLoading(false);
     }
   }, [recordDiagnostic, scheduleDisplayCommitRecord]);
