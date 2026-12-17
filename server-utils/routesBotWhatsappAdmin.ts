@@ -48,7 +48,7 @@ import {
   isMercadoLivreShortlinkUrl,
   isMercadoLivreUrl,
 } from './mlPriceExtractor.ts';
-import {recordProductPosted} from './postedProductDedupStore.ts';
+import {checkAndReserveProductForPost} from './postedProductDedupStore.ts';
 import type {RadarDealsEngine} from './radarDealsEngine.ts';
 import {
   buildAffiliateUrl,
@@ -2155,6 +2155,29 @@ export function registerBotWhatsappAdminRoutes(
     const parsedWebhook = parseSafePublicWebhookUrl(state.botConfig.whatsappWebhookUrl || '');
     const hasDirectQrReady = canAutoHealWhatsappDirect() && Boolean(groupJid);
 
+    const forceManualSend = Boolean(req.body?.forceAllow ?? req.body?.force);
+    const manualDedup = await checkAndReserveProductForPost({
+      url: cleanProductUrl,
+      fallbackUrl: affiliateUrl,
+      store: matchedStore?.id || deal.storeId,
+      title: deal.productName,
+      forceAllow: forceManualSend,
+    });
+    if (!manualDedup.allowed) {
+      res.status(409).json({
+        ok: false,
+        duplicateBlocked: true,
+        redisKey: manualDedup.redisKey,
+        deal,
+        formattedMessage,
+        sentToGroup: false,
+        queuedInGroup: false,
+        error: `Oferta bloqueada: este produto já foi postado recentemente (chave Redis: ${manualDedup.redisKey}).`,
+        detail: `BLOQUEADA (duplicada no Redis: ${manualDedup.redisKey})`,
+      });
+      return;
+    }
+
     const {message: messageWithGreeting, periodKeyToCommit} =
       applyFirstPeriodGreeting(formattedMessage);
 
@@ -2225,16 +2248,6 @@ export function registerBotWhatsappAdminRoutes(
       } else {
         lastAttemptDetail = `${lastAttemptDetail} • ${tgResult.detail}`;
       }
-    }
-
-    if (status === 'webhook_sent') {
-      await recordProductPosted({
-        url: cleanProductUrl,
-        fallbackUrl: affiliateUrl,
-        store: matchedStore?.id || deal.storeId,
-        title: deal.productName,
-        price: deal.announcedPrice,
-      });
     }
 
     const entry: GroupForwardEntry = {

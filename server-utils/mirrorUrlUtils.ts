@@ -105,14 +105,12 @@ export function extractShopeeIdsFromUrl(rawUrl: string): {shopId?: string; itemI
       return {shopId: productMatch[1], itemId: productMatch[2]};
     }
 
-    const slugItemMatch = parsed.pathname.match(
-      /^\/(?:universal-link\/)?[^/]*-i\.(\d+)\.(\d+)(?:\/|$)/i,
-    );
+    const slugItemMatch = parsed.pathname.match(/-i\.(\d+)\.(\d+)(?:[/?#]|$)/i);
     if (slugItemMatch) {
       return {shopId: slugItemMatch[1], itemId: slugItemMatch[2]};
     }
 
-    const bareItemPathMatch = parsed.pathname.match(/^\/(?:universal-link\/)?i\.(\d+)\.(\d+)(?:\/|$)/i);
+    const bareItemPathMatch = parsed.pathname.match(/(?:^|\/)i\.(\d+)\.(\d+)(?:[/?#]|$)/i);
     if (bareItemPathMatch) {
       return {shopId: bareItemPathMatch[1], itemId: bareItemPathMatch[2]};
     }
@@ -123,8 +121,18 @@ export function extractShopeeIdsFromUrl(rawUrl: string): {shopId?: string; itemI
       return {shopId: qShopId, itemId: qItemId};
     }
 
+    // Fallback: raw regex match anywhere in the full URL (handles encoded/nested redirect paths)
+    const rawPairMatch = trimmed.match(/-i\.(\d+)\.(\d+)/i);
+    if (rawPairMatch) {
+      return {shopId: rawPairMatch[1], itemId: rawPairMatch[2]};
+    }
+
     return null;
   } catch {
+    const rawPairMatch = trimmed.match(/-i\.(\d+)\.(\d+)/i);
+    if (rawPairMatch) {
+      return {shopId: rawPairMatch[1], itemId: rawPairMatch[2]};
+    }
     return null;
   }
 }

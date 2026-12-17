@@ -1,20 +1,9 @@
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
 import {
   extractShopeeIdsFromUrl,
   isCaptchaOrSecurityWallUrl,
   recoverCleanUrlFromCaptchaWall,
 } from './mirrorUrlUtils.ts';
-
-export interface PostedProductRecord {
-  title: string;
-  price: number | null;
-  postedAt: string;
-  store: string;
-  canonicalId: string;
-  url?: string;
-}
 
 export interface CanonicalProductIdentity {
   storeSlug: string;
@@ -25,57 +14,50 @@ export interface CanonicalProductIdentity {
 
 export interface DedupCheckResult {
   allowed: boolean;
-  reason: 'new' | 'price_drop' | 'forced' | 'already_posted' | 'no_key';
+  reason: 'new' | 'forced' | 'already_posted' | 'redis_unavailable' | 'no_key';
   redisKey: string | null;
   canonicalId: string | null;
   storeSlug: string | null;
-  existing?: PostedProductRecord | null;
-  previousPrice?: number | null;
-  priceDropPercent?: number;
-}
-
-interface LocalDedupEntry {
-  expiresAtMs: number;
-  record: PostedProductRecord;
-}
-
-interface LocalDedupFileSchema {
-  version: 1;
-  updatedAt: string;
-  entries: Record<string, LocalDedupEntry>;
 }
 
 const DEFAULT_COOLDOWN_DAYS = 7;
-const PRICE_DROP_REPOST_THRESHOLD = 0.1; // 10% cheaper allows reposting during cooldown
-const UPSTASH_TIMEOUT_MS = 4500;
-const LOCAL_MAX_ENTRIES = 5000;
+const DEFAULT_TTL_SECONDS = 604_800; // 7 dias exatos (7 * 24 * 60 * 60)
+const UPSTASH_TIMEOUT_MS = 5_000;
 
-const localFallbackStore = new Map<string, LocalDedupEntry>();
-const inFlightKeyLocks = new Map<string, Promise<unknown>>();
-let localStoreLoaded = false;
 let initLogged = false;
-let localPersistTimer: ReturnType<typeof setTimeout> | null = null;
 
-function getLocalDedupFilePath(): string {
-  const dataDir = (process.env.DATA_DIR || '').trim() || path.resolve(process.cwd(), 'data');
-  return path.resolve(dataDir, 'posted-products-dedup.json');
+function cleanEnvValue(raw: string | undefined): string {
+  let v = String(raw || '').trim();
+  while (
+    v.length >= 2 &&
+    ((v.startsWith('"') && v.endsWith('"')) ||
+      (v.startsWith("'") && v.endsWith("'")) ||
+      (v.startsWith('`') && v.endsWith('`')))
+  ) {
+    v = v.slice(1, -1).trim();
+  }
+  return v;
 }
 
 export function getPostCooldownDays(): number {
-  const raw = Number((process.env.POST_COOLDOWN_DAYS || '').trim());
+  const raw = Number(cleanEnvValue(process.env.POST_COOLDOWN_DAYS));
   if (Number.isFinite(raw) && raw > 0) {
-    return Math.min(365, Math.max(0.05, raw));
+    return Math.min(365, Math.max(1, Math.round(raw)));
   }
   return DEFAULT_COOLDOWN_DAYS;
 }
 
 export function getPostCooldownSeconds(): number {
-  return Math.max(60, Math.round(getPostCooldownDays() * 24 * 60 * 60));
+  const rawDays = Number(cleanEnvValue(process.env.POST_COOLDOWN_DAYS));
+  if (Number.isFinite(rawDays) && rawDays > 0) {
+    return Math.max(60, Math.round(rawDays * 24 * 60 * 60));
+  }
+  return DEFAULT_TTL_SECONDS;
 }
 
 function getUpstashConfig(): {url: string; token: string} | null {
-  const url = (process.env.UPSTASH_REDIS_REST_URL || '').trim().replace(/\/+$/, '');
-  const token = (process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
+  const url = cleanEnvValue(process.env.UPSTASH_REDIS_REST_URL).replace(/\/+$/, '');
+  const token = cleanEnvValue(process.env.UPSTASH_REDIS_REST_TOKEN);
   if (!url || !token) return null;
   if (!/^https?:\/\//i.test(url)) return null;
   return {url, token};
@@ -85,80 +67,12 @@ export function isUpstashDedupConfigured(): boolean {
   return Boolean(getUpstashConfig());
 }
 
-function loadLocalFallbackStoreOnce(): void {
-  if (localStoreLoaded) return;
-  localStoreLoaded = true;
-  const filePath = getLocalDedupFilePath();
-  try {
-    if (!fs.existsSync(filePath)) return;
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<LocalDedupFileSchema>;
-    if (!parsed || typeof parsed.entries !== 'object' || !parsed.entries) return;
-    const now = Date.now();
-    for (const [key, entry] of Object.entries(parsed.entries)) {
-      if (!entry || typeof entry.expiresAtMs !== 'number' || entry.expiresAtMs <= now) continue;
-      if (!entry.record || typeof entry.record !== 'object') continue;
-      localFallbackStore.set(key, entry);
-    }
-  } catch (err) {
-    console.warn(
-      `[DEDUP] Falha ao carregar histórico local (${filePath}): ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-}
-
-function schedulePersistLocalFallbackStore(): void {
-  if (localPersistTimer) return;
-  localPersistTimer = setTimeout(() => {
-    localPersistTimer = null;
-    persistLocalFallbackStoreSync();
-  }, 500);
-  if (typeof localPersistTimer.unref === 'function') {
-    localPersistTimer.unref();
-  }
-}
-
-function persistLocalFallbackStoreSync(): void {
-  const filePath = getLocalDedupFilePath();
-  try {
-    const now = Date.now();
-    for (const [key, entry] of localFallbackStore.entries()) {
-      if (entry.expiresAtMs <= now) {
-        localFallbackStore.delete(key);
-      }
-    }
-    while (localFallbackStore.size > LOCAL_MAX_ENTRIES) {
-      const oldestKey = localFallbackStore.keys().next().value;
-      if (oldestKey === undefined) break;
-      localFallbackStore.delete(oldestKey);
-    }
-
-    const dir = path.dirname(filePath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, {recursive: true});
-    }
-    const payload: LocalDedupFileSchema = {
-      version: 1,
-      updatedAt: new Date().toISOString(),
-      entries: Object.fromEntries(localFallbackStore.entries()),
-    };
-    const tmpPath = `${filePath}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
-    fs.renameSync(tmpPath, filePath);
-  } catch (err) {
-    console.warn(
-      `[DEDUP] Falha ao salvar histórico local (${filePath}): ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-}
-
 export function initPostedProductDedupStore(): void {
-  loadLocalFallbackStoreOnce();
   if (initLogged) return;
   initLogged = true;
 
   const upstash = getUpstashConfig();
-  const cooldownDays = getPostCooldownDays();
+  const ttlSeconds = getPostCooldownSeconds();
   if (upstash) {
     let hostLabel = 'upstash.io';
     try {
@@ -167,11 +81,11 @@ export function initPostedProductDedupStore(): void {
       // keep default
     }
     console.log(
-      `[DEDUP] Persistência externa Upstash Redis ativa (${hostLabel}) — cooldown=${cooldownDays} dia(s), repost automático em queda >= ${Math.round(PRICE_DROP_REPOST_THRESHOLD * 100)}%.`,
+      `[DEDUP] Upstash Redis exclusivo ativo (${hostLabel}) — trava atômica SET NX EX ${ttlSeconds} (${Math.round(ttlSeconds / 86400)} dia(s)).`,
     );
   } else {
-    console.warn(
-      `[DEDUP] AVISO: UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN não configuradas — usando fallback local (${getLocalDedupFilePath()}, ${localFallbackStore.size} registro(s) carregados, cooldown=${cooldownDays} dia(s)). Configure o Upstash Redis no Render para manter a trava anti-repostagem entre deploys e restarts.`,
+    console.error(
+      `[DEDUP] ERRO: UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN não configuradas! Configure as variáveis do Upstash Redis no Render para habilitar o controle anti-duplicidade atômico (SET NX EX ${ttlSeconds}).`,
     );
   }
 }
@@ -186,6 +100,13 @@ export function normalizeDedupStoreSlug(store?: string, url?: string): string {
   const combined = `${rawStore} ${rawUrl}`;
 
   if (
+    combined.includes('shopee') ||
+    combined.includes('shp.ee') ||
+    combined.includes('shope.ee')
+  ) {
+    return 'shopee';
+  }
+  if (
     combined.includes('mercadolivre') ||
     combined.includes('mercadolibre') ||
     combined.includes('mercado livre') ||
@@ -195,13 +116,6 @@ export function normalizeDedupStoreSlug(store?: string, url?: string): string {
   }
   if (combined.includes('amazon') || combined.includes('amzn.to') || combined.includes('a.co/')) {
     return 'amazon';
-  }
-  if (
-    combined.includes('shopee') ||
-    combined.includes('shp.ee') ||
-    combined.includes('shope.ee')
-  ) {
-    return 'shopee';
   }
   if (
     combined.includes('magalu') ||
@@ -219,8 +133,26 @@ export function normalizeDedupStoreSlug(store?: string, url?: string): string {
   if (combined.includes('casasbahia')) {
     return 'casasbahia';
   }
+  if (combined.includes('pontofrio') || combined.includes('ponto.com.br')) {
+    return 'ponto';
+  }
+  if (combined.includes('extra.com.br')) {
+    return 'extra';
+  }
   if (combined.includes('americanas')) {
     return 'americanas';
+  }
+  if (combined.includes('carrefour')) {
+    return 'carrefour';
+  }
+  if (combined.includes('terabyteshop') || combined.includes('terabyte')) {
+    return 'terabyte';
+  }
+  if (combined.includes('pichau')) {
+    return 'pichau';
+  }
+  if (combined.includes('netshoes')) {
+    return 'netshoes';
   }
 
   if (rawStore) {
@@ -245,22 +177,35 @@ export function normalizeDedupStoreSlug(store?: string, url?: string): string {
 }
 
 function buildCleanUrlFallbackId(parsed: URL): string {
+  // Always strip query string (?utm_*, ?af_siteid=*, etc.) and hash (#...)
   const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
   const cleanPath = parsed.pathname.replace(/\/+$/, '').toLowerCase() || '/';
-  const normalized = `${host}${cleanPath}`;
-  if (normalized.length <= 96 && /^[a-z0-9./_-]+$/.test(normalized)) {
-    return normalized.replace(/[^a-z0-9._-]+/g, '_');
+  const cleanUrlWithoutQuery = `${host}${cleanPath}`;
+  if (cleanUrlWithoutQuery.length <= 120 && /^[a-z0-9./_-]+$/.test(cleanUrlWithoutQuery)) {
+    return cleanUrlWithoutQuery;
   }
-  const hash = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 16);
+  const hash = crypto.createHash('sha256').update(cleanUrlWithoutQuery).digest('hex').slice(0, 16);
   const tail = cleanPath
     .split('/')
     .filter(Boolean)
     .pop()
     ?.replace(/[^a-z0-9]+/gi, '')
-    .slice(0, 18);
-  return tail ? `url_${tail.toLowerCase()}_${hash}` : `url_${hash}`;
+    .slice(0, 20);
+  return tail ? `${host}_${tail.toLowerCase()}_${hash}` : `${host}_${hash}`;
 }
 
+/**
+ * Extracts a normalized, tracking-free unique product key for Redis deduplication.
+ * Never uses the full URL with query params or volatile slugs when a product ID exists.
+ *
+ * Examples:
+ * - Shopee:        posted:shopee:{shop_id}.{item_id}
+ * - Amazon:        posted:amazon:{ASIN}
+ * - Mercado Livre: posted:mercadolivre:{MLB...}
+ * - Magalu:        posted:magalu:{code}
+ * - KaBuM!:        posted:kabum:{id}
+ * - Fallback:      posted:{store}:{clean_url_without_query_string}
+ */
 export function getCanonicalProductId(
   url: string,
   store?: string,
@@ -282,33 +227,39 @@ export function getCanonicalProductId(
   const fullHref = parsed.toString();
   const pathname = parsed.pathname;
 
-  // 1. Mercado Livre: extract MLBxxxxxxxxxx (catalog /p/MLB... or listing /MLB-... or wid=MLB...)
-  if (storeSlug === 'mercadolivre') {
-    const mlMatch =
-      pathname.match(/\/p\/(MLB-?\d{6,14})\b/i) ||
-      pathname.match(/\/(MLB-?\d{6,14})\b/i) ||
-      fullHref.match(/[?&#](?:wid|item_id|product_id)=(MLB-?\d{6,14})\b/i) ||
-      fullHref.match(/\b(MLB-?\d{6,14})\b/i);
-    if (mlMatch?.[1]) {
-      const canonicalId = mlMatch[1].toUpperCase().replace(/-/g, '');
+  // 1. Shopee: extract shop_id.item_id (regex -i\.(\d+\.\d+), /product/{shop}/{item}, /opaanlp/{shop}/{item}, etc.)
+  if (storeSlug === 'shopee') {
+    const directPairMatch =
+      pathname.match(/-i\.(\d+\.\d+)/i) || fullHref.match(/-i\.(\d+\.\d+)/i);
+    if (directPairMatch?.[1]) {
+      const canonicalId = directPairMatch[1];
       return {
         storeSlug,
         canonicalId,
-        redisKey: `posted:${storeSlug}:${canonicalId}`,
+        redisKey: `posted:shopee:${canonicalId}`,
         hasStrongId: true,
       };
     }
-    const shortMatch =
-      parsed.hostname.toLowerCase() === 'meli.la'
-        ? pathname.match(/^\/([A-Za-z0-9_-]{4,24})/)
-        : pathname.match(/^\/sec\/([A-Za-z0-9_-]{4,24})/i);
-    if (shortMatch?.[1]) {
-      const canonicalId = `SHORT_${shortMatch[1]}`;
+
+    const shopeeIds = extractShopeeIdsFromUrl(fullHref);
+    if (shopeeIds?.shopId && shopeeIds?.itemId) {
+      const canonicalId = `${shopeeIds.shopId}.${shopeeIds.itemId}`;
       return {
         storeSlug,
         canonicalId,
-        redisKey: `posted:${storeSlug}:${canonicalId}`,
-        hasStrongId: false,
+        redisKey: `posted:shopee:${canonicalId}`,
+        hasStrongId: true,
+      };
+    }
+
+    const shopeeItemOnly = pathname.match(/\/(\d{7,15})(?:\/|$)/);
+    if (shopeeItemOnly?.[1]) {
+      const canonicalId = shopeeItemOnly[1];
+      return {
+        storeSlug,
+        canonicalId,
+        redisKey: `posted:shopee:${canonicalId}`,
+        hasStrongId: true,
       };
     }
   }
@@ -326,51 +277,44 @@ export function getCanonicalProductId(
       return {
         storeSlug,
         canonicalId,
-        redisKey: `posted:${storeSlug}:${canonicalId}`,
+        redisKey: `posted:amazon:${canonicalId}`,
         hasStrongId: true,
       };
     }
   }
 
-  // 3. Shopee: extract shopId + itemId (or numeric product ID)
-  if (storeSlug === 'shopee') {
-    const shopeeIds = extractShopeeIdsFromUrl(fullHref);
-    if (shopeeIds?.shopId && shopeeIds?.itemId) {
-      const canonicalId = `${shopeeIds.shopId}_${shopeeIds.itemId}`;
+  // 3. Mercado Livre: extract MLBxxxxxxxxxx (/p/MLB..., /MLB-..., wid=MLB..., item_id=MLB...)
+  if (storeSlug === 'mercadolivre') {
+    const mlMatch =
+      pathname.match(/\/p\/(MLB-?\d{6,14})\b/i) ||
+      pathname.match(/\/(MLB-?\d{6,14})\b/i) ||
+      fullHref.match(/[?&#](?:wid|item_id|product_id)=(MLB-?\d{6,14})\b/i) ||
+      fullHref.match(/\b(MLB-?\d{6,14})\b/i);
+    if (mlMatch?.[1]) {
+      const canonicalId = mlMatch[1].toUpperCase().replace(/-/g, '');
       return {
         storeSlug,
         canonicalId,
-        redisKey: `posted:${storeSlug}:${canonicalId}`,
+        redisKey: `posted:mercadolivre:${canonicalId}`,
         hasStrongId: true,
       };
     }
-    const shopeeItemOnly = pathname.match(/\/(\d{7,15})(?:\/|$)/);
-    if (shopeeItemOnly?.[1]) {
-      const canonicalId = shopeeItemOnly[1];
+    const shortMatch =
+      parsed.hostname.toLowerCase() === 'meli.la'
+        ? pathname.match(/^\/([A-Za-z0-9_-]{4,24})/)
+        : pathname.match(/^\/sec\/([A-Za-z0-9_-]{4,24})/i);
+    if (shortMatch?.[1]) {
+      const canonicalId = `SHORT_${shortMatch[1]}`;
       return {
         storeSlug,
         canonicalId,
-        redisKey: `posted:${storeSlug}:${canonicalId}`,
-        hasStrongId: true,
-      };
-    }
-  }
-
-  // 4. KaBuM: /produto/<id>
-  if (storeSlug === 'kabum') {
-    const kabumMatch = pathname.match(/\/produto\/(\d{3,14})\b/i);
-    if (kabumMatch?.[1]) {
-      const canonicalId = kabumMatch[1];
-      return {
-        storeSlug,
-        canonicalId,
-        redisKey: `posted:${storeSlug}:${canonicalId}`,
-        hasStrongId: true,
+        redisKey: `posted:mercadolivre:${canonicalId}`,
+        hasStrongId: false,
       };
     }
   }
 
-  // 5. Magalu: /p/<alphanumeric_id>/
+  // 4. Magalu (magazineluiza.com.br / magazinevoce.com.br): /p/<alphanumeric_id>/
   if (storeSlug === 'magalu') {
     const magaluMatch = pathname.match(/\/p\/([a-z0-9]{5,16})(?:\/|$)/i);
     if (magaluMatch?.[1]) {
@@ -378,7 +322,21 @@ export function getCanonicalProductId(
       return {
         storeSlug,
         canonicalId,
-        redisKey: `posted:${storeSlug}:${canonicalId}`,
+        redisKey: `posted:magalu:${canonicalId}`,
+        hasStrongId: true,
+      };
+    }
+  }
+
+  // 5. KaBuM!: /produto/<id>
+  if (storeSlug === 'kabum') {
+    const kabumMatch = pathname.match(/\/produto\/(\d{3,14})\b/i);
+    if (kabumMatch?.[1]) {
+      const canonicalId = kabumMatch[1];
+      return {
+        storeSlug,
+        canonicalId,
+        redisKey: `posted:kabum:${canonicalId}`,
         hasStrongId: true,
       };
     }
@@ -392,13 +350,69 @@ export function getCanonicalProductId(
       return {
         storeSlug,
         canonicalId,
+        redisKey: `posted:aliexpress:${canonicalId}`,
+        hasStrongId: true,
+      };
+    }
+  }
+
+  // 7. Casas Bahia / Ponto / Extra: /p/<numeric_id> or -<numeric_id>/p
+  if (storeSlug === 'casasbahia' || storeSlug === 'ponto' || storeSlug === 'extra') {
+    const viaMatch =
+      pathname.match(/\/p\/(\d{5,15})(?:\/|$)/i) ||
+      pathname.match(/-(\d{5,15})\/p(?:\/|$)/i) ||
+      pathname.match(/\/(\d{6,15})(?:\/|$)/);
+    if (viaMatch?.[1]) {
+      const canonicalId = viaMatch[1];
+      return {
+        storeSlug,
+        canonicalId,
         redisKey: `posted:${storeSlug}:${canonicalId}`,
         hasStrongId: true,
       };
     }
   }
 
-  // 7. Generic fallback: clean URL without query string (?) and without hash (#)
+  // 8. Americanas / Terabyte / Carrefour / Netshoes
+  if (storeSlug === 'americanas' || storeSlug === 'terabyte') {
+    const prodMatch = pathname.match(/\/produto\/(\d{3,15})\b/i);
+    if (prodMatch?.[1]) {
+      const canonicalId = prodMatch[1];
+      return {
+        storeSlug,
+        canonicalId,
+        redisKey: `posted:${storeSlug}:${canonicalId}`,
+        hasStrongId: true,
+      };
+    }
+  }
+  if (storeSlug === 'carrefour') {
+    const carfMatch =
+      pathname.match(/-(\d{6,15})\/p(?:\/|$)/i) || pathname.match(/\/p\/(\d{6,15})(?:\/|$)/i);
+    if (carfMatch?.[1]) {
+      const canonicalId = carfMatch[1];
+      return {
+        storeSlug,
+        canonicalId,
+        redisKey: `posted:carrefour:${canonicalId}`,
+        hasStrongId: true,
+      };
+    }
+  }
+  if (storeSlug === 'netshoes') {
+    const skuMatch = pathname.match(/\/([a-z0-9]{3}-\d{4}-\d{3})(?:\/|$)/i);
+    if (skuMatch?.[1]) {
+      const canonicalId = skuMatch[1].toUpperCase();
+      return {
+        storeSlug,
+        canonicalId,
+        redisKey: `posted:netshoes:${canonicalId}`,
+        hasStrongId: true,
+      };
+    }
+  }
+
+  // 9. Clean fallback: URL without query string (?) and without hash (#)
   const fallbackId = buildCleanUrlFallbackId(parsed);
   return {
     storeSlug,
@@ -408,16 +422,34 @@ export function getCanonicalProductId(
   };
 }
 
+export function extractFirstProductUrlFromText(text?: string | null): string | null {
+  const raw = String(text || '');
+  if (!raw) return null;
+  const matches = raw.match(/https?:\/\/[^\s<>"'\])]+/gi) || [];
+  for (const m of matches) {
+    const cleaned = m.replace(/[.,;!?)]+$/, '').trim();
+    if (!cleaned) continue;
+    if (/chat\.whatsapp\.com|whatsapp\.com\/channel|t\.me\/|megaachados027/i.test(cleaned)) {
+      continue;
+    }
+    return cleaned;
+  }
+  return null;
+}
+
 export function resolveBestCanonicalProductId(
   primaryUrl?: string | null,
   secondaryUrl?: string | null,
   store?: string,
+  extraFallbackText?: string | null,
 ): CanonicalProductIdentity | null {
-  const first = primaryUrl ? getCanonicalProductId(primaryUrl, store) : null;
-  if (first?.hasStrongId) return first;
-  const second = secondaryUrl ? getCanonicalProductId(secondaryUrl, store) : null;
-  if (second?.hasStrongId) return second;
-  return first || second;
+  const candidates = [primaryUrl, secondaryUrl, extractFirstProductUrlFromText(extraFallbackText)]
+    .map((u) => (u ? getCanonicalProductId(u, store) : null))
+    .filter((id): id is CanonicalProductIdentity => Boolean(id));
+
+  const strong = candidates.find((c) => c.hasStrongId);
+  if (strong) return strong;
+  return candidates[0] || null;
 }
 
 async function runUpstashCommand<T = unknown>(command: Array<string | number>): Promise<T | null> {
@@ -446,119 +478,106 @@ async function runUpstashCommand<T = unknown>(command: Array<string | number>): 
   return (data.result ?? null) as T | null;
 }
 
-async function readPostedRecord(redisKey: string): Promise<PostedProductRecord | null> {
-  loadLocalFallbackStoreOnce();
+/**
+ * Non-mutating read check against Upstash Redis (EXISTS key).
+ * Useful to filter already-posted products BEFORE downloading images or enqueueing.
+ */
+export async function isProductPostedInRedis(input: {
+  url?: string | null;
+  fallbackUrl?: string | null;
+  store?: string;
+  textFallback?: string | null;
+}): Promise<{posted: boolean; redisKey: string | null; canonicalId: string | null}> {
+  initPostedProductDedupStore();
 
-  const upstash = getUpstashConfig();
-  if (upstash) {
-    try {
-      const rawVal = await runUpstashCommand<string | null>(['GET', redisKey]);
-      if (rawVal === null || rawVal === undefined) {
-        return null;
-      }
-      if (typeof rawVal === 'string') {
-        try {
-          const parsed = JSON.parse(rawVal) as Partial<PostedProductRecord>;
-          if (parsed && typeof parsed === 'object') {
-            return {
-              title: String(parsed.title || ''),
-              price:
-                typeof parsed.price === 'number' && Number.isFinite(parsed.price) && parsed.price > 0
-                  ? parsed.price
-                  : null,
-              postedAt: String(parsed.postedAt || new Date().toISOString()),
-              store: String(parsed.store || ''),
-              canonicalId: String(parsed.canonicalId || ''),
-              url: typeof parsed.url === 'string' ? parsed.url : undefined,
-            };
-          }
-        } catch {
-          return {
-            title: '',
-            price: null,
-            postedAt: new Date().toISOString(),
-            store: '',
-            canonicalId: redisKey,
-          };
+  const identity = resolveBestCanonicalProductId(
+    input.url,
+    input.fallbackUrl,
+    input.store,
+    input.textFallback,
+  );
+  if (!identity) {
+    return {posted: false, redisKey: null, canonicalId: null};
+  }
+
+  const cfg = getUpstashConfig();
+  if (!cfg) {
+    return {posted: false, redisKey: identity.redisKey, canonicalId: identity.canonicalId};
+  }
+
+  try {
+    const exists = await runUpstashCommand<number>(['EXISTS', identity.redisKey]);
+    return {
+      posted: exists === 1,
+      redisKey: identity.redisKey,
+      canonicalId: identity.canonicalId,
+    };
+  } catch (err) {
+    console.error(
+      `[DEDUP] Erro ao consultar EXISTS no Redis para ${identity.redisKey}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return {posted: false, redisKey: identity.redisKey, canonicalId: identity.canonicalId};
+  }
+}
+
+/**
+ * Batch non-mutating check against Upstash Redis using a single MGET call.
+ * Returns a Set of redisKeys that already exist in Redis.
+ */
+export async function getExistingRedisProductKeys(keys: string[]): Promise<Set<string>> {
+  initPostedProductDedupStore();
+  const uniqueKeys = Array.from(new Set(keys.filter(Boolean)));
+  const existing = new Set<string>();
+  if (uniqueKeys.length === 0) return existing;
+
+  const cfg = getUpstashConfig();
+  if (!cfg) return existing;
+
+  try {
+    const values = await runUpstashCommand<Array<string | null>>(['MGET', ...uniqueKeys]);
+    if (Array.isArray(values)) {
+      for (let i = 0; i < uniqueKeys.length; i++) {
+        if (values[i] !== null && values[i] !== undefined) {
+          existing.add(uniqueKeys[i]);
         }
       }
-      return null;
-    } catch (err) {
-      console.error(
-        `[DEDUP] Erro de rede ao consultar Upstash Redis (${redisKey}): ${err instanceof Error ? err.message : String(err)} — consultando cache local em memória.`,
-      );
     }
+  } catch (err) {
+    console.error(
+      `[DEDUP] Erro ao consultar MGET (${uniqueKeys.length} chaves) no Upstash Redis: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
-
-  const localEntry = localFallbackStore.get(redisKey);
-  if (!localEntry) return null;
-  if (localEntry.expiresAtMs <= Date.now()) {
-    localFallbackStore.delete(redisKey);
-    return null;
-  }
-  return localEntry.record;
+  return existing;
 }
 
-async function writePostedRecord(
-  redisKey: string,
-  record: PostedProductRecord,
-  ttlSeconds: number,
-): Promise<void> {
-  loadLocalFallbackStoreOnce();
-
-  // Always update local in-memory/file mirror too so transient Redis errors don't allow instant duplicates
-  localFallbackStore.set(redisKey, {
-    expiresAtMs: Date.now() + ttlSeconds * 1000,
-    record,
-  });
-
-  const upstash = getUpstashConfig();
-  if (upstash) {
-    try {
-      await runUpstashCommand(['SET', redisKey, JSON.stringify(record), 'EX', ttlSeconds]);
-      return;
-    } catch (err) {
-      console.error(
-        `[DEDUP] Erro de rede ao gravar chave no Upstash Redis (${redisKey}): ${err instanceof Error ? err.message : String(err)} — mantido no fallback local.`,
-      );
-    }
-  }
-
-  schedulePersistLocalFallbackStore();
-}
-
-async function withKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  const prev = inFlightKeyLocks.get(key) || Promise.resolve();
-  let release!: () => void;
-  const next = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const chained = prev.then(() => next);
-  inFlightKeyLocks.set(key, chained);
-
-  await prev.catch(() => undefined);
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (inFlightKeyLocks.get(key) === chained) {
-      inFlightKeyLocks.delete(key);
-    }
-  }
-}
-
+/**
+ * Atomic Redis lock executed BEFORE dispatching an offer to any channel (WhatsApp/Telegram/Webhook).
+ * Uses: SET <key> "1" NX EX 604800
+ *
+ * - If Redis returns "OK": key was created atomically -> LIBERADA (nova no Redis).
+ * - If Redis returns null/false: key already exists -> BLOQUEADA (duplicada) -> caller MUST abort immediately.
+ */
 export async function checkAndReserveProductForPost(input: {
   url?: string | null;
   fallbackUrl?: string | null;
   store?: string;
   title: string;
   price?: number | null;
+  textFallback?: string | null;
   forceAllow?: boolean;
 }): Promise<DedupCheckResult> {
   initPostedProductDedupStore();
 
-  const identity = resolveBestCanonicalProductId(input.url, input.fallbackUrl, input.store);
+  const identity = resolveBestCanonicalProductId(
+    input.url,
+    input.fallbackUrl,
+    input.store,
+    input.textFallback,
+  );
   if (!identity) {
+    console.warn(
+      `[DEDUP] Nenhuma URL válida encontrada para gerar chave ("${String(input.title || '').slice(0, 60)}") — seguindo sem chave.`,
+    );
     return {
       allowed: true,
       reason: 'no_key',
@@ -568,82 +587,82 @@ export async function checkAndReserveProductForPost(input: {
     };
   }
 
-  return await withKeyLock(identity.redisKey, async () => {
-    const existing = await readPostedRecord(identity.redisKey);
-    const incomingPrice =
-      typeof input.price === 'number' && Number.isFinite(input.price) && input.price > 0
-        ? Math.round(input.price * 100) / 100
-        : null;
-    const ttlSeconds = getPostCooldownSeconds();
+  const ttlSeconds = getPostCooldownSeconds();
+  const cfg = getUpstashConfig();
 
-    if (existing && !input.forceAllow) {
-      const prevPrice =
-        typeof existing.price === 'number' && Number.isFinite(existing.price) && existing.price > 0
-          ? existing.price
-          : null;
-
-      if (prevPrice && incomingPrice && incomingPrice < prevPrice) {
-        const dropRatio = (prevPrice - incomingPrice) / prevPrice;
-        if (dropRatio >= PRICE_DROP_REPOST_THRESHOLD) {
-          const dropPct = Math.round(dropRatio * 100);
-          const updatedRecord: PostedProductRecord = {
-            title: String(input.title || existing.title || '').slice(0, 180),
-            price: incomingPrice,
-            postedAt: new Date().toISOString(),
-            store: identity.storeSlug,
-            canonicalId: identity.canonicalId,
-            url: input.url || input.fallbackUrl || existing.url,
-          };
-          await writePostedRecord(identity.redisKey, updatedRecord, ttlSeconds);
-          console.log(
-            `[DEDUP] Queda real de preço (-${dropPct}%: R$ ${prevPrice.toFixed(2)} -> R$ ${incomingPrice.toFixed(2)}) para ${identity.canonicalId} — permitindo repostagem e atualizando TTL (${getPostCooldownDays()}d).`,
-          );
-          return {
-            allowed: true,
-            reason: 'price_drop',
-            redisKey: identity.redisKey,
-            canonicalId: identity.canonicalId,
-            storeSlug: identity.storeSlug,
-            existing,
-            previousPrice: prevPrice,
-            priceDropPercent: dropPct,
-          };
-        }
-      }
-
-      console.log(
-        `[DEDUP] Produto já postado recentemente, ignorando: ${identity.canonicalId} (chave=${identity.redisKey})`,
-      );
-      return {
-        allowed: false,
-        reason: 'already_posted',
-        redisKey: identity.redisKey,
-        canonicalId: identity.canonicalId,
-        storeSlug: identity.storeSlug,
-        existing,
-        previousPrice: prevPrice,
-      };
-    }
-
-    const newRecord: PostedProductRecord = {
-      title: String(input.title || '').slice(0, 180),
-      price: incomingPrice,
-      postedAt: new Date().toISOString(),
-      store: identity.storeSlug,
-      canonicalId: identity.canonicalId,
-      url: input.url || input.fallbackUrl || undefined,
-    };
-    await writePostedRecord(identity.redisKey, newRecord, ttlSeconds);
-
+  if (!cfg) {
+    console.error(
+      `[DEDUP] Chave=${identity.redisKey} | BLOQUEADA (Upstash Redis não configurado — defina UPSTASH_REDIS_REST_URL e UPSTASH_REDIS_REST_TOKEN no Render).`,
+    );
     return {
-      allowed: true,
-      reason: existing ? 'forced' : 'new',
+      allowed: false,
+      reason: 'redis_unavailable',
       redisKey: identity.redisKey,
       canonicalId: identity.canonicalId,
       storeSlug: identity.storeSlug,
-      existing,
     };
-  });
+  }
+
+  try {
+    if (input.forceAllow) {
+      await runUpstashCommand<string | null>(['SET', identity.redisKey, '1', 'EX', ttlSeconds]);
+      console.log(
+        `[DEDUP] Chave=${identity.redisKey} | LIBERADA (reenvio forçado no Redis, TTL=${ttlSeconds}s) | Oferta="${String(input.title || '').slice(0, 60)}"`,
+      );
+      return {
+        allowed: true,
+        reason: 'forced',
+        redisKey: identity.redisKey,
+        canonicalId: identity.canonicalId,
+        storeSlug: identity.storeSlug,
+      };
+    }
+
+    // Atomic check-and-set: SET key "1" NX EX 604800
+    const setResult = await runUpstashCommand<string | null>([
+      'SET',
+      identity.redisKey,
+      '1',
+      'NX',
+      'EX',
+      ttlSeconds,
+    ]);
+
+    if (setResult === 'OK') {
+      console.log(
+        `[DEDUP] Chave=${identity.redisKey} | LIBERADA (nova no Redis, TTL=${ttlSeconds}s) | Oferta="${String(input.title || '').slice(0, 60)}"`,
+      );
+      return {
+        allowed: true,
+        reason: 'new',
+        redisKey: identity.redisKey,
+        canonicalId: identity.canonicalId,
+        storeSlug: identity.storeSlug,
+      };
+    }
+
+    console.log(
+      `[DEDUP] Chave=${identity.redisKey} | BLOQUEADA (duplicada) | Oferta="${String(input.title || '').slice(0, 60)}"`,
+    );
+    return {
+      allowed: false,
+      reason: 'already_posted',
+      redisKey: identity.redisKey,
+      canonicalId: identity.canonicalId,
+      storeSlug: identity.storeSlug,
+    };
+  } catch (err) {
+    console.error(
+      `[DEDUP] Chave=${identity.redisKey} | BLOQUEADA (erro de conexão no Upstash Redis: ${err instanceof Error ? err.message : String(err)}) — abortando envio para evitar duplicidade.`,
+    );
+    return {
+      allowed: false,
+      reason: 'redis_unavailable',
+      redisKey: identity.redisKey,
+      canonicalId: identity.canonicalId,
+      storeSlug: identity.storeSlug,
+    };
+  }
 }
 
 export async function recordProductPosted(input: {
@@ -652,27 +671,32 @@ export async function recordProductPosted(input: {
   store?: string;
   title: string;
   price?: number | null;
+  textFallback?: string | null;
 }): Promise<CanonicalProductIdentity | null> {
   initPostedProductDedupStore();
 
-  const identity = resolveBestCanonicalProductId(input.url, input.fallbackUrl, input.store);
+  const identity = resolveBestCanonicalProductId(
+    input.url,
+    input.fallbackUrl,
+    input.store,
+    input.textFallback,
+  );
   if (!identity) return null;
 
-  await withKeyLock(identity.redisKey, async () => {
-    const incomingPrice =
-      typeof input.price === 'number' && Number.isFinite(input.price) && input.price > 0
-        ? Math.round(input.price * 100) / 100
-        : null;
-    const record: PostedProductRecord = {
-      title: String(input.title || '').slice(0, 180),
-      price: incomingPrice,
-      postedAt: new Date().toISOString(),
-      store: identity.storeSlug,
-      canonicalId: identity.canonicalId,
-      url: input.url || input.fallbackUrl || undefined,
-    };
-    await writePostedRecord(identity.redisKey, record, getPostCooldownSeconds());
-  });
+  const cfg = getUpstashConfig();
+  if (!cfg) return identity;
+
+  const ttlSeconds = getPostCooldownSeconds();
+  try {
+    await runUpstashCommand<string | null>(['SET', identity.redisKey, '1', 'EX', ttlSeconds]);
+    console.log(
+      `[DEDUP] Chave=${identity.redisKey} | REGISTRADA no Redis (TTL=${ttlSeconds}s) | Oferta="${String(input.title || '').slice(0, 60)}"`,
+    );
+  } catch (err) {
+    console.error(
+      `[DEDUP] Erro ao registrar chave no Upstash Redis (${identity.redisKey}): ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 
   return identity;
 }

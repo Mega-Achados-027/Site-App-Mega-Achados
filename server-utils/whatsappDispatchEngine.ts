@@ -72,9 +72,8 @@ import {
 } from './whatsappDirect.ts';
 import {
   checkAndReserveProductForPost,
-  extractLowestBrlPriceFromPromoText,
   initPostedProductDedupStore,
-  recordProductPosted,
+  isProductPostedInRedis,
 } from './postedProductDedupStore.ts';
 import {isPendingMirrorJid, mirrorNamesMatch} from './whatsappMirrorConfigStore.ts';
 
@@ -105,6 +104,8 @@ type WhatsappQueuedGroupItem =
       enqueuedAtMs: number;
       consecutiveFailures: number;
       telegramAlreadySent?: boolean;
+      dedupLockAcquired?: boolean;
+      forceAllow?: boolean;
     }
   | {
       kind: 'mirror';
@@ -115,12 +116,16 @@ type WhatsappQueuedGroupItem =
       message: string;
       baseMessageWithoutFooter?: string;
       appendFooter?: boolean;
+      primaryProductUrl?: string;
+      fallbackProductUrl?: string;
+      storeName?: string;
       imageBuffer?: Buffer | null;
       imageMimetype?: string | null;
       mediaOwnerMessageId?: string | null;
       enqueuedAtMs: number;
       consecutiveFailures: number;
       telegramAlreadySent?: boolean;
+      dedupLockAcquired?: boolean;
     };
 
 interface SingleDispatchOutcome {
@@ -131,6 +136,8 @@ interface SingleDispatchOutcome {
   telegramSent: boolean;
   discardImmediately?: boolean;
   isCryptoGroupError?: boolean;
+  dedupBlocked?: boolean;
+  dedupLockAcquired?: boolean;
 }
 
 const WHATSAPP_QUEUE_MIN_DELAY_SEC = 30;
@@ -186,8 +193,6 @@ function applyMirrorFooter(
   return `${cleanBody}\n\n${activeFooter}`;
 }
 
-const MIRROR_DEDUPE_TTL_MS = 6 * 60 * 60 * 1000;
-
 export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
   const {
     getState,
@@ -202,7 +207,6 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
   const whatsappGroupQueue: WhatsappQueuedGroupItem[] = [];
   const whatsappGroupQueueIds = new Set<string>();
   const whatsappDealAutoRetryCount = new Map<string, number>();
-  const mirroredPromoDedupeMap = new Map<string, number>();
 
   // Strict FIFO sequential ingress queue for incoming mirrored messages (1 message processed at a time)
   type IncomingMirrorJob = {
@@ -351,7 +355,12 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
   async function dispatchSingleDealToWhatsappGroup(
     deal: AnnouncedDeal,
     entryId: string,
-    options?: {skipTelegram?: boolean; attemptNumber?: number},
+    options?: {
+      skipTelegram?: boolean;
+      attemptNumber?: number;
+      dedupLockAcquired?: boolean;
+      forceAllow?: boolean;
+    },
   ): Promise<SingleDispatchOutcome> {
     const state = getState();
     const groupName = (state.botConfig.whatsappGroupName || 'Grupo VIP Mega Achados 027').trim();
@@ -536,6 +545,33 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       };
     }
 
+    let dedupLockAcquired = Boolean(options?.dedupLockAcquired);
+    if (!isUnshortenedMlDeal && !dedupLockAcquired) {
+      const atomicLock = await checkAndReserveProductForPost({
+        url: effectiveDeal.rawUrl,
+        fallbackUrl: effectiveDeal.affiliateUrl,
+        store: effectiveDeal.storeId || effectiveDeal.storeName,
+        title: effectiveDeal.productName,
+        forceAllow: Boolean(options?.forceAllow),
+      });
+      if (!atomicLock.allowed) {
+        state.groupForwardLog = (state.groupForwardLog || []).filter(
+          (e) => e.id !== entryId && e.dealId !== effectiveDeal.id,
+        );
+        saveState(state);
+        broadcast('groupForwardLog:synced', state.groupForwardLog);
+        return {
+          whatsappConfigured: Boolean(groupJid || parsedWebhook),
+          whatsappSent: false,
+          whatsappError: `BLOQUEADA (duplicada no Redis: ${atomicLock.redisKey || 'n/a'})`,
+          telegramSent: false,
+          discardImmediately: true,
+          dedupBlocked: true,
+        };
+      }
+      dedupLockAcquired = true;
+    }
+
     const {message, periodKeyToCommit} = applyFirstPeriodGreeting(baseMessage);
     let status: GroupForwardEntry['status'] = 'ready_for_group';
     const hasDirectQrReady = canAutoHealWhatsappDirect() && Boolean(groupJid);
@@ -699,15 +735,7 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       }
     }
 
-    if (waSentOk || telegramSent) {
-      await recordProductPosted({
-        url: effectiveDeal.rawUrl,
-        fallbackUrl: effectiveDeal.affiliateUrl,
-        store: effectiveDeal.storeId || effectiveDeal.storeName,
-        title: effectiveDeal.productName,
-        price: effectiveDeal.announcedPrice,
-      });
-    }
+    // Atomic Redis lock (SET key "1" NX EX 604800) was already acquired BEFORE channel dispatch.
 
     const currentLog = Array.isArray(state.groupForwardLog) ? state.groupForwardLog : [];
     const logIdx = currentLog.findIndex((e) => e.id === entryId || e.dealId === effectiveDeal.id);
@@ -759,6 +787,7 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         waErrorCode === 401 ||
         waErrorCode === 403 ||
         waErrorCode === 404,
+      dedupLockAcquired,
     };
   }
 
@@ -963,18 +992,25 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
               ? dispatchSingleDealToWhatsappGroup(item.deal, item.entryId, {
                   skipTelegram: item.telegramAlreadySent,
                   attemptNumber,
+                  dedupLockAcquired: item.dedupLockAcquired,
+                  forceAllow: item.forceAllow,
                 })
               : dispatchMirroredPromoToWhatsappGroup({
                   mirrorEntryId: item.mirrorEntryId,
                   sourceMessageId: item.sourceMessageId,
+                  title: item.title,
                   message: item.message,
                   baseMessageWithoutFooter: item.baseMessageWithoutFooter,
                   appendFooter: item.appendFooter,
+                  primaryProductUrl: item.primaryProductUrl,
+                  fallbackProductUrl: item.fallbackProductUrl,
+                  storeName: item.storeName,
                   imageBuffer: item.imageBuffer,
                   imageMimetype: item.imageMimetype,
                   mediaOwnerMessageId: item.mediaOwnerMessageId,
                   skipTelegram: item.telegramAlreadySent,
                   attemptNumber,
+                  dedupLockAcquired: item.dedupLockAcquired,
                 });
 
           itemOutcome = await raceWithSendTimeout<SingleDispatchOutcome>(
@@ -1012,7 +1048,14 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         const tgSucceeded = Boolean(itemOutcome?.telegramSent);
         const overallSuccess = waConfigured ? waSucceeded : tgSucceeded;
 
-        if (overallSuccess) {
+        if (itemOutcome?.dedupBlocked) {
+          // Product already locked in Redis (SET NX returned null) — abort cleanly without counting as socket error
+          whatsappQueueStatus = {
+            ...whatsappQueueStatus,
+            pendingCount: whatsappGroupQueue.length,
+          };
+          broadcastWhatsappQueueStatus();
+        } else if (overallSuccess) {
           consecutiveWhatsappQueueFailures = 0;
           if (item.kind === 'deal') {
             whatsappDealAutoRetryCount.delete(item.deal.id);
@@ -1073,6 +1116,7 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
               ...item,
               consecutiveFailures: nextFailures,
               telegramAlreadySent: item.telegramAlreadySent || tgSucceeded,
+              dedupLockAcquired: Boolean(item.dedupLockAcquired || itemOutcome?.dedupLockAcquired),
             };
             if (!whatsappGroupQueueIds.has(retriedItem.queueKey)) {
               whatsappGroupQueueIds.add(retriedItem.queueKey);
@@ -1564,17 +1608,19 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         continue;
       }
 
-      // External persistent deduplication (Upstash Redis / local fallback) before queueing/dispatching
-      const dedupCheck = await checkAndReserveProductForPost({
-        url: deal.rawUrl,
-        fallbackUrl: deal.affiliateUrl,
-        store: deal.storeId || deal.storeName,
-        title: deal.productName,
-        price: deal.announcedPrice,
-        forceAllow: Boolean(options?.force),
-      });
-      if (!dedupCheck.allowed) {
-        continue;
+      // Non-mutating Redis pre-check before queueing (the atomic SET NX EX 604800 runs right before dispatch)
+      if (!options?.force) {
+        const preCheck = await isProductPostedInRedis({
+          url: deal.rawUrl,
+          fallbackUrl: deal.affiliateUrl,
+          store: deal.storeId || deal.storeName,
+        });
+        if (preCheck.posted) {
+          console.log(
+            `[DEDUP] Chave=${preCheck.redisKey} | BLOQUEADA (duplicada — filtro pré-fila Radar) | Oferta="${deal.productName.slice(0, 60)}"`,
+          );
+          continue;
+        }
       }
 
       const lastAttemptDetail = canAutoDispatch
@@ -1611,6 +1657,8 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
           enqueuedAtMs: enqNow,
           consecutiveFailures: 0,
           telegramAlreadySent: false,
+          dedupLockAcquired: false,
+          forceAllow: Boolean(options?.force),
         });
         markQueueHasPendingItem(enqNow);
         enqueuedCount++;
@@ -1993,14 +2041,19 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
   async function dispatchMirroredPromoToWhatsappGroup(opts: {
     mirrorEntryId: string;
     sourceMessageId: string;
+    title?: string;
     message: string;
     baseMessageWithoutFooter?: string;
     appendFooter?: boolean;
+    primaryProductUrl?: string;
+    fallbackProductUrl?: string;
+    storeName?: string;
     imageBuffer?: Buffer | null;
     imageMimetype?: string | null;
     mediaOwnerMessageId?: string | null;
     skipTelegram?: boolean;
     attemptNumber?: number;
+    dedupLockAcquired?: boolean;
   }): Promise<SingleDispatchOutcome> {
     const state = getState();
     const groupJid = String(state.botConfig.whatsappGroupJid || '').trim();
@@ -2079,6 +2132,33 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         telegramSent: Boolean(opts.skipTelegram),
         discardImmediately: true,
       };
+    }
+
+    // Atomic Redis lock (SET key "1" NX EX 604800) IMMEDIATELY before sending to any channel
+    let dedupLockAcquired = Boolean(opts.dedupLockAcquired);
+    if (!dedupLockAcquired) {
+      const atomicLock = await checkAndReserveProductForPost({
+        url: opts.primaryProductUrl,
+        fallbackUrl: opts.fallbackProductUrl,
+        store: opts.storeName,
+        title: opts.title || opts.sourceMessageId,
+        textFallback: upgraded.text,
+      });
+      if (!atomicLock.allowed) {
+        updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
+          status: 'failed',
+          detail: `BLOQUEADA (duplicada no Redis: ${atomicLock.redisKey || 'n/a'})`,
+        });
+        return {
+          whatsappConfigured,
+          whatsappSent: false,
+          whatsappError: `BLOQUEADA (duplicada no Redis: ${atomicLock.redisKey || 'n/a'})`,
+          telegramSent: false,
+          discardImmediately: true,
+          dedupBlocked: true,
+        };
+      }
+      dedupLockAcquired = true;
     }
 
     const {message: messageToSend, periodKeyToCommit} = applyFirstPeriodGreeting(upgraded.text);
@@ -2221,6 +2301,7 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       isCryptoGroupError: waIsCryptoGroupError,
       discardImmediately:
         waIsCryptoGroupError || waErrorCode === 401 || waErrorCode === 403 || waErrorCode === 404,
+      dedupLockAcquired,
     };
   }
 
@@ -2307,6 +2388,7 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
 
     if (!whatsappGroupQueueIds.has(entryId)) {
       const enqNow = Date.now();
+      const primaryLink = opts.convertedLinks[0];
       whatsappGroupQueueIds.add(entryId);
       whatsappGroupQueue.push({
         kind: 'mirror',
@@ -2317,12 +2399,16 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         message: opts.convertedMessage,
         baseMessageWithoutFooter: opts.baseMessageWithoutFooter,
         appendFooter: opts.appendFooter,
+        primaryProductUrl: primaryLink?.resolvedUrl,
+        fallbackProductUrl: primaryLink?.originalUrl || primaryLink?.convertedUrl,
+        storeName: primaryLink?.storeName,
         imageBuffer: isolatedImageBuffer,
         imageMimetype: isolatedImageBuffer ? opts.imageMimetype || 'image/jpeg' : null,
         mediaOwnerMessageId: isolatedMediaOwnerId,
         enqueuedAtMs: enqNow,
         consecutiveFailures: 0,
         telegramAlreadySent: false,
+        dedupLockAcquired: false,
       });
       markQueueHasPendingItem(enqNow);
       whatsappQueueStatus = {
@@ -2468,27 +2554,7 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     return {clearedCount};
   }
 
-  function pruneMirrorDedupeMap(now: number) {
-    for (const [key, ts] of mirroredPromoDedupeMap.entries()) {
-      if (now - ts > MIRROR_DEDUPE_TTL_MS) {
-        mirroredPromoDedupeMap.delete(key);
-      }
-    }
-    while (mirroredPromoDedupeMap.size > 2000) {
-      const oldestKey = mirroredPromoDedupeMap.keys().next().value;
-      if (oldestKey === undefined) break;
-      mirroredPromoDedupeMap.delete(oldestKey);
-    }
-  }
-
   async function processIncomingMirrorSource(opts: IncomingMirrorJob): Promise<void> {
-    const now = Date.now();
-    pruneMirrorDedupeMap(now);
-
-    const msgDedupeKey = `msgid:${opts.sourceJid}:${opts.messageId}`;
-    if (mirroredPromoDedupeMap.has(msgDedupeKey)) return;
-    mirroredPromoDedupeMap.set(msgDedupeKey, now);
-
     const rawIncomingText = String(opts.text || '').trim();
     if (!rawIncomingText) return;
     if (opts.onlyWithConvertedAffiliateLink && !/https?:\/\//i.test(rawIncomingText)) {
@@ -2584,17 +2650,27 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         continue;
       }
 
-      const promoFingerprint =
-        conversion.convertedLinks.length > 0
-          ? `urls:${conversion.convertedLinks
-              .map((l) => l.resolvedUrl.toLowerCase())
-              .sort()
-              .join('|')}`
-          : `txt:${conversion.convertedMessage.slice(0, 120).toLowerCase()}`;
-      if (mirroredPromoDedupeMap.has(promoFingerprint)) {
+      // Non-mutating Redis pre-check BEFORE downloading fallback images or queueing
+      // (atomic SET key "1" NX EX 604800 runs right before dispatching to channels)
+      const primaryLink = conversion.convertedLinks[0];
+      const firstLine =
+        conversion.convertedMessage
+          .split('\n')
+          .map((l) => l.trim())
+          .find((l) => l.length > 3) || isolatedBlockText.trim();
+
+      const preCheck = await isProductPostedInRedis({
+        url: primaryLink?.resolvedUrl,
+        fallbackUrl: primaryLink?.originalUrl || primaryLink?.convertedUrl,
+        store: primaryLink?.storeName,
+        textFallback: conversion.convertedMessage,
+      });
+      if (preCheck.posted) {
+        console.log(
+          `[DEDUP] Chave=${preCheck.redisKey} | BLOQUEADA (duplicada — filtro pré-fila Espelho) | Oferta="${firstLine.slice(0, 60)}"`,
+        );
         continue;
       }
-      mirroredPromoDedupeMap.set(promoFingerprint, Date.now());
 
       let offerMedia: IncomingWhatsappMediaBuffer | null = null;
       if (opts.preserveImage !== false) {
@@ -2617,37 +2693,6 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
             );
             offerMedia = null;
           }
-        }
-      }
-
-      const firstLine =
-        conversion.convertedMessage
-          .split('\n')
-          .map((l) => l.trim())
-          .find((l) => l.length > 3) || isolatedBlockText.trim();
-
-      if (conversion.convertedLinks.length > 0) {
-        const primaryLink = conversion.convertedLinks[0];
-        const mirrorPrice = extractLowestBrlPriceFromPromoText(conversion.convertedMessage);
-        try {
-          const mirrorDedup = await raceWithSendTimeout(
-            checkAndReserveProductForPost({
-              url: primaryLink.resolvedUrl,
-              fallbackUrl: primaryLink.originalUrl || primaryLink.convertedUrl,
-              store: primaryLink.storeName,
-              title: firstLine,
-              price: mirrorPrice,
-            }),
-            12_000,
-            `dedup externo do espelho (${isolatedOfferId})`,
-          );
-          if (!mirrorDedup.allowed) {
-            continue;
-          }
-        } catch (dedupErr) {
-          console.warn(
-            `[${formatBrasiliaTimestamp()}] [Mirror] Timeout/erro no dedup externo (${isolatedOfferId}), prosseguindo: ${dedupErr instanceof Error ? dedupErr.message : String(dedupErr)}`,
-          );
         }
       }
 
@@ -2722,7 +2767,6 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
   function enqueueMirrorIngressJob(job: IncomingMirrorJob): void {
     const ingressKey = `${job.sourceJid}:${job.messageId}`;
     if (mirrorIngressQueuedIds.has(ingressKey)) return;
-    if (mirroredPromoDedupeMap.has(`msgid:${ingressKey}`)) return;
     // Cap backlog to prevent unbounded memory growth during massive reconnect history bursts
     if (mirrorIngressQueue.length >= 60) {
       const dropped = mirrorIngressQueue.shift();

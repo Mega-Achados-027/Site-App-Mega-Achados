@@ -38,6 +38,10 @@ import {
   isOfficialMlShortUrl,
 } from './mlLinkBuilder.ts';
 import {
+  getExistingRedisProductKeys,
+  resolveBestCanonicalProductId,
+} from './postedProductDedupStore.ts';
+import {
   COUPON_REFRESH_INTERVAL_MS,
   DEAL_TTL_MS,
   buildAffiliateUrl,
@@ -46,7 +50,6 @@ import {
   buildGroupDealMessage,
   evaluateProductForAnnouncement,
   isMonsterMultiPackOfSixOrMore,
-  normalizeProductFingerprint,
   recomputeProductMetrics,
   syncDealsIntoRadarProducts,
 } from './radarStateUtils.ts';
@@ -557,51 +560,46 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
     return false;
   }
 
-  function getPublishedHistorySet(): Set<string> {
-    const state = getState();
-    if (!Array.isArray(state.publishedProductHistory)) {
-      state.publishedProductHistory = [];
-    }
-    const set = new Set<string>(state.publishedProductHistory);
-    for (const d of state.announcedDeals) {
-      if (d.productId) set.add(`id:${d.productId}`);
-      const fp = normalizeProductFingerprint(d.productName || '');
-      if (fp) set.add(`fp:${fp}`);
-    }
-    return set;
+  function getDealCanonicalRedisKey(deal: {
+    rawUrl?: string;
+    affiliateUrl?: string;
+    storeId?: string;
+    storeName?: string;
+  }): string | null {
+    return (
+      resolveBestCanonicalProductId(
+        deal.rawUrl,
+        deal.affiliateUrl,
+        deal.storeId || deal.storeName,
+      )?.redisKey || null
+    );
   }
 
-  function isProductAlreadyPublished(
-    deal: {productId: string; productName: string},
-    historySet: Set<string>,
-  ): boolean {
-    const isMonsterDeal = /\bmonster\b/i.test(deal.productName || '');
-    if (isMonsterDeal) {
-      const fp = normalizeProductFingerprint(deal.productName || '');
-      return getState().announcedDeals.some(
-        (d) =>
-          (deal.productId && d.productId === deal.productId) ||
-          (fp && normalizeProductFingerprint(d.productName || '') === fp),
-      );
+  async function filterDealsNotPostedInRedis(deals: AnnouncedDeal[]): Promise<AnnouncedDeal[]> {
+    if (deals.length === 0) return [];
+    const keyed = deals.map((deal) => ({
+      deal,
+      redisKey: getDealCanonicalRedisKey(deal),
+    }));
+    const existingKeys = await getExistingRedisProductKeys(
+      keyed.map((item) => item.redisKey).filter((k): k is string => Boolean(k)),
+    );
+    const seenBatchKeys = new Set<string>();
+    const kept: AnnouncedDeal[] = [];
+    for (const {deal, redisKey} of keyed) {
+      if (redisKey && existingKeys.has(redisKey)) {
+        console.log(
+          `[DEDUP] Chave=${redisKey} | BLOQUEADA (duplicada no Radar) | Oferta="${deal.productName.slice(0, 60)}"`,
+        );
+        continue;
+      }
+      if (redisKey && seenBatchKeys.has(redisKey)) {
+        continue;
+      }
+      if (redisKey) seenBatchKeys.add(redisKey);
+      kept.push(deal);
     }
-    if (deal.productId && historySet.has(`id:${deal.productId}`)) return true;
-    const fp = normalizeProductFingerprint(deal.productName || '');
-    if (fp && historySet.has(`fp:${fp}`)) return true;
-    return false;
-  }
-
-  function recordPublishedProducts(deals: AnnouncedDeal[]): void {
-    const state = getState();
-    if (!Array.isArray(state.publishedProductHistory)) {
-      state.publishedProductHistory = [];
-    }
-    const set = new Set<string>(state.publishedProductHistory);
-    for (const d of deals) {
-      if (d.productId) set.add(`id:${d.productId}`);
-      const fp = normalizeProductFingerprint(d.productName || '');
-      if (fp) set.add(`fp:${fp}`);
-    }
-    state.publishedProductHistory = Array.from(set).slice(-3000);
+    return kept;
   }
 
   async function ensureDirectProductUrlsForDeals(
@@ -939,7 +937,6 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
     }
 
     const isGeneralDiscoveryCycle = !qRaw;
-    const historySet = getPublishedHistorySet();
     const amazonStore = activeStores.find((s) => s.domain.toLowerCase().includes('amazon.'));
     const kabumStore = activeStores.find((s) => s.domain.toLowerCase().includes('kabum.'));
     const shopeeStore = activeStores.find(
@@ -953,15 +950,14 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
     );
 
     const seenFinal = new Set<string>();
-    const seenBatchFp = new Set<string>();
+    const seenBatchRedisKeys = new Set<string>();
     const combinedFresh: AnnouncedDeal[] = [];
     let checkedCount = 0;
 
     const isDuplicateForCycle = (item: AnnouncedDeal): boolean => {
       if (seenFinal.has(item.productId)) return true;
-      const fp = normalizeProductFingerprint(item.productName);
-      if (fp && seenBatchFp.has(fp)) return true;
-      if (isGeneralDiscoveryCycle && isProductAlreadyPublished(item, historySet)) return true;
+      const redisKey = getDealCanonicalRedisKey(item);
+      if (redisKey && seenBatchRedisKeys.has(redisKey)) return true;
       return false;
     };
 
@@ -970,8 +966,8 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
         if (combinedFresh.length >= limit) break;
         if (isDuplicateForCycle(item)) continue;
         seenFinal.add(item.productId);
-        const fp = normalizeProductFingerprint(item.productName);
-        if (fp) seenBatchFp.add(fp);
+        const redisKey = getDealCanonicalRedisKey(item);
+        if (redisKey) seenBatchRedisKeys.add(redisKey);
         combinedFresh.push(item);
       }
     };
@@ -1265,14 +1261,14 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
       await runDiscoveryPass(2);
     }
 
-    if (combinedFresh.length > 0) {
-      recordPublishedProducts(combinedFresh);
-    }
+    const filteredCombinedFresh = isGeneralDiscoveryCycle
+      ? await filterDealsNotPostedInRedis(combinedFresh)
+      : combinedFresh;
 
     const keptExisting = state.announcedDeals.filter((d) => !seenFinal.has(d.productId));
     state.announcedDeals =
-      combinedFresh.length > 0
-        ? [...combinedFresh, ...keptExisting].slice(0, 30)
+      filteredCombinedFresh.length > 0
+        ? [...filteredCombinedFresh, ...keptExisting].slice(0, 30)
         : state.announcedDeals;
     if (state.announcedDeals.length > 0) {
       const syncedRadar = syncDealsIntoRadarProducts(
@@ -1288,13 +1284,13 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
     broadcast('products:synced', state.products);
     broadcast('dealFeedMeta:synced', state.dealFeedMeta);
 
-    if (combinedFresh.length > 0) {
-      void forwardDealsToWhatsappGroup(combinedFresh);
+    if (filteredCombinedFresh.length > 0) {
+      void forwardDealsToWhatsappGroup(filteredCombinedFresh);
     }
 
     return {
       deals: state.announcedDeals,
-      announcedNow: combinedFresh.length,
+      announcedNow: filteredCombinedFresh.length,
       checkedCount,
     };
   }
@@ -1334,7 +1330,6 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
       const nowIso = new Date(nowMs).toISOString();
       const expiresIso = new Date(nowMs + DEAL_TTL_MS).toISOString();
 
-      const historySet = getPublishedHistorySet();
       const amazonStore = activeStores.find((s) => s.domain.toLowerCase().includes('amazon.'));
       const kabumStore = activeStores.find((s) => s.domain.toLowerCase().includes('kabum.'));
       const shopeeStore = activeStores.find(
@@ -1350,16 +1345,15 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
       const dropSize = state.announcedDeals.length < 6 ? 8 : 4;
       const freshCandidates: AnnouncedDeal[] = [];
       const seenNewIds = new Set<string>();
-      const seenNewFp = new Set<string>();
+      const seenNewRedisKeys = new Set<string>();
 
       const collectNeverRepeated = (list: AnnouncedDeal[]) => {
         for (const d of list) {
           if (seenNewIds.has(d.productId)) continue;
-          const fp = normalizeProductFingerprint(d.productName);
-          if (fp && seenNewFp.has(fp)) continue;
-          if (isProductAlreadyPublished(d, historySet)) continue;
+          const redisKey = getDealCanonicalRedisKey(d);
+          if (redisKey && seenNewRedisKeys.has(redisKey)) continue;
           seenNewIds.add(d.productId);
-          if (fp) seenNewFp.add(fp);
+          if (redisKey) seenNewRedisKeys.add(redisKey);
           freshCandidates.push(d);
         }
       };
@@ -1523,38 +1517,44 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
           ...amazonDeals,
           ...kabumDeals,
         ]) {
-          if (!isStoreSearchUrl(d.rawUrl) && !isProductAlreadyPublished(d, historySet)) {
+          if (!isStoreSearchUrl(d.rawUrl)) {
             directOnlyFallback.push(d);
           }
         }
       }
 
+      // Filter candidates exclusively against Upstash Redis BEFORE resolving URLs/publishing
+      const unpostedCandidates = await filterDealsNotPostedInRedis(freshCandidates);
+      const unpostedFallback = await filterDealsNotPostedInRedis(directOnlyFallback);
+
       const resolvedBatch = await ensureDirectProductUrlsForDeals(
-        freshCandidates,
+        unpostedCandidates,
         activeStores,
         dropSize,
       );
 
       const newlyPublished: AnnouncedDeal[] = [...resolvedBatch];
-      if (newlyPublished.length < dropSize && directOnlyFallback.length > 0) {
+      if (newlyPublished.length < dropSize && unpostedFallback.length > 0) {
         const takenIds = new Set(newlyPublished.map((d) => d.productId));
-        const takenFp = new Set(
-          newlyPublished.map((d) => normalizeProductFingerprint(d.productName)),
+        const takenRedisKeys = new Set(
+          newlyPublished
+            .map((d) => getDealCanonicalRedisKey(d))
+            .filter((k): k is string => Boolean(k)),
         );
-        for (const d of directOnlyFallback) {
+        for (const d of unpostedFallback) {
           if (newlyPublished.length >= dropSize) break;
           if (takenIds.has(d.productId)) continue;
-          const fp = normalizeProductFingerprint(d.productName);
-          if (fp && takenFp.has(fp)) continue;
+          const redisKey = getDealCanonicalRedisKey(d);
+          if (redisKey && takenRedisKeys.has(redisKey)) continue;
           takenIds.add(d.productId);
-          if (fp) takenFp.add(fp);
+          if (redisKey) takenRedisKeys.add(redisKey);
           newlyPublished.push(d);
         }
       }
 
-      if (newlyPublished.length > 0) {
-        recordPublishedProducts(newlyPublished);
-        state.announcedDeals = [...newlyPublished, ...state.announcedDeals].slice(0, 30);
+      const finalUnpostedBatch = await filterDealsNotPostedInRedis(newlyPublished);
+      if (finalUnpostedBatch.length > 0) {
+        state.announcedDeals = [...finalUnpostedBatch, ...state.announcedDeals].slice(0, 30);
         const syncedRadar = syncDealsIntoRadarProducts(
           state.products,
           state.announcedDeals,
@@ -1569,8 +1569,8 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
       broadcast('products:synced', state.products);
       broadcast('dealFeedMeta:synced', state.dealFeedMeta);
 
-      if (newlyPublished.length > 0) {
-        void forwardDealsToWhatsappGroup(newlyPublished);
+      if (finalUnpostedBatch.length > 0) {
+        void forwardDealsToWhatsappGroup(finalUnpostedBatch);
       }
       });
     } catch (err) {
