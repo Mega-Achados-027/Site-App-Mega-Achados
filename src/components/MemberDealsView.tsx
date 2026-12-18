@@ -185,8 +185,11 @@ export const MemberDealsView: React.FC<MemberDealsViewProps> = ({
   const visibleDeals = useMemo(() => {
     const trimmedQuery = searchQuery.trim();
     const scored: Array<{deal: AnnouncedDeal; matchScore: number}> = [];
+    const seenDealIds = new Set<string>();
 
     for (const deal of announcedDeals) {
+      if (!deal?.id || seenDealIds.has(deal.id)) continue;
+      seenDealIds.add(deal.id);
       // Enforce strict 3-hour TTL & verification on client view as well
       if (!deal.verifiedByManualSearch) continue;
       if (new Date(deal.expiresAt).getTime() <= nowMs) continue;

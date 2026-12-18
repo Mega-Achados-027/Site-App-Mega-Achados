@@ -118,6 +118,7 @@ export function useCloudSessionSync() {
               status?: string;
               connected?: boolean;
               hasLocalSession?: boolean;
+              requiresQrPairing?: boolean;
               sessionRevision?: number;
               groupJid?: string;
               groupName?: string;
@@ -201,6 +202,7 @@ export function useCloudSessionSync() {
 
               const isIdleDisconnected =
                 !isManualDisconnect &&
+                !waStatus.requiresQrPairing &&
                 !waStatus.connected &&
                 waStatus.status !== 'connecting' &&
                 waStatus.status !== 'qr_ready';

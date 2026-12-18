@@ -14,6 +14,7 @@ export interface WhatsappDirectStatusPayload {
   groupJid?: string;
   groupName?: string;
   hasLocalSession?: boolean;
+  requiresQrPairing?: boolean;
   sessionRevision?: number;
   serverBootId?: string;
   envBackupConfigured?: boolean;

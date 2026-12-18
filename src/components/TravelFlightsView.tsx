@@ -208,6 +208,25 @@ function formatDuration(minutes: number): string {
   return `${h}h ${String(m).padStart(2, '0')}m`;
 }
 
+function formatShortBrDate(iso?: string): string {
+  if (!iso) return '';
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  return m ? `${m[3]}/${m[2]}` : iso;
+}
+
+function formatFareUpdatedAt(iso?: string): string {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  try {
+    const dayMonth = dt.toLocaleDateString('pt-BR', {day: '2-digit', month: '2-digit'});
+    const hm = dt.toLocaleTimeString('pt-BR', {hour: '2-digit', minute: '2-digit'});
+    return `${dayMonth} às ${hm}`;
+  } catch {
+    return '';
+  }
+}
+
 function normalizeIsoDateInput(raw: string): string {
   const trimmed = String(raw || '').trim();
   if (!trimmed) return '';
@@ -670,7 +689,7 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
     if (!result) return [];
     let list = [...result.offers];
     if (directOnly) {
-      list = list.filter((o) => o.stops === 0);
+      list = list.filter((o) => o.stops === 0 && (!o.returnLeg || o.returnLeg.stops === 0));
     }
     if (ticketModeFilter === 'single') {
       list = list.filter((o) => !o.isSplitConnection);
@@ -727,9 +746,13 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
 
   const buildOfferWhatsAppLink = (offer: FlightFareOffer) => {
     if (!result) return '#';
+    const legSummary =
+      result.tripType === 'roundtrip' && offer.returnLeg
+        ? `Ida ${offer.flightNumber} (${offer.departureTime}) · Volta ${offer.returnLeg.flightNumber} (${offer.returnLeg.departureTime})`
+        : offer.stopLabel;
     const msg = formatWhatsAppPromoMessage({
       template: botConfig.whatsappTemplate,
-      productName: `Passagem ${result.origin.city} (${result.origin.iata}) → ${result.destination.city} (${result.destination.iata}) · ${offer.stopLabel}`,
+      productName: `Passagem ${result.origin.city} (${result.origin.iata}) → ${result.destination.city} (${result.destination.iata}) · ${legSummary}`,
       storeName: offer.airlineName,
       oldPrice: result.avgPrice,
       newPrice: offer.roundTripTotal,
@@ -1626,77 +1649,156 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
                         : 'hover:bg-zinc-50 dark:hover:bg-zinc-900/40'
                     }`}
                   >
-                    {/* Top Row: Airline, Schedule & Total Fare */}
+                    {/* Top Section: Outbound (+ Return leg for round-trip) & Total Fare */}
                     <div className="grid grid-cols-1 md:grid-cols-12 gap-x-6 gap-y-4 items-center">
-                      {/* Airline Identity */}
-                      <div className="md:col-span-4 flex items-center gap-3.5 min-w-0">
-                        <div
-                          className="w-11 h-11 rounded-xl flex items-center justify-center font-mono-num text-xs font-bold text-white shrink-0"
-                          style={{backgroundColor: offer.airlineAccent}}
-                        >
-                          {offer.airlineCode}
-                        </div>
-                        <div className="min-w-0 space-y-0.5">
-                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                            <p className="text-sm font-semibold text-zinc-950 dark:text-white leading-snug">
-                              {offer.airlineName}
-                            </p>
-                            {isBest && (
-                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 dark:text-yellow-400 shrink-0">
-                                <Check className="w-3.5 h-3.5" />
-                                <span>Mais barato</span>
-                              </span>
-                            )}
+                      <div className="md:col-span-9 space-y-3.5">
+                        {/* Outbound Row (Ida) */}
+                        <div className="grid grid-cols-1 md:grid-cols-9 gap-x-6 gap-y-3 items-center">
+                          {/* Airline Identity */}
+                          <div className="md:col-span-4 flex items-center gap-3.5 min-w-0">
+                            <div
+                              className="w-11 h-11 rounded-xl flex items-center justify-center font-mono-num text-xs font-bold text-white shrink-0"
+                              style={{backgroundColor: offer.airlineAccent}}
+                            >
+                              {offer.airlineCode}
+                            </div>
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                <p className="text-sm font-semibold text-zinc-950 dark:text-white leading-snug">
+                                  {offer.airlineName}
+                                </p>
+                                {isBest && (
+                                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 dark:text-yellow-400 shrink-0">
+                                    <Check className="w-3.5 h-3.5" />
+                                    <span>Mais barato</span>
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-xs text-zinc-500 dark:text-zinc-400 font-mono-num leading-relaxed">
+                                {result.tripType === 'roundtrip' ? (
+                                  <span className="font-semibold text-amber-700 dark:text-yellow-400 mr-1.5">
+                                    IDA{result.departureDate ? ` · ${formatShortBrDate(result.departureDate)}` : ''}
+                                  </span>
+                                ) : null}
+                                Voo {offer.flightNumber}
+                                {offer.aircraft ? ` · ${offer.aircraft}` : ''} · {offer.cabinClass}
+                              </p>
+                            </div>
                           </div>
-                          <p className="text-xs text-zinc-500 dark:text-zinc-400 font-mono-num leading-relaxed">
-                            Voo {offer.flightNumber}
-                            {offer.aircraft ? ` · ${offer.aircraft}` : ''} · {offer.cabinClass}
-                          </p>
-                        </div>
-                      </div>
 
-                      {/* Times & Duration */}
-                      <div className="md:col-span-5 flex items-center gap-4">
-                        <div className="shrink-0">
-                          <p className="text-base font-bold font-mono-num text-zinc-950 dark:text-white leading-tight">
-                            {offer.departureTime}
-                          </p>
-                          <p className="mt-0.5 text-[11px] font-mono-num text-zinc-500 dark:text-zinc-400">
-                            {result.origin.iata}
-                          </p>
-                        </div>
+                          {/* Outbound Times & Duration */}
+                          <div className="md:col-span-5 flex items-center gap-4">
+                            <div className="shrink-0">
+                              <p className="text-base font-bold font-mono-num text-zinc-950 dark:text-white leading-tight">
+                                {offer.departureTime}
+                              </p>
+                              <p className="mt-0.5 text-[11px] font-mono-num text-zinc-500 dark:text-zinc-400">
+                                {result.origin.iata}
+                              </p>
+                            </div>
 
-                        <div className="flex-1 min-w-[110px] px-1 text-center">
-                          <p className="text-[11px] text-zinc-500 dark:text-zinc-400 inline-flex items-center justify-center gap-1.5">
-                            <Clock className="w-3 h-3 shrink-0" />
-                            <span>{formatDuration(offer.durationMinutes)}</span>
-                          </p>
-                          <div className="my-1.5 h-px bg-zinc-200 dark:bg-zinc-700 relative">
-                            <span
-                              className={`block w-2 h-2 rounded-full mx-auto -mt-[3.5px] ${
-                                offer.stops === 0 ? 'bg-yellow-400' : 'bg-red-500'
-                              }`}
-                            />
+                            <div className="flex-1 min-w-[110px] px-1 text-center">
+                              <p className="text-[11px] text-zinc-500 dark:text-zinc-400 inline-flex items-center justify-center gap-1.5">
+                                <Clock className="w-3 h-3 shrink-0" />
+                                <span>{formatDuration(offer.durationMinutes)}</span>
+                              </p>
+                              <div className="my-1.5 h-px bg-zinc-200 dark:bg-zinc-700 relative">
+                                <span
+                                  className={`block w-2 h-2 rounded-full mx-auto -mt-[3.5px] ${
+                                    offer.stops === 0 ? 'bg-yellow-400' : 'bg-red-500'
+                                  }`}
+                                />
+                              </div>
+                              <p
+                                className={`text-[11px] font-medium leading-snug ${
+                                  offer.stops === 0
+                                    ? 'text-amber-700 dark:text-yellow-400'
+                                    : 'text-zinc-500 dark:text-zinc-400'
+                                }`}
+                              >
+                                {offer.stopLabel}
+                              </p>
+                            </div>
+
+                            <div className="shrink-0 text-right">
+                              <p className="text-base font-bold font-mono-num text-zinc-950 dark:text-white leading-tight">
+                                {offer.arrivalTime}
+                              </p>
+                              <p className="mt-0.5 text-[11px] font-mono-num text-zinc-500 dark:text-zinc-400">
+                                {result.destination.iata}
+                              </p>
+                            </div>
                           </div>
-                          <p
-                            className={`text-[11px] font-medium leading-snug ${
-                              offer.stops === 0
-                                ? 'text-amber-700 dark:text-yellow-400'
-                                : 'text-zinc-500 dark:text-zinc-400'
-                            }`}
-                          >
-                            {offer.stopLabel}
-                          </p>
                         </div>
 
-                        <div className="shrink-0 text-right">
-                          <p className="text-base font-bold font-mono-num text-zinc-950 dark:text-white leading-tight">
-                            {offer.arrivalTime}
-                          </p>
-                          <p className="mt-0.5 text-[11px] font-mono-num text-zinc-500 dark:text-zinc-400">
-                            {result.destination.iata}
-                          </p>
-                        </div>
+                        {/* Return Leg Row (Volta) — Round-Trip Searches */}
+                        {result.tripType === 'roundtrip' && offer.returnLeg && (
+                          <div className="pt-3.5 border-t border-zinc-100 dark:border-zinc-800/70 grid grid-cols-1 md:grid-cols-9 gap-x-6 gap-y-3 items-center">
+                            <div className="md:col-span-4 flex items-center gap-3.5 min-w-0">
+                              <div
+                                className="w-11 h-11 rounded-xl flex items-center justify-center font-mono-num text-xs font-bold text-white shrink-0 opacity-90"
+                                style={{backgroundColor: offer.returnLeg.airlineAccent}}
+                              >
+                                {offer.returnLeg.airlineCode}
+                              </div>
+                              <div className="min-w-0 space-y-0.5">
+                                <p className="text-sm font-semibold text-zinc-950 dark:text-white leading-snug truncate">
+                                  {offer.returnLeg.airlineName}
+                                </p>
+                                <p className="text-xs text-zinc-500 dark:text-zinc-400 font-mono-num leading-relaxed">
+                                  <span className="font-semibold text-sky-700 dark:text-sky-400 mr-1.5">
+                                    VOLTA{result.returnDate ? ` · ${formatShortBrDate(result.returnDate)}` : ''}
+                                  </span>
+                                  Voo {offer.returnLeg.flightNumber}
+                                  {offer.returnLeg.aircraft ? ` · ${offer.returnLeg.aircraft}` : ''}
+                                </p>
+                              </div>
+                            </div>
+
+                            <div className="md:col-span-5 flex items-center gap-4">
+                              <div className="shrink-0">
+                                <p className="text-base font-bold font-mono-num text-zinc-950 dark:text-white leading-tight">
+                                  {offer.returnLeg.departureTime}
+                                </p>
+                                <p className="mt-0.5 text-[11px] font-mono-num text-zinc-500 dark:text-zinc-400">
+                                  {offer.returnLeg.originIata}
+                                </p>
+                              </div>
+
+                              <div className="flex-1 min-w-[110px] px-1 text-center">
+                                <p className="text-[11px] text-zinc-500 dark:text-zinc-400 inline-flex items-center justify-center gap-1.5">
+                                  <Clock className="w-3 h-3 shrink-0" />
+                                  <span>{formatDuration(offer.returnLeg.durationMinutes)}</span>
+                                </p>
+                                <div className="my-1.5 h-px bg-zinc-200 dark:bg-zinc-700 relative">
+                                  <span
+                                    className={`block w-2 h-2 rounded-full mx-auto -mt-[3.5px] ${
+                                      offer.returnLeg.stops === 0 ? 'bg-yellow-400' : 'bg-red-500'
+                                    }`}
+                                  />
+                                </div>
+                                <p
+                                  className={`text-[11px] font-medium leading-snug ${
+                                    offer.returnLeg.stops === 0
+                                      ? 'text-amber-700 dark:text-yellow-400'
+                                      : 'text-zinc-500 dark:text-zinc-400'
+                                  }`}
+                                >
+                                  {offer.returnLeg.stopLabel}
+                                </p>
+                              </div>
+
+                              <div className="shrink-0 text-right">
+                                <p className="text-base font-bold font-mono-num text-zinc-950 dark:text-white leading-tight">
+                                  {offer.returnLeg.arrivalTime}
+                                </p>
+                                <p className="mt-0.5 text-[11px] font-mono-num text-zinc-500 dark:text-zinc-400">
+                                  {offer.returnLeg.destinationIata}
+                                </p>
+                              </div>
+                            </div>
+                          </div>
+                        )}
                       </div>
 
                       {/* Total Fare Price */}
@@ -1714,8 +1816,18 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
                           ({result.passengers} {result.passengers === 1 ? 'adulto' : 'adultos'})
                           {diffFromLowest > 0 ? ` · +${formatBRL(diffFromLowest)}` : ''}
                         </p>
+                        {(offer.priceUpdatedAt || result.cachedAt || result.fetchedAt) && (
+                          <p className="text-[10px] font-mono-num text-zinc-500 dark:text-zinc-400">
+                            Atualizado em{' '}
+                            {formatFareUpdatedAt(offer.priceUpdatedAt || result.cachedAt || result.fetchedAt)}
+                          </p>
+                        )}
                         <p className="text-[10px] text-zinc-400 dark:text-zinc-500 leading-snug">
-                          Tarifa dinâmica ao vivo. No site da cia, a 1ª etapa pode exibir só o trecho de ida ou classe Light/Full.
+                          {result.tripType === 'roundtrip' && offer.returnLeg
+                            ? offer.isMultiAirline
+                              ? 'Combinação em 2 companhias. Abra no Google Voos para ver os 2 voos selecionados.'
+                              : `Selecione ida ${offer.flightNumber} + volta ${offer.returnLeg.flightNumber} no site da cia para obter esta tarifa.`
+                            : 'Tarifa dinâmica ao vivo c/ taxas inclusas. No site da cia, confirme ida e volta na classe econômica básica.'}
                         </p>
                       </div>
                     </div>
@@ -1940,21 +2052,23 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
                           </>
                         ) : (
                           <>
-                            <a
-                              href={offer.officialUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              title={`Portal oficial da ${offer.airlineName} (esta cia exige preenchimento manual no site)`}
-                              className="min-h-[38px] px-3.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
-                            >
-                              <span>Portal {offer.airlineCode}</span>
-                              <ExternalLink className="w-3 h-3" />
-                            </a>
+                            {!offer.isMultiAirline && (
+                              <a
+                                href={offer.officialUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title={`Portal oficial da ${offer.airlineName} (esta cia exige preenchimento manual no site)`}
+                                className="min-h-[38px] px-3.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                              >
+                                <span>Portal {offer.airlineCode}</span>
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            )}
                             <a
                               href={avoidThirdParty ? offer.rawUrl : offer.affiliatePartnerUrl || offer.rawUrl}
                               target="_blank"
                               rel="noopener noreferrer"
-                              title={`Abrir opções da ${offer.airlineName} com rota, datas e cabine preenchidas para reserva direta`}
+                              title={`Abrir esta combinação exata (${offer.airlineName}) no Google Voos com rota, datas e voos selecionados`}
                               className={`min-h-[38px] px-4 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
                                 isBest
                                   ? 'bg-red-600 hover:bg-red-700 text-white'
@@ -1963,7 +2077,9 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
                             >
                               <span>
                                 {avoidThirdParty
-                                  ? `Ver Opções (${offer.airlineCode})`
+                                  ? offer.isMultiAirline
+                                    ? 'Ver tarifa no Google Voos'
+                                    : `Ver Opções (${offer.airlineCode})`
                                   : 'Ver Pacote'}
                               </span>
                               <ExternalLink className="w-3.5 h-3.5" />

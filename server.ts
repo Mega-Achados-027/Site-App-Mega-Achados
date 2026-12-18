@@ -373,10 +373,17 @@ function getPublicStatePayload(): AppStateSnapshot {
     const cleanImg = sanitizeOfferImageUrl(p.imageUrl);
     return cleanImg === p.imageUrl ? p : {...p, imageUrl: cleanImg};
   });
-  const sanitizedDeals = state.announcedDeals.map((d) => {
-    const cleanImg = sanitizeOfferImageUrl(d.imageUrl);
-    return cleanImg === d.imageUrl ? d : {...d, imageUrl: cleanImg};
-  });
+  const seenDealIds = new Set<string>();
+  const sanitizedDeals = state.announcedDeals
+    .filter((d) => {
+      if (!d?.id || seenDealIds.has(d.id)) return false;
+      seenDealIds.add(d.id);
+      return true;
+    })
+    .map((d) => {
+      const cleanImg = sanitizeOfferImageUrl(d.imageUrl);
+      return cleanImg === d.imageUrl ? d : {...d, imageUrl: cleanImg};
+    });
   return stripBase64Images({
     ...state,
     products: sanitizedProducts,

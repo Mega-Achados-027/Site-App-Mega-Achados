@@ -528,14 +528,21 @@ export function createStatePersistence(dataDir: string) {
               return {...a, rawUrl, affiliateUrl, whatsappMessage: cleanedMsg};
             });
 
+          const seenHydratedDealIds = new Set<string>();
           const announcedDeals = Array.isArray(parsed.announcedDeals)
             ? parsed.announcedDeals
-                .filter(
-                  (d) =>
-                    !isFakeProductUrl(d.rawUrl) &&
-                    !containsBlockedShopeeSearchUrl(d.rawUrl) &&
-                    !containsBlockedShopeeSearchUrl(d.affiliateUrl),
-                )
+                .filter((d) => {
+                  if (!d?.id || seenHydratedDealIds.has(d.id)) return false;
+                  if (
+                    isFakeProductUrl(d.rawUrl) ||
+                    containsBlockedShopeeSearchUrl(d.rawUrl) ||
+                    containsBlockedShopeeSearchUrl(d.affiliateUrl)
+                  ) {
+                    return false;
+                  }
+                  seenHydratedDealIds.add(d.id);
+                  return true;
+                })
                 .map((d) => {
                   const store = storeById.get(d.storeId);
                   const keepOfficialShort =

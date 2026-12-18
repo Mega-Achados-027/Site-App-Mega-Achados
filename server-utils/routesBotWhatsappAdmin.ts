@@ -2111,7 +2111,10 @@ export function registerBotWhatsappAdminRoutes(
     };
 
     if (publishToSiteFeed) {
-      state.announcedDeals = [deal, ...state.announcedDeals].slice(0, 40);
+      state.announcedDeals = [
+        deal,
+        ...state.announcedDeals.filter((existing) => existing.id !== deal.id),
+      ].slice(0, 40);
       const synced = syncDealsIntoRadarProducts(state.products, state.announcedDeals, state.stores);
       state.products = synced.products;
       saveState(state);

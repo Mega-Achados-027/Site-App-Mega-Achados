@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useState} from 'react';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -25,6 +25,7 @@ export interface WhatsappConnectionHealthSummary {
   healthy: boolean;
   status: 'disconnected' | 'connecting' | 'qr_ready' | 'connected' | 'error';
   wsReadyState: number | null;
+  requiresQrPairing?: boolean;
   lastSuccessfulConnectionAt: string | null;
   lastHealthCheckAt: string | null;
   lastHealthyConfirmAt: string | null;
@@ -42,6 +43,7 @@ interface WhatsappStatusWithHealth {
   connectedAt: string | null;
   lastError: string | null;
   hasLocalSession: boolean;
+  requiresQrPairing?: boolean;
   sessionRevision: number;
   health?: WhatsappConnectionHealthSummary;
 }
@@ -74,6 +76,7 @@ function formatUptime(seconds: number | null | undefined): string {
 export const WhatsAppConnectionHealthMonitor: React.FC = () => {
   const {isAdmin, getAdminAuthHeaders} = useAuth();
   const [payload, setPayload] = useState<WhatsappStatusWithHealth | null>(null);
+  const payloadRef = useRef<WhatsappStatusWithHealth | null>(null);
   const [checkingNow, setCheckingNow] = useState(false);
   const [recoveringNow, setRecoveringNow] = useState(false);
   const [nextCheckInSec, setNextCheckInSec] = useState<number>(CHECK_INTERVAL_SEC);
@@ -89,22 +92,33 @@ export const WhatsAppConnectionHealthMonitor: React.FC = () => {
       try {
         const headers = await getAdminAuthHeaders();
         if (!headers.Authorization) return;
+        const current = payloadRef.current;
+        const canAutoHealCurrent =
+          current === null
+            ? true
+            : Boolean(current.hasLocalSession) &&
+              !current.requiresQrPairing &&
+              current.status !== 'qr_ready';
         const res = await fetch('/api/admin/whatsapp-direct/health-check', {
           method: 'POST',
           headers: {
             ...headers,
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({autoHeal: true, source}),
+          body: JSON.stringify({autoHeal: canAutoHealCurrent, source}),
         });
         if (!res.ok) return;
         const data = (await res.json()) as WhatsappStatusWithHealth;
+        payloadRef.current = data;
         setPayload(data);
         setNextCheckInSec(CHECK_INTERVAL_SEC);
 
         if (source === 'manual') {
+          const validSession = Boolean(data.hasLocalSession) && !data.requiresQrPairing;
           if (data.connected) {
             setFeedback('Saúde da conexão verificada: sessão ativa e sincronizada.');
+          } else if (data.status === 'qr_ready' || !validSession) {
+            setFeedback('Aguardando pareamento via QR Code. Escaneie o QR Code no painel do WhatsApp.');
           } else if (data.status === 'connecting') {
             setFeedback('Auto-recuperação em andamento a partir da última sincronização...');
           } else {
@@ -203,7 +217,11 @@ export const WhatsAppConnectionHealthMonitor: React.FC = () => {
 
   const health = payload?.health;
   const isConnected = Boolean(payload?.connected && health?.healthy !== false);
-  const isReconnecting = payload?.status === 'connecting';
+  const hasValidSession = Boolean(payload?.hasLocalSession) && !payload?.requiresQrPairing;
+  const isAwaitingQr =
+    !isConnected &&
+    (payload?.status === 'qr_ready' || Boolean(payload?.requiresQrPairing) || !hasValidSession);
+  const isReconnecting = !isConnected && hasValidSession && payload?.status === 'connecting';
   const lastSuccessIso =
     health?.lastSuccessfulConnectionAt || payload?.connectedAt || health?.lastHealthyConfirmAt || null;
   const lastCheckIso = health?.lastHealthCheckAt || null;
@@ -225,14 +243,18 @@ export const WhatsAppConnectionHealthMonitor: React.FC = () => {
                     ? 'bg-emerald-500'
                     : isReconnecting
                       ? 'bg-amber-400 animate-pulse'
-                      : 'bg-red-500'
+                      : isAwaitingQr
+                        ? 'bg-zinc-400'
+                        : 'bg-red-500'
                 }`}
               />
               {isConnected
                 ? 'Conexão Saudável e Sincronizada'
                 : isReconnecting
                   ? 'Auto-Recuperando Sessão...'
-                  : 'Alerta: Conexão WhatsApp Offline'}
+                  : isAwaitingQr
+                    ? 'Aguardando Pareamento via QR Code'
+                    : 'Alerta: Conexão WhatsApp Offline'}
             </span>
             <span aria-hidden="true">·</span>
             <span className="font-mono-num">
@@ -257,7 +279,7 @@ export const WhatsAppConnectionHealthMonitor: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {!isConnected && (
+          {!isConnected && hasValidSession && (
             <button
               type="button"
               onClick={() => void handleForceRecoverSession()}
@@ -291,12 +313,14 @@ export const WhatsAppConnectionHealthMonitor: React.FC = () => {
               <p className="font-semibold">
                 {isReconnecting
                   ? 'Oscilação detectada — o watchdog já está reconectando sua última sincronização automaticamente.'
-                  : 'Queda de conexão detectada pelo monitor preventivo.'}
+                  : isAwaitingQr
+                    ? 'Nenhuma sessão ativa salva — auto-recuperação pausada para liberar o pareamento via QR Code.'
+                    : 'Queda de conexão detectada pelo monitor preventivo.'}
               </p>
               <p className="mt-0.5 text-zinc-600 dark:text-zinc-400">
                 {lastSuccessIso
                   ? `Última conexão bem-sucedida registrada em ${formatExactDateTime(lastSuccessIso)} (${formatRelativeTime(lastSuccessIso)}).`
-                  : 'Nenhuma conexão ativa encontrada nesta sessão.'}
+                  : 'Escaneie o QR Code no painel acima para conectar o WhatsApp.'}
               </p>
             </div>
           </div>
@@ -323,12 +347,14 @@ export const WhatsAppConnectionHealthMonitor: React.FC = () => {
               ? 'Online · WebSocket Aberto'
               : isReconnecting
                 ? 'Reconectando Sessão...'
-                : 'Desconectado'}
+                : payload?.status === 'qr_ready'
+                  ? 'QR Code Pronto'
+                  : 'Desconectado'}
           </p>
           <p className="mt-0.5 text-[11px] font-mono-num text-zinc-500 dark:text-zinc-400">
             {isConnected
               ? formatUptime(health?.uptimeSeconds)
-              : payload?.hasLocalSession
+              : hasValidSession
                 ? 'Sessão salva pronta p/ auto-cura'
                 : 'Aguardando pareamento QR'}
           </p>
@@ -412,11 +438,11 @@ export const WhatsAppConnectionHealthMonitor: React.FC = () => {
                       }`}
                     />
                     <div className="min-w-0">
-                      <p className="font-medium text-zinc-900 dark:text-zinc-100 truncate">
+                      <p className="font-medium text-zinc-900 dark:text-zinc-100 break-words">
                         {entry.summary}
                       </p>
                       {entry.detail && (
-                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400 break-words">
                           {entry.detail}
                         </p>
                       )}

@@ -433,6 +433,23 @@ export interface FlightLegDetail {
   affiliatePartnerUrl: string;
 }
 
+export interface FlightReturnLeg {
+  originIata: string;
+  destinationIata: string;
+  airlineCode: string;
+  airlineName: string;
+  airlineAccent: string;
+  flightNumber: string;
+  aircraft?: string;
+  isMultiAirline?: boolean;
+  departureTime: string;
+  arrivalTime: string;
+  durationMinutes: number;
+  stops: number;
+  stopLabel: string;
+  stopAirports?: string[];
+}
+
 export interface FlightFareOffer {
   id: string;
   airlineCode: string;
@@ -446,11 +463,14 @@ export interface FlightFareOffer {
   durationMinutes: number;
   stops: number;
   stopLabel: string;
+  returnLeg?: FlightReturnLeg;
   cabinClass: 'Econômica' | 'Econômica Premium' | 'Executiva';
   baggageIncluded: string;
   priceCash: number;
   taxIncluded: number;
   roundTripTotal: number;
+  priceIncludesTaxes?: boolean;
+  priceUpdatedAt?: string;
   milesEstimate: number;
   rawUrl: string;
   officialUrl: string;

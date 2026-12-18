@@ -160,6 +160,7 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
     if (!isAdmin || !status) return;
     if (
       status.connected ||
+      status.requiresQrPairing ||
       status.status === 'connecting' ||
       status.status === 'qr_ready' ||
       busyConnect ||
@@ -169,7 +170,7 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
       return;
     }
     const canTryLocal = Boolean(status.hasLocalSession) && !localHealAttemptedRef.current && !status.lastError;
-    const canTryCloud = hasCloudBackup && cloudHealAttemptsRef.current < 2;
+    const canTryCloud = hasCloudBackup && !status.requiresQrPairing && cloudHealAttemptsRef.current < 2;
     if (!canTryLocal && !canTryCloud) return;
     try {
       if (sessionStorage.getItem('megaachados:wa-manual-disconnect') === '1') {
@@ -235,6 +236,7 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
   }, [
     isAdmin,
     status?.connected,
+    status?.requiresQrPairing,
     status?.status,
     status?.hasLocalSession,
     status?.lastError,

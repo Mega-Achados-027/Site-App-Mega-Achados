@@ -70,6 +70,7 @@ export interface WhatsappConnectionHealthSummary {
   healthy: boolean;
   status: WhatsappDirectStatus;
   wsReadyState: number | null;
+  requiresQrPairing?: boolean;
   lastSuccessfulConnectionAt: string | null;
   lastHealthCheckAt: string | null;
   lastHealthyConfirmAt: string | null;
@@ -96,9 +97,11 @@ export interface WhatsappDirectPublicStatus {
   lastError: string | null;
   groupsCount: number;
   hasLocalSession: boolean;
+  requiresQrPairing?: boolean;
   sessionRevision: number;
   envBackupConfigured?: boolean;
   persistentAuthDirConfigured?: boolean;
+  redisPersistenceConfigured?: boolean;
   health?: WhatsappConnectionHealthSummary;
 }
 
@@ -247,9 +250,12 @@ loadGroupsCacheFromDisk();
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let connectingWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
 let revisionBumpTimer: ReturnType<typeof setTimeout> | null = null;
+let redisHealthSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let selfHealWatchdogInterval: ReturnType<typeof setInterval> | null = null;
 let isStartingSocket = false;
 let isReconnecting = false;
+let requiresQrPairing = false;
+let isFreshQrPairingInFlight = false;
 let reconnectPausedUntilMs = 0;
 let manualDisconnectFlag = false;
 let qrGenerationCount = 0;
@@ -276,11 +282,14 @@ let isHealthCheckInFlight = false;
 let hasTriggeredFatalExit = false;
 const HEALTH_LOG_FILE = path.join(DATA_DIR, 'whatsapp-health-log.json');
 const MAX_HEALTH_LOG_ENTRIES = 24;
+const WA_REDIS_SESSION_KEY = 'wa:session:bundle:primary';
+const WA_REDIS_HEALTH_KEY = 'wa:health:meta:primary';
+const WA_REDIS_SESSION_TTL_SEC = 90 * 24 * 60 * 60; // 90 dias
 let connectionHealthLogs: WhatsappConnectionHealthLogEntry[] = [];
 export const RECONNECT_BACKOFF_STEPS_MS = [5_000, 15_000, 30_000, 60_000] as const;
 const MAX_AUTO_RECONNECT_ATTEMPTS = 6;
 const MAX_RESTART_REQUIRED_RETRIES = 6;
-const MAX_CONNECTION_REPLACED_RETRIES = 5;
+const MAX_CONNECTION_REPLACED_RETRIES = 3;
 const MAX_RECONNECT_CYCLES_BEFORE_COOLDOWN = 6;
 const RECONNECT_COOLDOWN_PAUSE_MS = 5 * 60_000;
 const CONNECTING_WATCHDOG_MS = 35_000;
@@ -302,7 +311,182 @@ export function getReconnectBackoffMs(attemptNumber: number): number {
 }
 
 export function isWhatsappDirectReconnecting(): boolean {
-  return isReconnecting || isStartingSocket;
+  return isReconnecting || isStartingSocket || Boolean(reconnectTimer);
+}
+
+export function describeWhatsappDisconnectReason(
+  statusCode: number | undefined,
+  errMessage?: string,
+): string {
+  const cleanMsg = String(errMessage || '').trim();
+  let label = 'Desconexão de transporte / rede';
+  switch (statusCode) {
+    case DisconnectReason.loggedOut:
+    case 401:
+      label = 'Logout definitivo no aparelho (401 — loggedOut)';
+      break;
+    case DisconnectReason.connectionReplaced:
+      label = 'Conexão substituída por outra instância (440 — connectionReplaced)';
+      break;
+    case DisconnectReason.timedOut:
+      label = 'Tempo limite esgotado (408 — timedOut)';
+      break;
+    case DisconnectReason.connectionClosed:
+      label = 'Conexão fechada pelo servidor (428 — connectionClosed)';
+      break;
+    case DisconnectReason.connectionLost:
+      label = 'Conexão perdida (408 — connectionLost)';
+      break;
+    case DisconnectReason.restartRequired:
+    case 515:
+      label = 'Reinício de stream solicitado pelo WhatsApp (515 — restartRequired)';
+      break;
+    case DisconnectReason.badSession:
+      label = 'Dessincronização temporária de sessão (500 — badSession)';
+      break;
+    case DisconnectReason.multideviceMismatch:
+      label = 'Incompatibilidade multi-dispositivo (411 — multideviceMismatch)';
+      break;
+    case DisconnectReason.unavailableService:
+      label = 'Serviço do WhatsApp temporariamente indisponível (503)';
+      break;
+    case DisconnectReason.forbidden:
+      label = 'Acesso temporariamente recusado pelo servidor (403 — forbidden)';
+      break;
+    case 405:
+      label = 'Versão do cliente WhatsApp Web recusada (405)';
+      break;
+    default:
+      if (typeof statusCode === 'number') {
+        label = `Queda de conexão (código ${statusCode})`;
+      }
+      break;
+  }
+  return cleanMsg ? `${label} · ${cleanMsg}` : label;
+}
+
+function getUpstashWaConfig(): {url: string; token: string} | null {
+  const rawUrl = String(process.env.UPSTASH_REDIS_REST_URL || '')
+    .trim()
+    .replace(/^["'`]+|["'`]+$/g, '')
+    .trim()
+    .replace(/\/+$/, '');
+  const rawToken = String(process.env.UPSTASH_REDIS_REST_TOKEN || '')
+    .trim()
+    .replace(/^["'`]+|["'`]+$/g, '')
+    .trim();
+  if (!rawUrl || !rawToken) return null;
+  return {url: rawUrl, token: rawToken};
+}
+
+async function runUpstashWaCmd(cmd: Array<string | number>): Promise<{ok: boolean; result?: unknown}> {
+  const cfg = getUpstashWaConfig();
+  if (!cfg) return {ok: false};
+  try {
+    const res = await fetch(cfg.url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(cmd),
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) return {ok: false};
+    const json = (await res.json()) as {result?: unknown; error?: string};
+    if (json?.error) return {ok: false};
+    return {ok: true, result: json?.result};
+  } catch {
+    return {ok: false};
+  }
+}
+
+export async function saveWhatsappSessionToRedis(bundleOverride?: string | null): Promise<boolean> {
+  const cfg = getUpstashWaConfig();
+  if (!cfg) return false;
+  let candidate = bundleOverride ? bundleOverride.trim() : null;
+  if (!candidate) {
+    if (!hasSavedWhatsappAuthCreds()) return false;
+    const exported = exportWhatsappDirectSessionBundle();
+    if (!exported.ok || !exported.bundle) return false;
+    candidate = exported.bundle;
+  }
+  if (!candidate || candidate.length < 20) return false;
+  const res = await runUpstashWaCmd([
+    'SET',
+    WA_REDIS_SESSION_KEY,
+    candidate,
+    'EX',
+    WA_REDIS_SESSION_TTL_SEC,
+  ]);
+  return res.ok;
+}
+
+export async function loadWhatsappSessionFromRedis(): Promise<string | null> {
+  const res = await runUpstashWaCmd(['GET', WA_REDIS_SESSION_KEY]);
+  if (!res.ok || typeof res.result !== 'string') return null;
+  const trimmed = res.result.trim();
+  return trimmed.length >= 20 ? trimmed : null;
+}
+
+export async function deleteWhatsappSessionFromRedis(): Promise<boolean> {
+  const res = await runUpstashWaCmd(['DEL', WA_REDIS_SESSION_KEY]);
+  return res.ok;
+}
+
+function scheduleRedisHealthMetaSync(): void {
+  if (!getUpstashWaConfig()) return;
+  if (redisHealthSyncTimer) return;
+  redisHealthSyncTimer = setTimeout(() => {
+    redisHealthSyncTimer = null;
+    const payload = JSON.stringify({
+      lastSuccessfulConnectionAt,
+      lastHealthCheckAt,
+      lastHealthyConfirmAt,
+      consecutiveHealthyChecks,
+      autoHealCount,
+      logs: connectionHealthLogs.slice(0, MAX_HEALTH_LOG_ENTRIES),
+    });
+    void runUpstashWaCmd(['SET', WA_REDIS_HEALTH_KEY, payload, 'EX', WA_REDIS_SESSION_TTL_SEC]);
+  }, 2_000);
+  if (typeof redisHealthSyncTimer.unref === 'function') {
+    redisHealthSyncTimer.unref();
+  }
+}
+
+async function hydrateHealthLogsFromRedis(): Promise<void> {
+  const res = await runUpstashWaCmd(['GET', WA_REDIS_HEALTH_KEY]);
+  if (!res.ok || typeof res.result !== 'string') return;
+  try {
+    const raw = JSON.parse(res.result) as {
+      lastSuccessfulConnectionAt?: string | null;
+      lastHealthCheckAt?: string | null;
+      lastHealthyConfirmAt?: string | null;
+      consecutiveHealthyChecks?: number;
+      autoHealCount?: number;
+      logs?: WhatsappConnectionHealthLogEntry[];
+    };
+    if (!lastSuccessfulConnectionAt && typeof raw?.lastSuccessfulConnectionAt === 'string') {
+      lastSuccessfulConnectionAt = raw.lastSuccessfulConnectionAt;
+    }
+    if (!lastHealthCheckAt && typeof raw?.lastHealthCheckAt === 'string') {
+      lastHealthCheckAt = raw.lastHealthCheckAt;
+    }
+    if (!lastHealthyConfirmAt && typeof raw?.lastHealthyConfirmAt === 'string') {
+      lastHealthyConfirmAt = raw.lastHealthyConfirmAt;
+    }
+    if (consecutiveHealthyChecks === 0 && typeof raw?.consecutiveHealthyChecks === 'number') {
+      consecutiveHealthyChecks = raw.consecutiveHealthyChecks;
+    }
+    if (autoHealCount === 0 && typeof raw?.autoHealCount === 'number') {
+      autoHealCount = raw.autoHealCount;
+    }
+    if (connectionHealthLogs.length === 0 && Array.isArray(raw?.logs)) {
+      connectionHealthLogs = raw.logs.slice(0, MAX_HEALTH_LOG_ENTRIES);
+    }
+  } catch {
+    // Non-fatal Redis metadata parse error
+  }
 }
 let cachedWaWebVersion: {version: [number, number, number]; fetchedAt: number} | null = null;
 let onStatusChangeCallback: ((status: WhatsappDirectPublicStatus) => void) | null = null;
@@ -541,21 +725,23 @@ function decryptWae1BundlePayload(base64Payload: string): Buffer | null {
 }
 
 function bumpSessionRevisionDebounced(immediate = false) {
+  if (!hasSavedWhatsappAuthCreds()) return;
   if (immediate) {
     if (revisionBumpTimer) {
       clearTimeout(revisionBumpTimer);
       revisionBumpTimer = null;
     }
     sessionRevision += 1;
-    saveLastKnownGoodBundleSnapshot();
+    saveLastKnownGoodBundleSnapshot(undefined, {force: true, syncRedis: true});
     notifyStatusChange();
     return;
   }
   if (revisionBumpTimer) return;
   revisionBumpTimer = setTimeout(() => {
     revisionBumpTimer = null;
+    if (!hasSavedWhatsappAuthCreds()) return;
     sessionRevision += 1;
-    saveLastKnownGoodBundleSnapshot();
+    saveLastKnownGoodBundleSnapshot(undefined, {syncRedis: true});
     notifyStatusChange();
   }, 1500);
 }
@@ -922,10 +1108,29 @@ function loadLastKnownGoodBundle(options?: {allowEnvFallback?: boolean}): string
   return null;
 }
 
-function saveLastKnownGoodBundleSnapshot(bundleOverride?: string | null): void {
+function isRegisteredCredsPayload(rawJson: string): boolean {
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      registered?: boolean;
+      me?: {id?: string; lid?: string};
+    };
+    if (!parsed || typeof parsed !== 'object') return false;
+    return Boolean(
+      parsed.registered === true ||
+        (parsed.me && typeof parsed.me.id === 'string' && parsed.me.id.trim().length > 0),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function saveLastKnownGoodBundleSnapshot(
+  bundleOverride?: string | null,
+  options?: {force?: boolean; syncRedis?: boolean},
+): void {
   try {
     const now = Date.now();
-    if (!bundleOverride && now - lastBundleSnapshotMs < 2000) return;
+    if (!bundleOverride && !options?.force && now - lastBundleSnapshotMs < 2000) return;
     let candidate = bundleOverride ? bundleOverride.trim() : null;
     if (!candidate) {
       if (!hasSavedWhatsappAuthCreds()) return;
@@ -940,6 +1145,9 @@ function saveLastKnownGoodBundleSnapshot(bundleOverride?: string | null): void {
       fs.mkdirSync(DATA_DIR, {recursive: true});
     }
     fs.writeFileSync(LAST_GOOD_BUNDLE_FILE, candidate, {encoding: 'utf8', mode: 0o600});
+    if (options?.syncRedis !== false) {
+      void saveWhatsappSessionToRedis(candidate);
+    }
   } catch {
     // Non-fatal snapshot save
   }
@@ -956,21 +1164,7 @@ function clearLastKnownGoodBundleSnapshot(): void {
   }
 }
 
-/**
- * Restores auth files from the runtime disk/memory snapshot ONLY when local creds.json is absent.
- * NEVER overwrites an active local session and NEVER loads static WHATSAPP_SESSION_BACKUP at runtime.
- */
-function restoreAuthFilesFromLastKnownGoodBundle(): boolean {
-  if (hasSavedWhatsappAuthCreds()) {
-    logWa(
-      'info',
-      'restore-skipped',
-      'Credenciais locais (creds.json) já existem em disco — ignorando sobrescrita por snapshot/backup para preservar chaves Signal ativas.',
-    );
-    return false;
-  }
-  const bundle = loadLastKnownGoodBundle({allowEnvFallback: false});
-  if (!bundle) return false;
+function extractBundleToAuthDir(bundle: string): boolean {
   try {
     let gzBuffer: Buffer;
     if (bundle.startsWith('WAE1:')) {
@@ -987,7 +1181,14 @@ function restoreAuthFilesFromLastKnownGoodBundle(): boolean {
       files?: Record<string, unknown>;
     };
     if (!parsed?.files || typeof parsed.files['creds.json'] !== 'string') return false;
-    JSON.parse(parsed.files['creds.json']);
+    if (!isRegisteredCredsPayload(parsed.files['creds.json'])) {
+      logWa(
+        'warn',
+        'restore-unregistered-skipped',
+        'Ignorando snapshot/backup com creds.json não registrado (sem pareamento concluído).',
+      );
+      return false;
+    }
 
     clearAuthDir();
     ensureAuthDir();
@@ -1004,15 +1205,59 @@ function restoreAuthFilesFromLastKnownGoodBundle(): boolean {
   }
 }
 
+/**
+ * Restores auth files from the runtime disk/memory snapshot ONLY when local creds.json is absent.
+ * NEVER overwrites an active local session and NEVER loads static WHATSAPP_SESSION_BACKUP at runtime.
+ */
+function restoreAuthFilesFromLastKnownGoodBundle(): boolean {
+  if (requiresQrPairing) return false;
+  if (hasSavedWhatsappAuthCreds()) {
+    logWa(
+      'info',
+      'restore-skipped',
+      'Credenciais locais (creds.json) já existem em disco — ignorando sobrescrita por snapshot/backup para preservar chaves Signal ativas.',
+    );
+    return false;
+  }
+  const bundle = loadLastKnownGoodBundle({allowEnvFallback: false});
+  if (!bundle) return false;
+  const restored = extractBundleToAuthDir(bundle);
+  if (!restored) {
+    clearLastKnownGoodBundleSnapshot();
+  }
+  return restored;
+}
+
+async function restoreAuthFilesFromRedisIfMissing(): Promise<boolean> {
+  if (requiresQrPairing || manualDisconnectFlag) return false;
+  if (hasSavedWhatsappAuthCreds()) return true;
+  const redisBundle = await loadWhatsappSessionFromRedis();
+  if (!redisBundle) return false;
+  const restored = extractBundleToAuthDir(redisBundle);
+  if (restored) {
+    saveLastKnownGoodBundleSnapshot(redisBundle, {force: true, syncRedis: false});
+    logWa(
+      'info',
+      'redis-session-restored',
+      'Credenciais do WhatsApp restauradas com sucesso do Upstash Redis.',
+    );
+  }
+  return restored;
+}
+
 export function hasSavedWhatsappAuthCreds(): boolean {
   try {
-    return fs.existsSync(path.join(AUTH_DIR, 'creds.json'));
+    const credsPath = path.join(AUTH_DIR, 'creds.json');
+    if (!fs.existsSync(credsPath)) return false;
+    const raw = fs.readFileSync(credsPath, 'utf8');
+    return isRegisteredCredsPayload(raw);
   } catch {
     return false;
   }
 }
 
 export function hasRecoverableWhatsappSession(): boolean {
+  if (requiresQrPairing || manualDisconnectFlag) return false;
   return hasSavedWhatsappAuthCreds() || Boolean(loadLastKnownGoodBundle({allowEnvFallback: false}));
 }
 
@@ -1097,6 +1342,7 @@ function persistHealthLogs(): void {
   } catch {
     // Non-fatal persistence
   }
+  scheduleRedisHealthMetaSync();
 }
 
 loadPersistedHealthLogs();
@@ -1134,6 +1380,12 @@ function recordWhatsappHealthLog(
   persistHealthLogs();
 }
 
+function isRequiringQrPairingNow(): boolean {
+  if (isWhatsappDirectConnected()) return false;
+  if (requiresQrPairing || currentStatus === 'qr_ready') return true;
+  return !hasSavedWhatsappAuthCreds() && !loadLastKnownGoodBundle({allowEnvFallback: false});
+}
+
 export function getWhatsappConnectionHealth(): WhatsappConnectionHealthSummary {
   const connected = isWhatsappDirectConnected();
   const wsReadyState = getUnderlyingWsReadyState(activeSock);
@@ -1155,6 +1407,7 @@ export function getWhatsappConnectionHealth(): WhatsappConnectionHealthSummary {
     healthy,
     status: currentStatus,
     wsReadyState,
+    requiresQrPairing: isRequiringQrPairingNow(),
     lastSuccessfulConnectionAt:
       lastSuccessfulConnectionAt || connectedAt || lastHealthyConfirmAt || null,
     lastHealthCheckAt,
@@ -1189,6 +1442,9 @@ export function pruneWhatsappHealthLogsByRetention(retentionHours: number): numb
 }
 
 export function getWhatsappDirectStatus(): WhatsappDirectPublicStatus {
+  const hasValidLocal =
+    !requiresQrPairing &&
+    (hasSavedWhatsappAuthCreds() || Boolean(loadLastKnownGoodBundle({allowEnvFallback: false})));
   return {
     status: currentStatus,
     connected: isWhatsappDirectConnected(),
@@ -1199,10 +1455,12 @@ export function getWhatsappDirectStatus(): WhatsappDirectPublicStatus {
     connectedAt,
     lastError,
     groupsCount: cachedGroups.length,
-    hasLocalSession: hasSavedWhatsappAuthCreds() || Boolean(loadLastKnownGoodBundle()),
+    hasLocalSession: hasValidLocal,
+    requiresQrPairing: isRequiringQrPairingNow(),
     sessionRevision,
     envBackupConfigured: Boolean((process.env.WHATSAPP_SESSION_BACKUP || '').trim()),
     persistentAuthDirConfigured: Boolean((process.env.WHATSAPP_AUTH_DIR || '').trim()),
+    redisPersistenceConfigured: Boolean(getUpstashWaConfig()),
     health: getWhatsappConnectionHealth(),
   };
 }
@@ -1218,18 +1476,65 @@ export function isWhatsappDirectConnected(): boolean {
 
 export function canAutoHealWhatsappDirect(): boolean {
   if (isWhatsappDirectConnected()) return true;
-  if (manualDisconnectFlag) return false;
-  return (
-    currentStatus === 'connecting' ||
-    hasSavedWhatsappAuthCreds() ||
-    Boolean(loadLastKnownGoodBundle())
-  );
+  if (manualDisconnectFlag || requiresQrPairing || currentStatus === 'qr_ready') return false;
+  return hasRecoverableWhatsappSession();
 }
 
 function clearConnectingWatchdog() {
   if (connectingWatchdogTimer) {
     clearTimeout(connectingWatchdogTimer);
     connectingWatchdogTimer = null;
+  }
+}
+
+function detachAllSocketListeners(sockToClean: WASocket | null): void {
+  if (!sockToClean) return;
+  try {
+    sockToClean.ev.removeAllListeners('connection.update');
+    sockToClean.ev.removeAllListeners('creds.update');
+    sockToClean.ev.removeAllListeners('groups.update');
+    sockToClean.ev.removeAllListeners('group-participants.update');
+    sockToClean.ev.removeAllListeners('chats.upsert');
+    sockToClean.ev.removeAllListeners('messaging-history.set');
+    sockToClean.ev.removeAllListeners('messages.upsert');
+  } catch {
+    // Ignore Baileys ev listener cleanup error
+  }
+  try {
+    const wsAny = sockToClean.ws as unknown as {
+      removeAllListeners?: (event?: string) => unknown;
+      on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+      socket?: {
+        removeAllListeners?: (event?: string) => unknown;
+        on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+      };
+    } | null;
+    if (wsAny) {
+      if (typeof wsAny.removeAllListeners === 'function') {
+        wsAny.removeAllListeners('error');
+        wsAny.removeAllListeners('close');
+        wsAny.removeAllListeners('message');
+        wsAny.removeAllListeners('open');
+        wsAny.removeAllListeners('unexpected-response');
+      }
+      // Attach silent no-op error listener so late async socket errors during teardown never crash Node
+      if (typeof wsAny.on === 'function') {
+        wsAny.on('error', () => {});
+      }
+      if (wsAny.socket) {
+        if (typeof wsAny.socket.removeAllListeners === 'function') {
+          wsAny.socket.removeAllListeners('error');
+          wsAny.socket.removeAllListeners('close');
+          wsAny.socket.removeAllListeners('message');
+          wsAny.socket.removeAllListeners('open');
+        }
+        if (typeof wsAny.socket.on === 'function') {
+          wsAny.socket.on('error', () => {});
+        }
+      }
+    }
+  } catch {
+    // Ignore raw ws listener cleanup error
   }
 }
 
@@ -1242,17 +1547,7 @@ function closeSocketSilently() {
   if (activeSock) {
     const sockToClose = activeSock;
     activeSock = null;
-    try {
-      sockToClose.ev.removeAllListeners('connection.update');
-      sockToClose.ev.removeAllListeners('creds.update');
-      sockToClose.ev.removeAllListeners('groups.update');
-      sockToClose.ev.removeAllListeners('group-participants.update');
-      sockToClose.ev.removeAllListeners('chats.upsert');
-      sockToClose.ev.removeAllListeners('messaging-history.set');
-      sockToClose.ev.removeAllListeners('messages.upsert');
-    } catch {
-      // Ignore listener cleanup error
-    }
+    detachAllSocketListeners(sockToClose);
     try {
       sockToClose.end(undefined);
     } catch {
@@ -1372,7 +1667,15 @@ export function recoverWhatsappDirectAfterSocketError(
   reason?: string,
   options?: {force?: boolean},
 ): void {
-  if (manualDisconnectFlag || hasTriggeredFatalExit) return;
+  if (manualDisconnectFlag || hasTriggeredFatalExit || requiresQrPairing) return;
+  if (currentStatus === 'qr_ready' || isFreshQrPairingInFlight) {
+    logWa(
+      'info',
+      'recover-skipped-qr',
+      `Ignorando auto-recuperação (${reason || 'socket-sync'}) porque o socket está aguardando pareamento via QR Code.`,
+    );
+    return;
+  }
   const cleanReason = reason || 'socket-sync';
 
   // Signal / sender-key errors are group-level crypto issues, NEVER socket teardown triggers.
@@ -1381,6 +1684,24 @@ export function recoverWhatsappDirectAfterSocketError(
       'info',
       'recover-ignored-signal',
       `Ignorando pedido de reconexão para erro Signal/sender-key (${cleanReason}) — mantendo WebSocket ativo e creds.json intactos.`,
+    );
+    return;
+  }
+
+  // Abort immediately if there is no valid registered session to recover
+  if (!hasRecoverableWhatsappSession()) {
+    isReconnecting = false;
+    isStartingSocket = false;
+    connectingSinceMs = 0;
+    if (currentStatus === 'connecting') {
+      closeSocketSilently();
+      currentStatus = 'disconnected';
+      notifyStatusChange();
+    }
+    logWa(
+      'info',
+      'recover-aborted-no-session',
+      `Auto-recuperação abortada (${cleanReason}): nenhuma sessão registrada encontrada. Aguardando pareamento QR Code.`,
     );
     return;
   }
@@ -1410,14 +1731,6 @@ export function recoverWhatsappDirectAfterSocketError(
   if (now - lastNoiseRecoveryMs < minCooldownMs) return;
   lastNoiseRecoveryMs = now;
 
-  const canReconnect =
-    Boolean(activeSock) ||
-    currentStatus === 'connected' ||
-    currentStatus === 'connecting' ||
-    hasSavedWhatsappAuthCreds() ||
-    Boolean(loadLastKnownGoodBundle({allowEnvFallback: false}));
-  if (!canReconnect) return;
-
   if (!firstUnhealthyAtMs) {
     firstUnhealthyAtMs = now;
   }
@@ -1439,14 +1752,21 @@ export function recoverWhatsappDirectAfterSocketError(
   consecutivePingFailures = 0;
   recordWhatsappHealthLog(
     'auto_healed',
-    'Oscilação detectada — reconectando sessão local',
-    `Reconectando sessão ativa preservando credenciais locais (${cleanReason}, ciclo #${consecutiveRecoveryFailures}/${MAX_RECONNECT_CYCLES_BEFORE_COOLDOWN}).`,
+    `Oscilação detectada (${cleanReason}) — reconectando sessão local`,
+    `Reconectando sessão ativa preservando credenciais locais (ciclo #${consecutiveRecoveryFailures}/${MAX_RECONNECT_CYCLES_BEFORE_COOLDOWN}).`,
   );
   socketGeneration += 1;
   isStartingSocket = false;
   closeSocketSilently();
   if (!hasSavedWhatsappAuthCreds()) {
     restoreAuthFilesFromLastKnownGoodBundle();
+  }
+  if (!hasSavedWhatsappAuthCreds()) {
+    isReconnecting = false;
+    connectingSinceMs = 0;
+    currentStatus = 'disconnected';
+    notifyStatusChange();
+    return;
   }
   currentStatus = 'connecting';
   connectingSinceMs = Date.now();
@@ -1461,16 +1781,22 @@ export function recoverWhatsappDirectAfterSocketError(
   );
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
-    if (manualDisconnectFlag || hasTriggeredFatalExit) {
+    if (manualDisconnectFlag || hasTriggeredFatalExit || requiresQrPairing || !hasRecoverableWhatsappSession()) {
       isReconnecting = false;
+      connectingSinceMs = 0;
+      if (currentStatus === 'connecting') {
+        currentStatus = 'disconnected';
+        notifyStatusChange();
+      }
       return;
     }
     logWa('info', 'reconnect-attempt', `Iniciando nova conexão após recuperação (${cleanReason})`);
     void startWhatsappDirectConnection({
       forceFresh: false,
+      requireExistingSession: true,
       forceRefreshVersion: consecutiveRecoveryFailures >= 3,
     }).finally(() => {
-      if (!reconnectTimer) {
+      if (!reconnectTimer && currentStatus !== 'connecting') {
         isReconnecting = false;
       }
     });
@@ -1484,7 +1810,7 @@ export function recoverWhatsappDirectAfterSocketError(
 export async function forceReconnectWhatsappDirect(
   reason = 'manual-force-reconnect',
 ): Promise<WhatsappDirectPublicStatus> {
-  if (isReconnecting || isStartingSocket) {
+  if (isWhatsappDirectReconnecting()) {
     logWa(
       'info',
       'force-reconnect-mutex-skip',
@@ -1523,15 +1849,21 @@ export async function forceReconnectWhatsappDirect(
     if (!hasSavedWhatsappAuthCreds() && loadLastKnownGoodBundle({allowEnvFallback: false})) {
       restoreAuthFilesFromLastKnownGoodBundle();
     }
+    if (!hasSavedWhatsappAuthCreds()) {
+      await restoreAuthFilesFromRedisIfMissing();
+    }
 
     if (!hasSavedWhatsappAuthCreds()) {
+      requiresQrPairing = true;
       currentStatus = 'disconnected';
+      connectingSinceMs = 0;
       lastError =
-        'Nenhuma sessão do WhatsApp salva no servidor. Escaneie o QR Code para conectar novamente.';
+        'Nenhuma sessão registrada do WhatsApp salva no servidor. Escaneie o QR Code para conectar novamente.';
       notifyStatusChange();
       return getWhatsappDirectStatus();
     }
 
+    requiresQrPairing = false;
     currentStatus = 'connecting';
     connectingSinceMs = Date.now();
     lastError = null;
@@ -1539,6 +1871,7 @@ export async function forceReconnectWhatsappDirect(
 
     return await startWhatsappDirectConnection({
       forceFresh: false,
+      requireExistingSession: true,
       forceRefreshVersion: true,
     });
   } catch (err) {
@@ -1546,7 +1879,7 @@ export async function forceReconnectWhatsappDirect(
     logWa('error', 'force-reconnect-failed', `Erro na reconexão forçada (${reason}): ${errMsg}`);
     return getWhatsappDirectStatus();
   } finally {
-    if (!reconnectTimer) {
+    if (!reconnectTimer && currentStatus !== 'connecting') {
       isReconnecting = false;
     }
   }
@@ -1621,6 +1954,11 @@ export async function runWhatsappDirectHealthCheck(options?: {
               'watchdog-zombie',
               `Conexão zumbi detectada (socket aparentemente aberto, mas sem resposta real ao WhatsApp). Forçando reconexão limpa.`,
             );
+            recordWhatsappHealthLog(
+              'disconnected',
+              'Conexão zumbi detectada no ping ativo (timeout IQ w:p)',
+              `Socket sem resposta (${pingMsg}) · reconectando sessão salva.`,
+            );
             consecutivePingFailures = 0;
             recoverWhatsappDirectAfterSocketError('zombie-ping-timeout', {force: true});
             return getWhatsappConnectionHealth();
@@ -1645,18 +1983,79 @@ export async function runWhatsappDirectHealthCheck(options?: {
 
     // If status claims connected but underlying WebSocket is dead/closed
     if (currentStatus === 'connected' && (!activeSock || !isWhatsappDirectConnected())) {
-      logWa('warn', 'watchdog-ws-closed', 'Status marcava connected, porém WebSocket subjacente está fechado. Forçando recuperação.');
+      logWa(
+        'warn',
+        'watchdog-ws-closed',
+        'Status marcava connected, porém WebSocket subjacente está fechado. Forçando recuperação.',
+      );
+      recordWhatsappHealthLog(
+        'disconnected',
+        'Queda silenciosa detectada (WebSocket fechado)',
+        'Status constava conectado mas o socket subjacente fechou. Acionando reconexão limpa.',
+      );
       recoverWhatsappDirectAfterSocketError('health-check-ws-closed', {force: true});
       return getWhatsappConnectionHealth();
     }
 
     consecutiveHealthyChecks = 0;
 
-    // Detect stuck 'connecting' state (> 60s without opening or generating QR)
+    // Never interfere while waiting for user to scan an active QR Code
+    if (currentStatus === 'qr_ready') {
+      isReconnecting = false;
+      connectingSinceMs = 0;
+      persistHealthLogs();
+      return getWhatsappConnectionHealth();
+    }
+
+    // If stuck in 'connecting' / 'Recuperando...' WITHOUT a valid registered session (and not a user-initiated fresh QR generation),
+    // immediately abort recovery and release the UI for QR pairing!
+    if (
+      currentStatus === 'connecting' &&
+      !isFreshQrPairingInFlight &&
+      !hasRecoverableWhatsappSession()
+    ) {
+      logWa(
+        'info',
+        'watchdog-abort-no-session',
+        'Watchdog detectou estado "connecting" sem sessão registrada válida. Abortando recuperação e liberando pareamento via QR Code.',
+      );
+      isReconnecting = false;
+      isStartingSocket = false;
+      connectingSinceMs = 0;
+      closeSocketSilently();
+      currentStatus = 'disconnected';
+      notifyStatusChange();
+      recordWhatsappHealthLog(
+        'disconnected',
+        'Recuperação encerrada — aguardando pareamento via QR Code',
+        'Nenhuma credencial registrada válida encontrada no servidor.',
+      );
+      return getWhatsappConnectionHealth();
+    }
+
+    // If session requires new QR pairing (e.g. post-401 loggedOut or never paired), do NOT attempt auto-recovery
+    if (requiresQrPairing || manualDisconnectFlag) {
+      if (!isFreshQrPairingInFlight) {
+        isReconnecting = false;
+      }
+      if (options?.source === 'manual') {
+        recordWhatsappHealthLog(
+          'disconnected',
+          'Verificação concluída — aguardando leitura de QR Code',
+          requiresQrPairing
+            ? 'Sessão encerrada anteriormente. Escaneie um novo QR Code para reconectar.'
+            : 'Desconectado manualmente. Clique em "Gerar QR Code" quando desejar conectar.',
+        );
+      }
+      persistHealthLogs();
+      return getWhatsappConnectionHealth();
+    }
+
+    // Detect stuck 'connecting' state (> 60s without opening or generating QR) ONLY when a valid session exists
     if (
       options?.autoHeal !== false &&
-      !manualDisconnectFlag &&
       currentStatus === 'connecting' &&
+      !isFreshQrPairingInFlight &&
       connectingSinceMs > 0 &&
       Date.now() - connectingSinceMs > STUCK_CONNECTING_MAX_MS &&
       hasRecoverableWhatsappSession()
@@ -1667,21 +2066,29 @@ export async function runWhatsappDirectHealthCheck(options?: {
         'watchdog-stuck-connecting',
         `Estado 'connecting' travado há ${stuckSec}s. Encerrando socket preso e forçando reconexão.`,
       );
+      recordWhatsappHealthLog(
+        'disconnected',
+        `Handshake travado há ${stuckSec}s — reiniciando socket`,
+        'Watchdog liberou o socket preso e iniciou uma nova tentativa limpa.',
+      );
+      // Release stuck flags so recoverWhatsappDirectAfterSocketError can acquire mutex cleanly
+      isReconnecting = false;
+      isStartingSocket = false;
       recoverWhatsappDirectAfterSocketError('watchdog-stuck-connecting', {force: true});
       return getWhatsappConnectionHealth();
     }
 
     if (
       options?.autoHeal !== false &&
-      !manualDisconnectFlag &&
       (currentStatus === 'disconnected' || currentStatus === 'error') &&
-      !isStartingSocket &&
-      !isReconnecting &&
-      !reconnectTimer &&
+      !isWhatsappDirectReconnecting() &&
       Date.now() >= reconnectPausedUntilMs
     ) {
       if (!hasSavedWhatsappAuthCreds() && loadLastKnownGoodBundle({allowEnvFallback: false})) {
         restoreAuthFilesFromLastKnownGoodBundle();
+      }
+      if (!hasSavedWhatsappAuthCreds()) {
+        await restoreAuthFilesFromRedisIfMissing();
       }
       if (hasSavedWhatsappAuthCreds()) {
         if (!firstUnhealthyAtMs) {
@@ -1706,8 +2113,11 @@ export async function runWhatsappDirectHealthCheck(options?: {
           'Queda detectada no monitor — reconectando sessão salva',
           `Watchdog acionou reconexão automática (ciclo #${consecutiveRecoveryFailures}/${MAX_RECONNECT_CYCLES_BEFORE_COOLDOWN}).`,
         );
-        void startWhatsappDirectConnection({forceFresh: false}).finally(() => {
-          if (!reconnectTimer) {
+        void startWhatsappDirectConnection({
+          forceFresh: false,
+          requireExistingSession: true,
+        }).finally(() => {
+          if (!reconnectTimer && currentStatus !== 'connecting') {
             isReconnecting = false;
           }
         });
@@ -1715,7 +2125,7 @@ export async function runWhatsappDirectHealthCheck(options?: {
         recordWhatsappHealthLog(
           'disconnected',
           'Verificação concluída — aguardando leitura de QR Code',
-          'Nenhuma sessão salva encontrada no servidor.',
+          'Nenhuma sessão registrada salva encontrada no servidor.',
         );
       }
     }
@@ -1733,7 +2143,7 @@ function startWhatsappSelfHealWatchdog(): void {
     if (manualDisconnectFlag) return;
     void runWhatsappDirectHealthCheck({autoHeal: true, source: 'watchdog'}).then(() => {
       if (isWhatsappDirectConnected() && !lastKnownGoodBundle && hasSavedWhatsappAuthCreds()) {
-        saveLastKnownGoodBundleSnapshot();
+        saveLastKnownGoodBundleSnapshot(undefined, {syncRedis: true});
       }
     });
   }, SELF_HEAL_WATCHDOG_INTERVAL_MS);
@@ -1751,22 +2161,28 @@ startWhatsappSelfHealWatchdog();
  */
 export async function ensureWhatsappDirectConnected(waitMs = 15_000): Promise<boolean> {
   if (isWhatsappDirectConnected()) return true;
-  if (manualDisconnectFlag) return false;
+  if (manualDisconnectFlag || requiresQrPairing || currentStatus === 'qr_ready') return false;
   if (reconnectPausedUntilMs > Date.now()) return false;
 
   // If status says 'connected' but underlying ws died, trigger immediate recovery
   if (currentStatus === 'connected' && (!activeSock || !isWhatsappDirectConnected())) {
     recoverWhatsappDirectAfterSocketError('pre-send-ws-dead');
-  } else if (currentStatus !== 'connecting' && !isStartingSocket && !isReconnecting && !reconnectTimer) {
+  } else if (currentStatus !== 'connecting' && !isWhatsappDirectReconnecting()) {
     if (!hasSavedWhatsappAuthCreds() && loadLastKnownGoodBundle({allowEnvFallback: false})) {
       restoreAuthFilesFromLastKnownGoodBundle();
+    }
+    if (!hasSavedWhatsappAuthCreds()) {
+      await restoreAuthFilesFromRedisIfMissing();
     }
     if (!hasSavedWhatsappAuthCreds()) {
       return false;
     }
     isReconnecting = true;
-    void startWhatsappDirectConnection({forceFresh: false}).finally(() => {
-      if (!reconnectTimer) {
+    void startWhatsappDirectConnection({
+      forceFresh: false,
+      requireExistingSession: true,
+    }).finally(() => {
+      if (!reconnectTimer && currentStatus !== 'connecting') {
         isReconnecting = false;
       }
     });
@@ -1775,7 +2191,9 @@ export async function ensureWhatsappDirectConnected(waitMs = 15_000): Promise<bo
   const deadline = Date.now() + Math.max(1000, waitMs);
   while (Date.now() < deadline) {
     if (isWhatsappDirectConnected()) return true;
-    if (manualDisconnectFlag || reconnectPausedUntilMs > Date.now()) return false;
+    if (manualDisconnectFlag || requiresQrPairing || reconnectPausedUntilMs > Date.now()) {
+      return false;
+    }
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   return isWhatsappDirectConnected();
@@ -1794,6 +2212,11 @@ function guardBaileysSocketAgainstDecodeCrash(sock: WASocket): void {
     if (activeSock !== sock) return;
     const msg = err instanceof Error ? err.message : String(err || 'ws-error');
     logWa('warn', 'ws-error', `Erro no WebSocket subjacente do WhatsApp: ${msg}`);
+    recordWhatsappHealthLog(
+      'disconnected',
+      'Erro no WebSocket do WhatsApp',
+      `Detalhe do transporte: ${msg}`,
+    );
     if (
       /unsupported state|unable to authenticate|aesDecryptGCM|noise|econnreset|etimedout|epipe|socket hang up|enotfound|econnrefused|closed|broken pipe/i.test(
         msg,
@@ -1806,11 +2229,21 @@ function guardBaileysSocketAgainstDecodeCrash(sock: WASocket): void {
   // Catch silent WebSocket closes where Baileys fails to emit connection.update -> 'close'
   wsEmitter.on('close', (code?: unknown) => {
     if (activeSock !== sock || manualDisconnectFlag) return;
-    logWa('warn', 'ws-close', `WebSocket fechado (código=${String(code ?? 'n/a')}) · status=${currentStatus}`);
+    const codeLabel = String(code ?? 'n/a');
+    logWa('warn', 'ws-close', `WebSocket fechado (código=${codeLabel}) · status=${currentStatus}`);
     setTimeout(() => {
       if (activeSock === sock && currentStatus === 'connected' && !manualDisconnectFlag) {
-        logWa('error', 'ws-silent-close', 'Baileys permaneceu em status connected após fechamento do WebSocket. Forçando recuperação.');
-        recoverWhatsappDirectAfterSocketError(`ws-silent-close:${String(code ?? 'unknown')}`, {
+        logWa(
+          'error',
+          'ws-silent-close',
+          'Baileys permaneceu em status connected após fechamento do WebSocket. Forçando recuperação.',
+        );
+        recordWhatsappHealthLog(
+          'disconnected',
+          `Queda silenciosa do WebSocket (código ${codeLabel})`,
+          'Socket fechou sem disparar connection.close. Reconectando sessão salva.',
+        );
+        recoverWhatsappDirectAfterSocketError(`ws-silent-close:${codeLabel}`, {
           force: true,
         });
       }
@@ -2188,8 +2621,10 @@ export async function importWhatsappDirectSessionBundle(
       throw new Error('Credenciais creds.json ausentes no backup.');
     }
 
-    // Validate JSON syntax of creds.json before touching disk
-    JSON.parse(parsed.files['creds.json']);
+    // Validate JSON syntax & registered session status before touching disk
+    if (!isRegisteredCredsPayload(parsed.files['creds.json'])) {
+      throw new Error('O backup contém credenciais ainda não pareadas (registered=false).');
+    }
 
     const restoredMeta: WhatsappSessionBundleMeta | undefined =
       parsed.meta && typeof parsed.meta === 'object'
@@ -2219,11 +2654,15 @@ export async function importWhatsappDirectSessionBundle(
     }
 
     manualDisconnectFlag = false;
+    requiresQrPairing = false;
     consecutiveReconnectFailures = 0;
     groupMetadataCache.clear();
-    // Save snapshot in portable WAZ1 format
-    saveLastKnownGoodBundleSnapshot();
-    const status = await startWhatsappDirectConnection({forceFresh: false});
+    // Save snapshot in portable WAZ1 format (disk + Upstash Redis)
+    saveLastKnownGoodBundleSnapshot(undefined, {force: true, syncRedis: true});
+    const status = await startWhatsappDirectConnection({
+      forceFresh: false,
+      requireExistingSession: true,
+    });
     return {ok: true, status, restoredMeta};
   } catch (err) {
     return {
@@ -2241,6 +2680,7 @@ export async function importWhatsappDirectSessionBundle(
 export async function startWhatsappDirectConnection(options?: {
   pairingPhone?: string;
   forceFresh?: boolean;
+  requireExistingSession?: boolean;
   forceRefreshVersion?: boolean;
   useAlternateBrowser?: boolean;
 }): Promise<WhatsappDirectPublicStatus> {
@@ -2252,7 +2692,39 @@ export async function startWhatsappDirectConnection(options?: {
     return getWhatsappDirectStatus();
   }
 
-  if (isStartingSocket && !options?.forceFresh) {
+  // Strict mutex: never open a second socket while another handshake is already in flight
+  if (
+    !options?.forceFresh &&
+    (isStartingSocket || (currentStatus === 'connecting' && Boolean(activeSock)))
+  ) {
+    return getWhatsappDirectStatus();
+  }
+
+  if (options?.forceFresh) {
+    requiresQrPairing = false;
+    reconnectPausedUntilMs = 0;
+  }
+
+  if (!options?.forceFresh && !hasSavedWhatsappAuthCreds() && !requiresQrPairing) {
+    if (loadLastKnownGoodBundle({allowEnvFallback: false})) {
+      restoreAuthFilesFromLastKnownGoodBundle();
+    }
+    if (!hasSavedWhatsappAuthCreds()) {
+      await restoreAuthFilesFromRedisIfMissing();
+    }
+  }
+
+  // If called by Watchdog / auto-heal (requireExistingSession), abort immediately when no valid registered session exists!
+  if (options?.requireExistingSession && (!hasSavedWhatsappAuthCreds() || requiresQrPairing)) {
+    isReconnecting = false;
+    isStartingSocket = false;
+    isFreshQrPairingInFlight = false;
+    connectingSinceMs = 0;
+    if (currentStatus === 'connecting') {
+      closeSocketSilently();
+      currentStatus = 'disconnected';
+      notifyStatusChange();
+    }
     return getWhatsappDirectStatus();
   }
 
@@ -2263,13 +2735,11 @@ export async function startWhatsappDirectConnection(options?: {
   currentPairingCode = null;
   qrGenerationCount = 0;
 
-  if (!options?.forceFresh && !hasSavedWhatsappAuthCreds() && loadLastKnownGoodBundle({allowEnvFallback: false})) {
-    restoreAuthFilesFromLastKnownGoodBundle();
-  }
-
   const isFreshAttempt = Boolean(options?.forceFresh) || !hasSavedWhatsappAuthCreds();
+  isFreshQrPairingInFlight = isFreshAttempt;
 
-  if (options?.forceFresh) {
+  if (isFreshAttempt) {
+    requiresQrPairing = false;
     consecutiveReconnectFailures = 0;
     closeSocketSilently();
     clearAuthDir();
@@ -2332,9 +2802,30 @@ export async function startWhatsappDirectConnection(options?: {
         logWa(
           'warn',
           'connecting-timeout',
-          `Handshake inicial excedeu ${Math.round(CONNECTING_WATCHDOG_MS / 1000)}s (falhas=${consecutiveReconnectFailures + 1}).`,
+          `Handshake inicial excedeu ${Math.round(CONNECTING_WATCHDOG_MS / 1000)}s (falhas=${consecutiveReconnectFailures + 1}, freshQr=${isFreshAttempt}).`,
         );
         closeSocketSilently();
+        // If this was a fresh QR pairing attempt (no registered session), do NOT enter recovery loop!
+        if (isFreshAttempt || !hasRecoverableWhatsappSession()) {
+          isReconnecting = false;
+          isFreshQrPairingInFlight = false;
+          connectingSinceMs = 0;
+          if (!hasSavedWhatsappAuthCreds()) {
+            clearAuthDir();
+          }
+          currentStatus = 'disconnected';
+          currentQrDataUrl = null;
+          currentPairingCode = null;
+          lastError =
+            'Tempo esgotado ao gerar o QR Code no servidor do WhatsApp. Clique em "Gerar QR Code Agora" para tentar novamente.';
+          recordWhatsappHealthLog(
+            'disconnected',
+            'Tempo esgotado ao gerar QR Code (timeout 35s)',
+            'Nenhuma sessão salva para auto-recuperar. Aguardando novo clique em Gerar QR Code.',
+          );
+          notifyStatusChange();
+          return;
+        }
         if (!firstUnhealthyAtMs) {
           firstUnhealthyAtMs = Date.now();
         }
@@ -2342,7 +2833,12 @@ export async function startWhatsappDirectConnection(options?: {
         if (maybeEscalateFatalRecovery('connecting-watchdog-timeout')) {
           return;
         }
-        if (!manualDisconnectFlag && hasRecoverableWhatsappSession() && consecutiveReconnectFailures < MAX_AUTO_RECONNECT_ATTEMPTS) {
+        if (
+          !manualDisconnectFlag &&
+          !requiresQrPairing &&
+          hasRecoverableWhatsappSession() &&
+          consecutiveReconnectFailures < MAX_AUTO_RECONNECT_ATTEMPTS
+        ) {
           consecutiveReconnectFailures += 1;
           if (!hasSavedWhatsappAuthCreds()) {
             restoreAuthFilesFromLastKnownGoodBundle();
@@ -2350,13 +2846,21 @@ export async function startWhatsappDirectConnection(options?: {
           isReconnecting = true;
           currentStatus = 'connecting';
           connectingSinceMs = Date.now();
+          recordWhatsappHealthLog(
+            'reconnecting',
+            `Timeout no handshake (35s) — nova tentativa #${consecutiveReconnectFailures}/${MAX_AUTO_RECONNECT_ATTEMPTS}`,
+            'Sessão salva preservada. Reconectando após backoff.',
+          );
           notifyStatusChange();
           const retryDelayMs = getReconnectBackoffMs(consecutiveReconnectFailures);
           reconnectTimer = setTimeout(() => {
             reconnectTimer = null;
-            if (!manualDisconnectFlag && !hasTriggeredFatalExit) {
-              void startWhatsappDirectConnection({forceFresh: false}).finally(() => {
-                if (!reconnectTimer) {
+            if (!manualDisconnectFlag && !hasTriggeredFatalExit && hasRecoverableWhatsappSession()) {
+              void startWhatsappDirectConnection({
+                forceFresh: false,
+                requireExistingSession: true,
+              }).finally(() => {
+                if (!reconnectTimer && currentStatus !== 'connecting') {
                   isReconnecting = false;
                 }
               });
@@ -2372,7 +2876,7 @@ export async function startWhatsappDirectConnection(options?: {
         currentQrDataUrl = null;
         currentPairingCode = null;
         lastError =
-          'Tempo esgotado ao conectar aos servidores do WhatsApp. Reconectando automaticamente em segundo plano...';
+          'Tempo esgotado ao conectar aos servidores do WhatsApp. Clique em "Reconectar" para tentar novamente.';
         notifyStatusChange();
       }
     }, CONNECTING_WATCHDOG_MS);
@@ -2380,11 +2884,17 @@ export async function startWhatsappDirectConnection(options?: {
     sock.ev.on('creds.update', async () => {
       try {
         await saveCreds();
-        if (currentStatus === 'connected') {
+        // Immediately persist any registered credential/key rotation to local snapshot AND Upstash Redis
+        if (hasSavedWhatsappAuthCreds()) {
+          requiresQrPairing = false;
           bumpSessionRevisionDebounced(false);
         }
-      } catch {
-        // Ignore transient save error
+      } catch (saveErr) {
+        logWa(
+          'warn',
+          'creds-save-failed',
+          `Falha ao salvar creds.update: ${saveErr instanceof Error ? saveErr.message : String(saveErr)}`,
+        );
       }
     });
 
@@ -2551,10 +3061,16 @@ export async function startWhatsappDirectConnection(options?: {
 
       if (qr && !pairingDigits) {
         clearConnectingWatchdog();
+        isReconnecting = false;
+        isFreshQrPairingInFlight = false;
+        connectingSinceMs = 0;
         consecutiveReconnectFailures = 0;
         qrGenerationCount += 1;
         if (qrGenerationCount > 4) {
           closeSocketSilently();
+          if (!hasSavedWhatsappAuthCreds()) {
+            clearAuthDir();
+          }
           currentStatus = 'disconnected';
           currentQrDataUrl = null;
           lastError = 'QR Code expirou sem leitura. Clique em "Gerar QR Code" novamente.';
@@ -2582,6 +3098,8 @@ export async function startWhatsappDirectConnection(options?: {
         clearConnectingWatchdog();
         const openNowMs = Date.now();
         isReconnecting = false;
+        isFreshQrPairingInFlight = false;
+        requiresQrPairing = false;
         reconnectPausedUntilMs = 0;
         consecutiveReconnectFailures = 0;
         consecutiveRecoveryFailures = 0;
@@ -2616,6 +3134,11 @@ export async function startWhatsappDirectConnection(options?: {
             ? `Sessão sincronizada e pronta (${connectedName} · ${connectedPhone})`
             : `Sessão sincronizada e pronta (${connectedName})`,
         );
+        try {
+          await saveCreds();
+        } catch {
+          // Non-fatal
+        }
         bumpSessionRevisionDebounced(true);
         signalReady();
         // Reuse disk-cached groups on reconnect to save bandwidth; only fetch live if cache is empty/stale
@@ -2636,23 +3159,27 @@ export async function startWhatsappDirectConnection(options?: {
       if (connection === 'close') {
         clearConnectingWatchdog();
         connectingSinceMs = 0;
+        isFreshQrPairingInFlight = false;
         const errObj = lastDisconnect?.error as
           | {output?: {statusCode?: number}; message?: string}
           | undefined;
         const statusCode = errObj?.output?.statusCode;
         const errMessage = errObj?.message || '';
         const wasConnected = currentStatus === 'connected';
+        const reasonDescription = describeWhatsappDisconnectReason(statusCode, errMessage);
+
+        // Cleanly detach ALL listeners (ev + ws) from the closing socket before clearing activeSock
+        detachAllSocketListeners(sock);
         activeSock = null;
 
         logWa(
           'warn',
           'disconnected',
-          `Evento connection.close recebido (código=${statusCode ?? 'desconhecido'}, conectadoAntes=${wasConnected}${
-            errMessage ? `, detalhe=${errMessage}` : ''
-          }).`,
+          `Evento connection.close recebido (código=${statusCode ?? 'desconhecido'}, conectadoAntes=${wasConnected}, motivo="${reasonDescription}").`,
         );
 
         if (manualDisconnectFlag) {
+          isReconnecting = false;
           consecutiveReconnectFailures = 0;
           currentStatus = 'disconnected';
           currentQrDataUrl = null;
@@ -2667,20 +3194,20 @@ export async function startWhatsappDirectConnection(options?: {
           return;
         }
 
-        const isLoggedOut =
-          statusCode === DisconnectReason.loggedOut ||
-          statusCode === DisconnectReason.forbidden ||
-          statusCode === 401;
+        // Definitive logout ONLY on explicit 401 / DisconnectReason.loggedOut — NEVER wipe creds on temporary network/socket errors!
+        const isDefinitiveLogout =
+          statusCode === DisconnectReason.loggedOut || statusCode === 401;
         const isBadSession = statusCode === DisconnectReason.badSession;
 
-        if (isLoggedOut) {
+        if (isDefinitiveLogout) {
           const reasonCode = statusCode ?? 401;
           logWa(
             'error',
             'logged-out-401',
-            `Sessão do WhatsApp deslogada no celular (código ${reasonCode}${errMessage ? ` — ${errMessage}` : ''}). Atualizando status imediatamente para Desconectado.`,
+            `Sessão do WhatsApp deslogada definitivamente (código ${reasonCode}${errMessage ? ` — ${errMessage}` : ''}). Apagando credenciais locais/Redis e liberando novo pareamento QR.`,
           );
           isReconnecting = false;
+          requiresQrPairing = true;
           reconnectPausedUntilMs = 0;
           consecutiveReconnectFailures = 0;
           consecutiveRecoveryFailures = 0;
@@ -2689,6 +3216,7 @@ export async function startWhatsappDirectConnection(options?: {
           firstUnhealthyAtMs = 0;
           clearAuthDir();
           clearLastKnownGoodBundleSnapshot();
+          void deleteWhatsappSessionFromRedis();
           currentStatus = 'disconnected';
           currentQrDataUrl = null;
           currentPairingCode = null;
@@ -2697,11 +3225,11 @@ export async function startWhatsappDirectConnection(options?: {
           connectedAt = null;
           clearGroupsCacheOnDisk();
           groupMetadataCache.clear();
-          lastError = `Sessão deslogada no celular (erro ${reasonCode}). Escaneie um novo QR Code para reconectar o WhatsApp.`;
+          lastError = `Sessão deslogada no celular (código ${reasonCode} — loggedOut). Escaneie um novo QR Code para reconectar o WhatsApp.`;
           recordWhatsappHealthLog(
             'disconnected',
-            `Sessão deslogada no celular (erro ${reasonCode})`,
-            'Dispositivo desconectado pelo WhatsApp no aparelho. Escaneie um novo QR Code para reconectar.',
+            `Logout definitivo detectado (código ${reasonCode} — loggedOut)`,
+            'Dispositivo desconectado pelo WhatsApp no aparelho. Credenciais limpas; escaneie um novo QR Code para reconectar.',
           );
           notifyStatusChange();
           signalReady();
@@ -2725,7 +3253,7 @@ export async function startWhatsappDirectConnection(options?: {
           logWa(
             'warn',
             'silent-drop-reconnect',
-            `Queda silenciosa / erro de transporte detectado (código=${statusCode ?? 'n/a'}, detalhe="${errMessage || 'Connection Closed'}"). Forçando fechamento do socket e reconexão automática.`,
+            `Queda temporária / transporte detectada (código=${statusCode ?? 'n/a'}, motivo="${reasonDescription}"). Preservando credenciais salvas e reconectando.`,
           );
         }
         const isClientRejected405 = statusCode === 405;
@@ -2736,7 +3264,7 @@ export async function startWhatsappDirectConnection(options?: {
         consecutiveReconnectFailures += 1;
 
         if (isBadSession || consecutiveReconnectFailures >= 3) {
-          // Prune ONLY ephemeral Signal ratchet files; NEVER overwrite live creds.json with static env backup!
+          // Prune ONLY ephemeral Signal ratchet files; NEVER erase creds.json or lastSuccessfulConnectionAt!
           pruneEphemeralSignalRatchetFiles();
         } else if (!hasSavedWhatsappAuthCreds() && loadLastKnownGoodBundle({allowEnvFallback: false})) {
           restoreAuthFilesFromLastKnownGoodBundle();
@@ -2752,12 +3280,11 @@ export async function startWhatsappDirectConnection(options?: {
 
         const hasRecoverable =
           hasSavedWhatsappAuthCreds() || Boolean(loadLastKnownGoodBundle({allowEnvFallback: false}));
+
+        // Allow 515 restartRequired right after scanning QR code (even if creds.json is mid-write),
+        // otherwise ONLY auto-retry when a valid registered session exists!
         const canRetry =
-          (isRestartRequired ||
-            isClientRejected405 ||
-            isBadSession ||
-            wasConnected ||
-            hasRecoverable) &&
+          (isRestartRequired || (hasRecoverable && !isFreshAttempt)) &&
           consecutiveReconnectFailures <= maxAttempts;
 
         if (canRetry) {
@@ -2768,40 +3295,52 @@ export async function startWhatsappDirectConnection(options?: {
             firstUnhealthyAtMs = Date.now();
           }
           consecutiveHealthyChecks = 0;
-          if (consecutiveReconnectFailures === 1) {
-            recordWhatsappHealthLog(
-              'reconnecting',
-              'Oscilação de rede detectada — reconectando sessão salva',
-              `Tentativa automática #${consecutiveReconnectFailures}/${maxAttempts}${statusCode ? ` (código ${statusCode})` : ''}`,
-            );
-          }
+          // Record EVERY drop with its exact statusCode and reason in Logs Simples de Saúde!
+          recordWhatsappHealthLog(
+            'reconnecting',
+            `Queda temporária (${statusCode ?? 'rede'}) — reconectando #${consecutiveReconnectFailures}/${maxAttempts}`,
+            reasonDescription,
+          );
           notifyStatusChange();
           const backoffMs = isRestartRequired
             ? 2_000
-            : isClientRejected405
-              ? 5_000
-              : getReconnectBackoffMs(consecutiveReconnectFailures);
+            : isConnectionReplaced
+              ? Math.max(15_000, getReconnectBackoffMs(consecutiveReconnectFailures))
+              : isClientRejected405
+                ? 5_000
+                : getReconnectBackoffMs(consecutiveReconnectFailures);
           logWa(
             'info',
             'reconnect-scheduled',
-            `Tentativa #${consecutiveReconnectFailures}/${maxAttempts} agendada em ${Math.round(backoffMs / 1000)}s (backoff exponencial, código=${statusCode ?? 'n/a'}).`,
+            `Tentativa #${consecutiveReconnectFailures}/${maxAttempts} agendada em ${Math.round(backoffMs / 1000)}s (código=${statusCode ?? 'n/a'}).`,
           );
           if (reconnectTimer) {
             clearTimeout(reconnectTimer);
           }
           reconnectTimer = setTimeout(() => {
             reconnectTimer = null;
-            if (manualDisconnectFlag || hasTriggeredFatalExit) {
+            if (
+              manualDisconnectFlag ||
+              hasTriggeredFatalExit ||
+              requiresQrPairing ||
+              (!isRestartRequired && !hasRecoverableWhatsappSession())
+            ) {
               isReconnecting = false;
+              connectingSinceMs = 0;
+              if (currentStatus === 'connecting') {
+                currentStatus = 'disconnected';
+                notifyStatusChange();
+              }
               return;
             }
             void startWhatsappDirectConnection({
               pairingPhone: pairingDigits || undefined,
               forceFresh: false,
+              requireExistingSession: !isRestartRequired,
               forceRefreshVersion: isClientRejected405,
               useAlternateBrowser: isClientRejected405 && !options?.useAlternateBrowser,
             }).finally(() => {
-              if (!reconnectTimer) {
+              if (!reconnectTimer && currentStatus !== 'connecting') {
                 isReconnecting = false;
               }
             });
@@ -2816,21 +3355,27 @@ export async function startWhatsappDirectConnection(options?: {
           logWa(
             'warn',
             'reconnect-cycle-exhausted',
-            `Ciclo de reconexão esgotado (ciclo global #${consecutiveRecoveryFailures}/${MAX_RECONNECT_CYCLES_BEFORE_COOLDOWN}, código=${statusCode ?? 'n/a'}). Pausando tentativas sem sobrescrever creds.json.`,
+            `Ciclo de reconexão esgotado (ciclo global #${consecutiveRecoveryFailures}/${MAX_RECONNECT_CYCLES_BEFORE_COOLDOWN}, código=${statusCode ?? 'n/a'}). Pausando tentativas sem apagar creds.json.`,
           );
-          enterReconnectCooldownPause(`reconnect-exhausted:${statusCode ?? 'unknown'}`);
+          enterReconnectCooldownPause(reasonDescription);
         } else {
+          // No valid registered session (e.g. QR code pairing failed or closed before scanning) — stop recovery immediately!
           isReconnecting = false;
           consecutiveReconnectFailures = 0;
+          if (!hasSavedWhatsappAuthCreds()) {
+            clearAuthDir();
+          }
           currentStatus = 'disconnected';
           currentQrDataUrl = null;
           currentPairingCode = null;
-          connectedPhone = null;
-          connectedName = null;
-          connectedAt = null;
           lastError = isFreshAttempt
-            ? `O servidor do WhatsApp recusou a geração do QR Code${statusCode ? ` (código ${statusCode}, v${version.join('.')})` : ''}. Aguarde alguns segundos e clique em "Gerar QR Code Agora" novamente.`
-            : `Não foi possível reconectar automaticamente${statusCode ? ` (código ${statusCode})` : ''}. Clique em "Reconectar" para tentar novamente.`;
+            ? `O servidor do WhatsApp encerrou o pareamento do QR Code (${reasonDescription}). Clique em "Gerar QR Code Agora" para tentar novamente.`
+            : `Conexão encerrada (${reasonDescription}). Clique em "Reconectar" ou escaneie o QR Code.`;
+          recordWhatsappHealthLog(
+            'disconnected',
+            `Conexão encerrada (${statusCode ?? 'sem código'})`,
+            `${reasonDescription} · Sem sessão salva para auto-recuperação.`,
+          );
           notifyStatusChange();
         }
       }
@@ -2846,6 +3391,9 @@ export async function startWhatsappDirectConnection(options?: {
           const formatted =
             code && code.length === 8 ? `${code.slice(0, 4)}-${code.slice(4)}` : code;
           clearConnectingWatchdog();
+          isReconnecting = false;
+          isFreshQrPairingInFlight = false;
+          connectingSinceMs = 0;
           currentPairingCode = formatted;
           currentStatus = 'qr_ready';
           lastError = null;
@@ -2853,6 +3401,9 @@ export async function startWhatsappDirectConnection(options?: {
           signalReady();
         } catch (err) {
           clearConnectingWatchdog();
+          isReconnecting = false;
+          isFreshQrPairingInFlight = false;
+          connectingSinceMs = 0;
           lastError =
             err instanceof Error
               ? `Não foi possível gerar código de pareamento: ${err.message}`
@@ -2871,6 +3422,9 @@ export async function startWhatsappDirectConnection(options?: {
     return getWhatsappDirectStatus();
   } catch (err) {
     isStartingSocket = false;
+    isReconnecting = false;
+    isFreshQrPairingInFlight = false;
+    connectingSinceMs = 0;
     clearConnectingWatchdog();
     currentStatus = 'error';
     currentQrDataUrl = null;
@@ -2879,6 +3433,7 @@ export async function startWhatsappDirectConnection(options?: {
       err instanceof Error
         ? `Falha ao iniciar conexão direta com WhatsApp: ${err.message}`
         : 'Falha ao iniciar conexão direta com WhatsApp.';
+    recordWhatsappHealthLog('disconnected', 'Erro ao iniciar socket do WhatsApp', lastError);
     notifyStatusChange();
     return getWhatsappDirectStatus();
   }
@@ -2886,9 +3441,12 @@ export async function startWhatsappDirectConnection(options?: {
 
 export async function disconnectWhatsappDirect(): Promise<WhatsappDirectPublicStatus> {
   manualDisconnectFlag = true;
+  requiresQrPairing = true;
+  isFreshQrPairingInFlight = false;
   socketGeneration += 1;
   isStartingSocket = false;
   isReconnecting = false;
+  connectingSinceMs = 0;
   reconnectPausedUntilMs = 0;
   consecutiveReconnectFailures = 0;
   clearConnectingWatchdog();
@@ -2903,6 +3461,7 @@ export async function disconnectWhatsappDirect(): Promise<WhatsappDirectPublicSt
   const sock = activeSock;
   activeSock = null;
   if (sock) {
+    detachAllSocketListeners(sock);
     try {
       await withTimeout(sock.logout(), 5_000, 'Logout timeout');
     } catch {
@@ -2915,6 +3474,7 @@ export async function disconnectWhatsappDirect(): Promise<WhatsappDirectPublicSt
   }
   clearAuthDir();
   clearLastKnownGoodBundleSnapshot();
+  await deleteWhatsappSessionFromRedis();
   groupMetadataCache.clear();
   discoveredChannelsMap.clear();
   msgRetryCounterCache.flushAll();
@@ -2928,6 +3488,11 @@ export async function disconnectWhatsappDirect(): Promise<WhatsappDirectPublicSt
   connectedAt = null;
   lastError = null;
   cachedGroups = [];
+  recordWhatsappHealthLog(
+    'disconnected',
+    'Sessão desconectada manualmente pelo administrador',
+    'Credenciais locais e na nuvem foram removidas. Escaneie um novo QR Code para reconectar.',
+  );
   notifyStatusChange();
   return getWhatsappDirectStatus();
 }
@@ -2940,32 +3505,38 @@ export async function autoRestoreWhatsappDirectSession(): Promise<{
     await new Promise((resolve) => setTimeout(resolve, 1500));
   }
 
+  // Hydrate persisted health metadata & lastSuccessfulConnectionAt from Upstash Redis (survives Render restarts)
+  await hydrateHealthLogsFromRedis();
+
   if (hasSavedWhatsappAuthCreds()) {
     logWa(
       'info',
       'startup-local-creds',
-      'Credenciais locais encontradas em disco (AUTH_DIR) — iniciando sessão local sem sobrescrever com WHATSAPP_SESSION_BACKUP.',
+      'Credenciais locais registradas encontradas em disco (AUTH_DIR) — iniciando sessão local sem sobrescrever com WHATSAPP_SESSION_BACKUP.',
     );
     try {
-      saveLastKnownGoodBundleSnapshot();
-      await startWhatsappDirectConnection({forceFresh: false});
+      saveLastKnownGoodBundleSnapshot(undefined, {force: true, syncRedis: true});
+      await startWhatsappDirectConnection({forceFresh: false, requireExistingSession: true});
     } catch {
       // Non-fatal startup restore
     }
     return {};
   }
 
-  // Only load WHATSAPP_SESSION_BACKUP on initial startup when local AUTH_DIR has no creds.json
-  const diskSnapshot = loadLastKnownGoodBundle({allowEnvFallback: false});
-  const envBackup = diskSnapshot ? null : loadEnvSessionBackup();
-  const savedBundle = diskSnapshot || envBackup;
+  // Priority on empty AUTH_DIR (e.g. fresh Render container): 1) Upstash Redis -> 2) Disk snapshot -> 3) WHATSAPP_SESSION_BACKUP env
+  const redisBundle = await loadWhatsappSessionFromRedis();
+  const diskSnapshot = redisBundle ? null : loadLastKnownGoodBundle({allowEnvFallback: false});
+  const envBackup = redisBundle || diskSnapshot ? null : loadEnvSessionBackup();
+  const savedBundle = redisBundle || diskSnapshot || envBackup;
   if (savedBundle) {
     logWa(
       'info',
       'startup-empty-auth-restore',
-      diskSnapshot
-        ? 'AUTH_DIR vazio na inicialização — restaurando snapshot salvo em disco.'
-        : 'AUTH_DIR vazio na inicialização — carregando WHATSAPP_SESSION_BACKUP da variável de ambiente (uso único no boot).',
+      redisBundle
+        ? 'AUTH_DIR vazio na inicialização — restaurando credenciais persistidas no Upstash Redis.'
+        : diskSnapshot
+          ? 'AUTH_DIR vazio na inicialização — restaurando snapshot salvo em disco.'
+          : 'AUTH_DIR vazio na inicialização — carregando WHATSAPP_SESSION_BACKUP da variável de ambiente (uso único no boot).',
     );
     try {
       const imported = await importWhatsappDirectSessionBundle(savedBundle);

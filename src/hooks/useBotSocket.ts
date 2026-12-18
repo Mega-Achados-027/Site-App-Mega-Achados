@@ -923,7 +923,15 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
                 break;
               }
               case 'announcedDeals:synced': {
-                const announcedDeals = msg.payload as AnnouncedDeal[];
+                const rawDeals = Array.isArray(msg.payload)
+                  ? (msg.payload as AnnouncedDeal[])
+                  : [];
+                const seenIds = new Set<string>();
+                const announcedDeals = rawDeals.filter((d) => {
+                  if (!d?.id || seenIds.has(d.id)) return false;
+                  seenIds.add(d.id);
+                  return true;
+                });
                 setState((prev) => (prev ? {...prev, announcedDeals} : prev));
                 break;
               }

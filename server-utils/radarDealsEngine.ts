@@ -364,6 +364,17 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
     }
   }
 
+  function dedupeAnnouncedDealsById(deals: AnnouncedDeal[]): AnnouncedDeal[] {
+    const seenIds = new Set<string>();
+    const result: AnnouncedDeal[] = [];
+    for (const deal of deals) {
+      if (!deal?.id || seenIds.has(deal.id)) continue;
+      seenIds.add(deal.id);
+      result.push(deal);
+    }
+    return result;
+  }
+
   function pruneExpiredAndInvalidDeals(shouldBroadcast = false): boolean {
     const state = getState();
     const nowMs = Date.now();
@@ -374,8 +385,15 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
     const prevCount = state.announcedDeals.length;
     let changed = false;
     const validDeals: AnnouncedDeal[] = [];
+    const seenDealIds = new Set<string>();
 
     for (const deal of state.announcedDeals) {
+      if (!deal?.id || seenDealIds.has(deal.id)) {
+        changed = true;
+        continue;
+      }
+      seenDealIds.add(deal.id);
+
       if (!deal.verifiedByManualSearch) {
         changed = true;
         continue;
@@ -1268,8 +1286,8 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
     const keptExisting = state.announcedDeals.filter((d) => !seenFinal.has(d.productId));
     state.announcedDeals =
       filteredCombinedFresh.length > 0
-        ? [...filteredCombinedFresh, ...keptExisting].slice(0, 30)
-        : state.announcedDeals;
+        ? dedupeAnnouncedDealsById([...filteredCombinedFresh, ...keptExisting]).slice(0, 30)
+        : dedupeAnnouncedDealsById(state.announcedDeals);
     if (state.announcedDeals.length > 0) {
       const syncedRadar = syncDealsIntoRadarProducts(
         state.products,
@@ -1554,7 +1572,10 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
 
       const finalUnpostedBatch = await filterDealsNotPostedInRedis(newlyPublished);
       if (finalUnpostedBatch.length > 0) {
-        state.announcedDeals = [...finalUnpostedBatch, ...state.announcedDeals].slice(0, 30);
+        state.announcedDeals = dedupeAnnouncedDealsById([
+          ...finalUnpostedBatch,
+          ...state.announcedDeals,
+        ]).slice(0, 30);
         const syncedRadar = syncDealsIntoRadarProducts(
           state.products,
           state.announcedDeals,
