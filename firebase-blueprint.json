@@ -158,6 +158,147 @@
       },
       "required": ["id", "userId", "dealType", "title", "storeOrAirline", "price", "affiliateUrl", "createdAt"]
     },
+    "FlightPriceAlert": {
+      "title": "FlightPriceAlert",
+      "description": "Personal flight route price-drop alert saved by a signed-in member.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic flight alert identifier matching the document ID."
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "scope": {
+          "type": "string",
+          "enum": ["national", "international"],
+          "description": "Flight scope."
+        },
+        "originIata": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$",
+          "description": "Origin airport IATA code."
+        },
+        "originCity": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Origin city name."
+        },
+        "destinationIata": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$",
+          "description": "Destination airport IATA code."
+        },
+        "destinationCity": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Destination city name."
+        },
+        "departureDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "ISO departure date."
+        },
+        "returnDate": {
+          "type": "string",
+          "maxLength": 10,
+          "description": "Optional ISO return date for round-trip alerts."
+        },
+        "tripType": {
+          "type": "string",
+          "enum": ["roundtrip", "oneway", "returnonly"],
+          "description": "Trip direction mode."
+        },
+        "passengers": {
+          "type": "number",
+          "description": "Number of adult passengers (1 to 9)."
+        },
+        "cabinClass": {
+          "type": "string",
+          "enum": ["Econômica", "Econômica Premium", "Executiva"],
+          "description": "Cabin class."
+        },
+        "targetMaxPrice": {
+          "type": "number",
+          "description": "Desired max price threshold in BRL."
+        },
+        "lastKnownPrice": {
+          "type": "number",
+          "description": "Most recently verified lowest fare in BRL."
+        },
+        "lastKnownAirline": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Airline offering the latest lowest fare."
+        },
+        "bookingUrl": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 1200,
+          "description": "Direct Google Flights or airline search URL."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the alert is active."
+        },
+        "triggered": {
+          "type": "boolean",
+          "description": "Whether lastKnownPrice is at or below targetMaxPrice."
+        },
+        "lastCheckedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp of the latest price check."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "scope",
+        "originIata",
+        "originCity",
+        "destinationIata",
+        "destinationCity",
+        "departureDate",
+        "tripType",
+        "passengers",
+        "cabinClass",
+        "targetMaxPrice",
+        "lastKnownPrice",
+        "bookingUrl",
+        "active",
+        "triggered",
+        "lastCheckedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "WhatsappForwarderSettings": {
       "title": "WhatsappForwarderSettings",
       "description": "Admin-managed WhatsApp sender number used as the official message forwarder for opted-in members.",
@@ -554,6 +695,12 @@
         "$ref": "#/entities/SavedDeal"
       },
       "description": "Saved favorite product and travel promotions per user."
+    },
+    "/users/{userId}/flightAlerts/{alertId}": {
+      "schema": {
+        "$ref": "#/entities/FlightPriceAlert"
+      },
+      "description": "Personal flight route price-drop alerts saved by signed-in members."
     },
     "/whatsappSettings/{docId}": {
       "schema": {

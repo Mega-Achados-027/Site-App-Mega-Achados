@@ -121,7 +121,7 @@ export const AdminMercadoLivreConnector: React.FC = () => {
     if (!sessionInput.trim()) {
       setFeedback({
         type: 'error',
-        text: 'Cole o comando "Copy as cURL" do createLink ou o cabeçalho Cookie da sua conta logada no Mercado Livre.',
+        text: 'Cole o comando "Copiar como cURL" de qualquer requisição autenticada em mercadolivre.com.br ou o cabeçalho Cookie da sua conta logada.',
       });
       return;
     }
@@ -180,7 +180,7 @@ export const AdminMercadoLivreConnector: React.FC = () => {
           type: 'error',
           text:
             data.message ||
-            'Sessão salva, mas o Mercado Livre recusou o teste automático (cookie expirado ou faltando x-csrf-token). Tente copiar o cURL direto da requisição createLink.',
+            'Sessão salva, mas o Mercado Livre recusou o teste automático (cookie expirado ou bloqueio temporário). Tente copiar um cURL atualizado de qualquer página autenticada em mercadolivre.com.br.',
         });
       }
     } catch {
@@ -393,10 +393,12 @@ export const AdminMercadoLivreConnector: React.FC = () => {
                 → aba <strong>Rede (Network)</strong> → clique em <strong>Gerar</strong> em 1 produto qualquer.
               </li>
               <li>
-                <strong className="text-zinc-900 dark:text-yellow-400">3.</strong> Clique com o botão direito na chamada{' '}
-                <span className="font-mono text-amber-700 dark:text-yellow-400">createLink</span> →{' '}
-                <strong>Copiar → Copiar como cURL</strong> (ou copie apenas o valor do cabeçalho{' '}
-                <span className="font-mono">Cookie</span>) e cole abaixo.
+                <strong className="text-zinc-900 dark:text-yellow-400">3.</strong> Clique com o botão direito em{' '}
+                <strong>qualquer requisição autenticada</strong> de{' '}
+                <span className="font-mono text-amber-700 dark:text-yellow-400">mercadolivre.com.br</span>{' '}
+                (ex: <span className="font-mono">createLink</span> ou a própria página) →{' '}
+                <strong>Copiar → Copiar como cURL</strong> (ou cole a string{' '}
+                <span className="font-mono">Cookie: ...</span>) abaixo.
               </li>
             </ol>
           </div>
@@ -434,11 +436,11 @@ export const AdminMercadoLivreConnector: React.FC = () => {
                 rows={4}
                 value={sessionInput}
                 onChange={(e) => setSessionInput(e.target.value)}
-                placeholder="Cole aqui o comando curl 'https://www.mercadolivre.com.br/affiliate-program/api/v2/affiliates/createLink' ... ou sua string Cookie: ssid=...; _csrf=..."
+                placeholder='Cole aqui o cURL de mercadolivre.com.br, "Cookie: ssid=...", Header String (ssid=...; _csrf=...) ou JSON do Cookie-Editor'
                 className="w-full p-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs font-mono text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
               />
               <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
-                A sessão fica guardada apenas no servidor (criptografada) e nunca é exibida para clientes do site.
+                A sessão e o cache meli.la ficam salvos de forma criptografada no Redis e nunca são exibidos para clientes do site.
               </p>
             </div>
 

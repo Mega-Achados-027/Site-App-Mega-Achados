@@ -11,7 +11,10 @@ import {
 import {createAlertDispatcher} from './server-utils/emailWebhookAlerts.ts';
 import {registerFlightsRoutes} from './server-utils/flightsRouter.ts';
 import {registerAuthRoutes} from './server-utils/localAuthStore.ts';
-import {isMlSessionConnected} from './server-utils/mlLinkBuilder.ts';
+import {
+  initMlLinkBuilderFromRedis,
+  isMlSessionConnected,
+} from './server-utils/mlLinkBuilder.ts';
 import {createRadarDealsEngine} from './server-utils/radarDealsEngine.ts';
 import {
   DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG,
@@ -850,6 +853,9 @@ async function startServer() {
     })
     .catch(() => {});
 
+  // Hydrate Mercado Livre affiliate session & meli.la link cache from Upstash Redis on boot + start 45-min keep-alive
+  void initMlLinkBuilderFromRedis().catch(() => {});
+
   // Background scheduler timers
   let lastAutoScanMs = Date.now();
   let lastCouponDealVerifyMs = 0;
@@ -1148,11 +1154,36 @@ async function startServer() {
 
 // --- Process Resilience & Clean Shutdown ---
 
+function isNonFatalBaileysProtocolError(err: unknown): boolean {
+  const errObj = err as {output?: {statusCode?: number}; data?: number; message?: string} | null;
+  const statusCode =
+    typeof errObj?.output?.statusCode === 'number'
+      ? errObj.output.statusCode
+      : typeof errObj?.data === 'number'
+        ? errObj.data
+        : undefined;
+  if (
+    statusCode === 400 ||
+    statusCode === 403 ||
+    statusCode === 404 ||
+    statusCode === 409 ||
+    statusCode === 410 ||
+    statusCode === 440
+  ) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /\b(bad-request|item-not-found|not-acceptable|not-authorized|forbidden|gone|conflict|connectionReplaced|resource-constraint|feature-not-implemented|bad mac|no sessions)\b|stream errored \(conflict\)/i.test(
+    msg,
+  );
+}
+
 function isRecoverableSocketOrBaileysError(err: unknown): boolean {
+  if (isNonFatalBaileysProtocolError(err)) return false;
   const msg = err instanceof Error ? err.message : String(err || '');
   const stack = err instanceof Error ? err.stack || '' : '';
   const combined = `${msg}\n${stack}`;
-  return /unsupported state or unable to authenticate data|aesDecryptGCM|noise-handler|@whiskeysockets\/baileys|bad mac|decipheriv|websocket|econnreset|etimedout|epipe|econnrefused|socket hang up/i.test(
+  return /unsupported state or unable to authenticate data|aesDecryptGCM|noise-handler|decipheriv|websocket|econnreset|etimedout|epipe|econnrefused|socket hang up/i.test(
     combined,
   );
 }
@@ -1178,6 +1209,12 @@ process.on('uncaughtException', (err) => {
 process.on('unhandledRejection', (reason) => {
   const msg = reason instanceof Error ? reason.message : String(reason || '');
   const stackTrace = reason instanceof Error ? reason.stack || reason.message : String(reason || '');
+  if (isNonFatalBaileysProtocolError(reason)) {
+    console.warn(
+      `[${formatBrasiliaTimestamp()}] [Server] Rejeição não-fatal de protocolo WhatsApp ignorada: ${msg || 'bad-request'}`,
+    );
+    return;
+  }
   console.error(
     `[${formatBrasiliaTimestamp()}] [Server] Promise rejeitada não tratada (unhandledRejection):\n${stackTrace}`,
   );

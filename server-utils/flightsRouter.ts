@@ -11,14 +11,17 @@ import type {
   Airport,
   AlertNotification,
   AppStateSnapshot,
+  FlightCalendarDayPrice,
   FlightComparisonResult,
   FlightFareOffer,
   FlightGroundingSource,
   FlightLegDetail,
+  FlightMonthlyCalendarResult,
   FlightPriceHistoryPoint,
   FlightReturnLeg,
   StoreConfig,
   TravelScope,
+  TripType,
 } from '../src/types.ts';
 import {DEFAULT_WHATSAPP_TEMPLATE, formatWhatsAppPromoMessage} from '../src/utils/affiliate.ts';
 import {
@@ -3088,5 +3091,441 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
     deps.saveState(state);
     deps.broadcast('alert:triggered', alert);
     res.status(201).json(alert);
+  });
+
+  // --- Monthly Lowest-Fare Calendar Endpoint (Real Live Fares, 30-min cache) ---
+  interface CalendarCacheEntry {
+    expiresAt: number;
+    data: FlightMonthlyCalendarResult;
+  }
+  const flightCalendarCache = new Map<string, CalendarCacheEntry>();
+  const CALENDAR_CACHE_TTL_MS = 30 * 60 * 1000;
+  const CALENDAR_CACHE_MAX_ENTRIES = 120;
+
+  function addDaysToIso(isoDate: string, days: number): string {
+    const m = isoDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m) return isoDate;
+    const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + days));
+    return dt.toISOString().slice(0, 10);
+  }
+
+  app.post('/api/flights/calendar', async (req, res) => {
+    const body = req.body || {};
+    const scope: TravelScope = body.scope === 'international' ? 'international' : 'national';
+    const originCode = String(body.originIata || (scope === 'national' ? 'VIX' : 'GRU'))
+      .trim()
+      .toUpperCase();
+    const destCode = String(body.destinationIata || (scope === 'national' ? 'GRU' : 'LIS'))
+      .trim()
+      .toUpperCase();
+    const tripType: TripType =
+      body.tripType === 'returnonly'
+        ? 'returnonly'
+        : body.tripType === 'oneway'
+          ? 'oneway'
+          : 'roundtrip';
+    const stayDays = Math.max(1, Math.min(30, Math.round(Number(body.stayDays) || 5)));
+    const passengers = Math.max(1, Math.min(9, Math.round(Number(body.passengers) || 1)));
+    const cabinClass: 'Econômica' | 'Econômica Premium' | 'Executiva' =
+      body.cabinClass === 'Executiva'
+        ? 'Executiva'
+        : body.cabinClass === 'Econômica Premium'
+          ? 'Econômica Premium'
+          : 'Econômica';
+    const forceRefresh = Boolean(body.forceRefresh);
+
+    const {origin, destination} = resolveAirportPair(scope, originCode, destCode);
+    if (!origin || !destination || origin.iata === destination.iata) {
+      res.status(400).json({error: 'Aeroportos de origem e destino inválidos para o calendário.'});
+      return;
+    }
+
+    const nowUtc = new Date();
+    const todayIso = nowUtc.toISOString().slice(0, 10);
+    const defaultYm = `${nowUtc.getUTCFullYear()}-${String(nowUtc.getUTCMonth() + 1).padStart(2, '0')}`;
+    const rawYm = String(body.yearMonth || defaultYm).trim();
+    const ymMatch = rawYm.match(/^(\d{4})-(\d{2})$/);
+    const year = ymMatch ? Number(ymMatch[1]) : nowUtc.getUTCFullYear();
+    const monthNum = ymMatch ? Number(ymMatch[2]) : nowUtc.getUTCMonth() + 1;
+
+    if (!Number.isInteger(year) || !Number.isInteger(monthNum) || monthNum < 1 || monthNum > 12) {
+      res.status(400).json({error: 'Mês inválido. Use o formato YYYY-MM.'});
+      return;
+    }
+
+    const yearMonth = `${year}-${String(monthNum).padStart(2, '0')}`;
+    const lastDayOfMonth = new Date(Date.UTC(year, monthNum, 0)).getUTCDate();
+    const isRT = tripType === 'roundtrip';
+    const cacheKey = `${origin.iata}-${destination.iata}-${yearMonth}-${tripType}-${isRT ? stayDays : 0}-${passengers}-${cabinClass}`;
+
+    const cached = flightCalendarCache.get(cacheKey);
+    if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
+      res.json(cached.data);
+      return;
+    }
+
+    const kiwiCabin =
+      cabinClass === 'Executiva'
+        ? 'BUSINESS'
+        : cabinClass === 'Econômica Premium'
+          ? 'ECONOMY_PREMIUM'
+          : 'ECONOMY';
+
+    const futureDays: number[] = [];
+    for (let d = 1; d <= lastDayOfMonth; d++) {
+      const iso = `${yearMonth}-${String(d).padStart(2, '0')}`;
+      if (iso >= todayIso) futureDays.push(d);
+    }
+
+    interface DayFareCandidate {
+      price: number;
+      airlineCode?: string;
+      returnDate?: string;
+      stayDelta: number;
+    }
+    const dayMap = new Map<string, DayFareCandidate>();
+
+    // Seed from existing live single-day cache if matching this route/month/trip
+    const cachePrefix = `${origin.iata}-${destination.iata}-${tripType}-`;
+    for (const [k, entry] of flightLiveCache.entries()) {
+      if (!k.startsWith(cachePrefix)) continue;
+      if (Date.now() - entry.cachedAtMs > 60 * 60 * 1000) continue;
+      if (!entry.data.flights.length) continue;
+      const parts = k.slice(cachePrefix.length).split('-');
+      // key format: dep(YYYY-MM-DD)-ret(YYYY-MM-DD|OW)-pax-cabin
+      const depIso = parts.slice(0, 3).join('-');
+      if (!depIso.startsWith(yearMonth) || depIso < todayIso) continue;
+      const retPart = parts[3] === 'OW' ? undefined : parts.slice(3, 6).join('-');
+      const paxIdx = parts[3] === 'OW' ? 4 : 6;
+      if (Number(parts[paxIdx]) !== passengers) continue;
+      const cabinPart = parts.slice(paxIdx + 1).join('-');
+      if (cabinPart !== cabinClass) continue;
+      const bestF = entry.data.flights[0];
+      if (!bestF || bestF.priceBrl <= 0) continue;
+      const stayDelta = isRT && retPart ? Math.abs(daysBetweenIsoDates(depIso, retPart) - stayDays) : 0;
+      if (isRT && stayDelta > 3) continue;
+      dayMap.set(depIso, {
+        price: Math.round(bestF.priceBrl),
+        airlineCode: bestF.carrierCode,
+        returnDate: isRT ? retPart || addDaysToIso(depIso, stayDays) : undefined,
+        stayDelta,
+      });
+    }
+
+    // Query Kiwi/Skypicker GraphQL in parallel 5-day windows for full-month real coverage
+    if (futureDays.length > 0) {
+      const chunks: Array<{startIso: string; endIso: string; retStartIso?: string; retEndIso?: string}> = [];
+      const firstDay = futureDays[0];
+      const maxDay = futureDays[futureDays.length - 1];
+      for (let d = firstDay; d <= maxDay; d += 5) {
+        const endD = Math.min(maxDay, d + 4);
+        const startIso = `${yearMonth}-${String(d).padStart(2, '0')}`;
+        const endIso = `${yearMonth}-${String(endD).padStart(2, '0')}`;
+        chunks.push({
+          startIso,
+          endIso,
+          retStartIso: isRT ? addDaysToIso(startIso, stayDays) : undefined,
+          retEndIso: isRT ? addDaysToIso(endIso, stayDays) : undefined,
+        });
+      }
+
+      const featureName = isRT ? 'SearchReturnItinerariesQuery' : 'SearchOneWayItinerariesQuery';
+      const query = isRT
+        ? `query CalendarReturn($search: SearchReturnInput!, $filter: ItinerariesFilterInput, $options: ItinerariesOptionsInput) {
+            returnItineraries(search: $search, filter: $filter, options: $options) {
+              ... on Itineraries {
+                itineraries {
+                  ... on ItineraryReturn {
+                    price { amount }
+                    outbound { sectorSegments { segment { source { localTime } carrier { code } } } }
+                    inbound { sectorSegments { segment { source { localTime } } } }
+                  }
+                }
+              }
+            }
+          }`
+        : `query CalendarOneWay($search: SearchOnewayInput!, $filter: ItinerariesFilterInput, $options: ItinerariesOptionsInput) {
+            onewayItineraries(search: $search, filter: $filter, options: $options) {
+              ... on Itineraries {
+                itineraries {
+                  ... on ItineraryOneWay {
+                    price { amount }
+                    sector { sectorSegments { segment { source { localTime } carrier { code } } } }
+                  }
+                }
+              }
+            }
+          }`;
+
+      const chunkSettled = await Promise.allSettled(
+        chunks.map(async (chunk) => {
+          const itineraryInput: Record<string, unknown> = {
+            source: {ids: [`Station:airport:${origin.iata}`]},
+            destination: {ids: [`Station:airport:${destination.iata}`]},
+            outboundDepartureDate: {
+              start: `${chunk.startIso}T00:00:00`,
+              end: `${chunk.endIso}T23:59:59`,
+            },
+          };
+          if (isRT && chunk.retStartIso && chunk.retEndIso) {
+            itineraryInput.inboundDepartureDate = {
+              start: `${chunk.retStartIso}T00:00:00`,
+              end: `${chunk.retEndIso}T23:59:59`,
+            };
+          }
+
+          const resp = await fetch(
+            `https://api.skypicker.com/umbrella/v2/graphql?featureName=${featureName}`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'User-Agent': GOOGLE_FLIGHTS_USER_AGENTS[0],
+                'Accept-Language': 'pt-BR,pt;q=0.9',
+              },
+              body: JSON.stringify({
+                query,
+                variables: {
+                  search: {
+                    itinerary: itineraryInput,
+                    passengers: {adults: passengers, children: 0, infants: 0},
+                    cabinClass: {cabinClass: kiwiCabin, applyMixedClasses: false},
+                  },
+                  filter: isRT
+                    ? {
+                        limit: 65,
+                        allowReturnFromDifferentCity: false,
+                        allowChangeInboundDestination: false,
+                        allowChangeInboundSource: false,
+                      }
+                    : {limit: 65},
+                  options: {
+                    currency: 'BRL',
+                    locale: 'br',
+                    partner: 'skypicker',
+                    sortBy: 'PRICE',
+                    storeSearch: false,
+                  },
+                },
+              }),
+              signal: AbortSignal.timeout(10_000),
+            },
+          );
+          if (!resp.ok) return [];
+          const json = (await resp.json()) as {
+            data?: {
+              returnItineraries?: {itineraries?: Array<Record<string, unknown>>};
+              onewayItineraries?: {itineraries?: Array<Record<string, unknown>>};
+            };
+          };
+          return isRT
+            ? json?.data?.returnItineraries?.itineraries || []
+            : json?.data?.onewayItineraries?.itineraries || [];
+        }),
+      );
+
+      for (const settled of chunkSettled) {
+        if (settled.status !== 'fulfilled' || !Array.isArray(settled.value)) continue;
+        for (const item of settled.value) {
+          const priceObj = item.price as {amount?: string | number} | undefined;
+          const price = Math.round(Number(priceObj?.amount || 0));
+          if (!Number.isFinite(price) || price <= 0) continue;
+
+          const outSector = (isRT ? item.outbound : item.sector) as
+            | {sectorSegments?: Array<{segment?: {source?: {localTime?: string}; carrier?: {code?: string}}}>}
+            | undefined;
+          const firstSeg = outSector?.sectorSegments?.[0]?.segment;
+          const depIso = String(firstSeg?.source?.localTime || '').slice(0, 10);
+          if (!depIso.startsWith(yearMonth) || depIso < todayIso) continue;
+          const carrierCode = String(firstSeg?.carrier?.code || '').trim().toUpperCase() || undefined;
+
+          let retIso: string | undefined;
+          let stayDelta = 0;
+          if (isRT) {
+            const inSector = item.inbound as
+              | {sectorSegments?: Array<{segment?: {source?: {localTime?: string}}}>}
+              | undefined;
+            const inTime = String(inSector?.sectorSegments?.[0]?.segment?.source?.localTime || '').slice(0, 10);
+            retIso = /^\d{4}-\d{2}-\d{2}$/.test(inTime) ? inTime : addDaysToIso(depIso, stayDays);
+            stayDelta = Math.abs(daysBetweenIsoDates(depIso, retIso) - stayDays);
+          }
+
+          const existing = dayMap.get(depIso);
+          if (
+            !existing ||
+            price < existing.price ||
+            (price === existing.price && stayDelta < existing.stayDelta)
+          ) {
+            dayMap.set(depIso, {
+              price,
+              airlineCode: carrierCode,
+              returnDate: retIso,
+              stayDelta,
+            });
+          }
+        }
+      }
+    }
+
+    const pricedValues = Array.from(dayMap.values()).map((d) => d.price);
+    if (pricedValues.length === 0 && cached) {
+      res.json({...cached.data, stale: true});
+      return;
+    }
+
+    const lowestMonthPrice = pricedValues.length > 0 ? Math.min(...pricedValues) : null;
+    const avgMonthPrice =
+      pricedValues.length > 0
+        ? Math.round(pricedValues.reduce((sum, p) => sum + p, 0) / pricedValues.length)
+        : null;
+
+    let cheapestDate: string | null = null;
+    let cheapestReturnDate: string | null = null;
+    const days: FlightCalendarDayPrice[] = [];
+
+    for (let d = 1; d <= lastDayOfMonth; d++) {
+      const iso = `${yearMonth}-${String(d).padStart(2, '0')}`;
+      const isPast = iso < todayIso;
+      const found = !isPast ? dayMap.get(iso) : undefined;
+      const price = found ? found.price : null;
+      const isCheapest =
+        price !== null &&
+        lowestMonthPrice !== null &&
+        price <= Math.round(lowestMonthPrice * 1.02);
+      const isBelowAverage =
+        price !== null &&
+        avgMonthPrice !== null &&
+        !isCheapest &&
+        price <= Math.round(avgMonthPrice * 0.94);
+
+      if (price !== null && price === lowestMonthPrice && !cheapestDate) {
+        cheapestDate = iso;
+        cheapestReturnDate = found?.returnDate || (isRT ? addDaysToIso(iso, stayDays) : null);
+      }
+
+      days.push({
+        date: iso,
+        returnDate: found?.returnDate || (isRT && !isPast ? addDaysToIso(iso, stayDays) : undefined),
+        lowestPrice: price,
+        airlineCode: found?.airlineCode,
+        isCheapest,
+        isBelowAverage,
+        isPast,
+      });
+    }
+
+    const payload: FlightMonthlyCalendarResult = {
+      originIata: origin.iata,
+      originCity: origin.city,
+      destinationIata: destination.iata,
+      destinationCity: destination.city,
+      yearMonth,
+      tripType,
+      stayDays: isRT ? stayDays : 0,
+      passengers,
+      cabinClass,
+      days,
+      lowestMonthPrice,
+      avgMonthPrice,
+      cheapestDate,
+      cheapestReturnDate,
+      pricedDaysCount: pricedValues.length,
+      providerName: 'Tarifas Reais Mensais (Kiwi + Cache Ao Vivo)',
+      fetchedAt: new Date().toISOString(),
+      stale: false,
+    };
+
+    if (pricedValues.length > 0) {
+      if (flightCalendarCache.size >= CALENDAR_CACHE_MAX_ENTRIES) {
+        const oldestKey = flightCalendarCache.keys().next().value;
+        if (oldestKey) flightCalendarCache.delete(oldestKey);
+      }
+      flightCalendarCache.set(cacheKey, {
+        expiresAt: Date.now() + CALENDAR_CACHE_TTL_MS,
+        data: payload,
+      });
+    }
+
+    console.log(
+      `[Flights Calendar] ${origin.iata}->${destination.iata} ym=${yearMonth} trip=${tripType} stay=${stayDays}d priced=${pricedValues.length}/${lastDayOfMonth} lowest=${lowestMonthPrice ?? 'none'}`,
+    );
+    res.json(payload);
+  });
+
+  // --- Member Flight Price Alert Live Check Endpoint ---
+  app.post('/api/flights/alerts/check-price', async (req, res) => {
+    const body = req.body || {};
+    const scope: TravelScope = body.scope === 'international' ? 'international' : 'national';
+    const originCode = String(body.originIata || '').trim().toUpperCase();
+    const destCode = String(body.destinationIata || '').trim().toUpperCase();
+    const departureDate = String(body.departureDate || '').trim();
+    const returnDate = body.returnDate ? String(body.returnDate).trim() : undefined;
+    const tripType: TripType =
+      body.tripType === 'returnonly'
+        ? 'returnonly'
+        : body.tripType === 'oneway'
+          ? 'oneway'
+          : 'roundtrip';
+    const passengers = Math.max(1, Math.min(9, Math.round(Number(body.passengers) || 1)));
+    const cabinClass: 'Econômica' | 'Econômica Premium' | 'Executiva' =
+      body.cabinClass === 'Executiva'
+        ? 'Executiva'
+        : body.cabinClass === 'Econômica Premium'
+          ? 'Econômica Premium'
+          : 'Econômica';
+    const targetMaxPrice = Math.max(50, Number(body.targetMaxPrice) || 0);
+
+    const {origin, destination} = resolveAirportPair(scope, originCode, destCode);
+    if (!origin || !destination || !/^\d{4}-\d{2}-\d{2}$/.test(departureDate)) {
+      res.status(400).json({error: 'Parâmetros de rota ou data inválidos para verificar alerta.'});
+      return;
+    }
+
+    const effectiveReturn =
+      tripType === 'roundtrip' && returnDate && /^\d{4}-\d{2}-\d{2}$/.test(returnDate)
+        ? returnDate
+        : undefined;
+    const apiTripType: 'roundtrip' | 'oneway' =
+      tripType === 'roundtrip' && effectiveReturn ? 'roundtrip' : 'oneway';
+
+    try {
+      const liveData = await fetchLiveGoogleFlights({
+        originIata: origin.iata,
+        destIata: destination.iata,
+        departureDate,
+        returnDate: effectiveReturn,
+        tripType: apiTripType,
+        passengers,
+        cabinClass,
+        forceRefresh: Boolean(body.forceRefresh),
+      });
+
+      const best = liveData.flights[0];
+      const lowestPrice = best ? Math.round(best.priceBrl) : 0;
+      const meta = best ? AIRLINE_BY_CODE.get(best.carrierCode) : undefined;
+      const airlineName = best?.airlineNames?.[0] || meta?.name || best?.carrierCode || '';
+      const bookingUrl = buildGoogleFlightsTfsUrl({
+        originIata: origin.iata,
+        destIata: destination.iata,
+        departureDate,
+        returnDate: effectiveReturn,
+        tripType: apiTripType,
+        passengers,
+        cabinClass,
+      });
+
+      res.json({
+        lowestPrice,
+        airlineCode: best?.carrierCode || '',
+        airlineName,
+        bookingUrl,
+        triggered: lowestPrice > 0 && targetMaxPrice > 0 && lowestPrice <= targetMaxPrice,
+        checkedAt: liveData.cachedAt || liveData.fetchedAt || new Date().toISOString(),
+        stale: Boolean(liveData.stale),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Não foi possível verificar a tarifa agora.';
+      res.status(502).json({error: msg});
+    }
   });
 }

@@ -12,6 +12,7 @@ import {
   AlertCircle,
   ArrowLeftRight,
   Bell,
+  BellRing,
   Bookmark,
   BookmarkCheck,
   Check,
@@ -19,6 +20,7 @@ import {
   Clock,
   ExternalLink,
   Globe,
+  Lock,
   Luggage,
   MapPin,
   MessageCircle,
@@ -27,12 +29,14 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
 import type {
   Airport,
   BotConfig,
   FlightComparisonResult,
   FlightFareOffer,
+  MemberFlightAlert,
   TravelScope,
   TripType,
 } from '../types.ts';
@@ -42,8 +46,9 @@ import {
   INTERNATIONAL_DESTINATIONS,
 } from '../data/airports.ts';
 import {useAuth} from '../contexts/AuthContext.tsx';
-import {buildWhatsAppDeepLink, formatWhatsAppPromoMessage} from '../utils/affiliate.ts';
 import {formatBRL} from '../utils/format.ts';
+import {FlightFareCalendar} from './FlightFareCalendar.tsx';
+import {ShareFlightModal} from './ShareFlightModal.tsx';
 
 interface TravelFlightsViewProps {
   botConfig: BotConfig;
@@ -286,7 +291,15 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
   controlledScope,
   onScopeChange,
 }) => {
-  const {user, isDealSaved, toggleSaveDeal} = useAuth();
+  const {
+    user,
+    isDealSaved,
+    toggleSaveDeal,
+    flightAlerts,
+    saveFlightAlert,
+    updateFlightAlertPrice,
+    deleteFlightAlert,
+  } = useAuth();
   const initialScope: TravelScope = controlledScope ?? 'national';
   const [scope, setScope] = useState<TravelScope>(initialScope);
   const [intlDirection, setIntlDirection] = useState<'br_to_intl' | 'intl_to_br'>('br_to_intl');
@@ -328,6 +341,9 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
   const [alertTargetPrice, setAlertTargetPrice] = useState<string>('');
   const [creatingAlert, setCreatingAlert] = useState<boolean>(false);
   const [alertSavedMsg, setAlertSavedMsg] = useState<string | null>(null);
+  const [alertErrorMsg, setAlertErrorMsg] = useState<string | null>(null);
+  const [checkingAlertId, setCheckingAlertId] = useState<string | null>(null);
+  const [shareOffer, setShareOffer] = useState<FlightFareOffer | null>(null);
   const searchRequestIdRef = useRef<number>(0);
 
   const cooldownRemainingSec =
@@ -394,6 +410,8 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
     nextDest?: string;
     nextConnectionHub?: string;
     nextTripType?: TripType;
+    nextDepartureDate?: string;
+    nextReturnDate?: string;
     nextAvoidThirdParty?: boolean;
     forceRefresh?: boolean;
   }) => {
@@ -402,13 +420,15 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
     const dest = String(params?.nextDest ?? destIata).trim().toUpperCase();
     const hub = params?.nextConnectionHub ?? connectionHubIata;
     const tType = params?.nextTripType ?? tripType;
+    const depInput = params?.nextDepartureDate ?? departureDate;
+    const retInput = params?.nextReturnDate ?? returnDate;
     const avoid = params?.nextAvoidThirdParty ?? avoidThirdParty;
     const forceRefresh = params?.forceRefresh === true;
 
-    const isoDep = normalizeIsoDateInput(tType === 'returnonly' ? returnDate : departureDate);
+    const isoDep = normalizeIsoDateInput(tType === 'returnonly' ? retInput : depInput);
     const isoRet =
       tType === 'roundtrip' || tType === 'returnonly'
-        ? normalizeIsoDateInput(returnDate)
+        ? normalizeIsoDateInput(retInput)
         : undefined;
 
     if (!/^[A-Z]{3}$/.test(orig) || !/^[A-Z]{3}$/.test(dest)) {
@@ -719,6 +739,7 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
     const best = result.offers[0];
     setCreatingAlert(true);
     setAlertSavedMsg(null);
+    setAlertErrorMsg(null);
     try {
       const resp = await fetch('/api/flights/alert', {
         method: 'POST',
@@ -744,25 +765,146 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
     }
   };
 
-  const buildOfferWhatsAppLink = (offer: FlightFareOffer) => {
-    if (!result) return '#';
-    const legSummary =
-      result.tripType === 'roundtrip' && offer.returnLeg
-        ? `Ida ${offer.flightNumber} (${offer.departureTime}) · Volta ${offer.returnLeg.flightNumber} (${offer.returnLeg.departureTime})`
-        : offer.stopLabel;
-    const msg = formatWhatsAppPromoMessage({
-      template: botConfig.whatsappTemplate,
-      productName: `Passagem ${result.origin.city} (${result.origin.iata}) → ${result.destination.city} (${result.destination.iata}) · ${legSummary}`,
-      storeName: offer.airlineName,
-      oldPrice: result.avgPrice,
-      newPrice: offer.roundTripTotal,
-      discountPercent: Math.max(
-        5,
-        Math.round(((result.avgPrice - offer.roundTripTotal) / result.avgPrice) * 100),
-      ),
-      affiliateUrl: getBestDirectBookingUrl(offer),
+  const handleSaveMemberFlightAlert = async () => {
+    if (!user) {
+      onRequireAuth?.('login');
+      return;
+    }
+    if (!result || result.offers.length === 0) return;
+    const best = result.offers[0];
+    const parsedTarget = Math.max(
+      50,
+      Math.round(Number(alertTargetPrice) || Math.round(best.roundTripTotal * 0.95)),
+    );
+    setCreatingAlert(true);
+    setAlertSavedMsg(null);
+    setAlertErrorMsg(null);
+    try {
+      const saved = await saveFlightAlert({
+        scope: result.scope,
+        originIata: result.origin.iata,
+        originCity: result.origin.city,
+        destinationIata: result.destination.iata,
+        destinationCity: result.destination.city,
+        departureDate: result.departureDate,
+        returnDate: result.tripType === 'roundtrip' ? result.returnDate : undefined,
+        tripType: result.tripType,
+        passengers: result.passengers,
+        cabinClass: result.cabinClass,
+        targetMaxPrice: parsedTarget,
+        lastKnownPrice: best.roundTripTotal,
+        lastKnownAirline: best.airlineName,
+        bookingUrl: getBestDirectBookingUrl(best),
+      });
+      if (saved) {
+        setAlertSavedMsg(
+          `Alerta pessoal salvo na sua conta: ${result.origin.iata} → ${result.destination.iata} com meta de ${formatBRL(parsedTarget)}.`,
+        );
+      } else {
+        setAlertErrorMsg(
+          'Não foi possível salvar o alerta agora. Verifique sua conexão ou tente novamente.',
+        );
+      }
+    } catch {
+      setAlertErrorMsg(
+        'Não foi possível salvar o alerta na sua conta agora. Tente novamente em instantes.',
+      );
+    } finally {
+      setCreatingAlert(false);
+    }
+  };
+
+  const handleCheckMemberAlertPrice = async (alertItem: MemberFlightAlert) => {
+    setCheckingAlertId(alertItem.id);
+    setAlertErrorMsg(null);
+    try {
+      const resp = await fetch('/api/flights/alerts/check-price', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          scope: alertItem.scope,
+          originIata: alertItem.originIata,
+          destinationIata: alertItem.destinationIata,
+          departureDate: alertItem.departureDate,
+          returnDate: alertItem.returnDate,
+          tripType: alertItem.tripType,
+          passengers: alertItem.passengers,
+          cabinClass: alertItem.cabinClass,
+          targetMaxPrice: alertItem.targetMaxPrice,
+        }),
+      });
+      if (!resp.ok) {
+        const errJson = (await resp.json().catch(() => ({}))) as {error?: string};
+        setAlertErrorMsg(errJson.error || 'Não foi possível verificar o preço atualizado agora.');
+        return;
+      }
+      const data = (await resp.json()) as {
+        lowestPrice?: number;
+        airlineName?: string;
+        bookingUrl?: string;
+        checkedAt?: string;
+      };
+      if (typeof data.lowestPrice === 'number' && data.lowestPrice > 0) {
+        await updateFlightAlertPrice(alertItem.id, {
+          lastKnownPrice: data.lowestPrice,
+          lastKnownAirline: data.airlineName || alertItem.lastKnownAirline,
+          bookingUrl: data.bookingUrl || alertItem.bookingUrl,
+          lastCheckedAt: data.checkedAt || new Date().toISOString(),
+        });
+      }
+    } catch {
+      setAlertErrorMsg('Falha ao consultar a tarifa atualizada deste alerta.');
+    } finally {
+      setCheckingAlertId(null);
+    }
+  };
+
+  const handleLoadAlertSearch = (alertItem: MemberFlightAlert) => {
+    setScope(alertItem.scope);
+    onScopeChange?.(alertItem.scope);
+    setOriginIata(alertItem.originIata);
+    setDestIata(alertItem.destinationIata);
+    setTripType(alertItem.tripType);
+    setDepartureDate(alertItem.departureDate);
+    if (alertItem.returnDate) {
+      setReturnDate(alertItem.returnDate);
+    }
+    setPassengers(alertItem.passengers);
+    setCabinClass(alertItem.cabinClass);
+    void runSearch({
+      nextScope: alertItem.scope,
+      nextOrigin: alertItem.originIata,
+      nextDest: alertItem.destinationIata,
+      nextTripType: alertItem.tripType,
+      nextDepartureDate: alertItem.departureDate,
+      nextReturnDate: alertItem.returnDate,
     });
-    return buildWhatsAppDeepLink(botConfig.whatsappPhone, msg);
+  };
+
+  const handleCalendarSelectDate = (nextDep: string, nextRet?: string) => {
+    if (tripType === 'returnonly') {
+      setReturnDate(nextDep);
+      void runSearch({nextReturnDate: nextDep, nextDepartureDate: nextDep});
+      return;
+    }
+    setDepartureDate(nextDep);
+    let computedRet = nextRet;
+    if (tripType === 'roundtrip' && !computedRet) {
+      const oldD1 = Date.parse(`${departureDate}T00:00:00Z`);
+      const oldD2 = Date.parse(`${returnDate}T00:00:00Z`);
+      const stay = Number.isFinite(oldD1) && Number.isFinite(oldD2) && oldD2 > oldD1
+        ? Math.round((oldD2 - oldD1) / 86_400_000)
+        : 5;
+      const dt = new Date(Date.parse(`${nextDep}T00:00:00Z`) + stay * 86_400_000);
+      computedRet = dt.toISOString().slice(0, 10);
+    }
+    if (tripType === 'roundtrip' && computedRet) {
+      setReturnDate(computedRet);
+    }
+    void runSearch({
+      nextDepartureDate: nextDep,
+      nextReturnDate: tripType === 'roundtrip' ? computedRet : undefined,
+    });
   };
 
   return (
@@ -1289,6 +1431,186 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
         )}
       </section>
 
+      {/* Full Monthly Lowest-Fare Calendar */}
+      <FlightFareCalendar
+        scope={scope}
+        originIata={originIata}
+        destinationIata={destIata}
+        tripType={tripType}
+        departureDate={departureDate}
+        returnDate={returnDate}
+        passengers={passengers}
+        cabinClass={cabinClass}
+        onSelectDate={handleCalendarSelectDate}
+      />
+
+      {/* Logged-in Member Personal Flight Price Alerts */}
+      {user ? (
+        flightAlerts.length > 0 && (
+          <section className="rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 p-4 sm:p-5 space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-amber-500/15 text-amber-600 dark:text-yellow-400 flex items-center justify-center shrink-0">
+                  <BellRing className="w-4 h-4" />
+                </div>
+                <div>
+                  <h2 className="text-sm font-semibold text-zinc-950 dark:text-white">
+                    Meus Alertas de Queda de Preço ({flightAlerts.length})
+                  </h2>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    Rotas salvas na sua conta — clique em verificar para checar a menor tarifa ao vivo agora.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+              {flightAlerts.map((al) => {
+                const isChecking = checkingAlertId === al.id;
+                const hitTarget = al.triggered || (al.lastKnownPrice > 0 && al.lastKnownPrice <= al.targetMaxPrice);
+                return (
+                  <div
+                    key={al.id}
+                    className={`rounded-xl border p-3.5 space-y-2.5 transition-colors ${
+                      hitTarget
+                        ? 'border-emerald-500/50 bg-emerald-500/[0.06]'
+                        : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-[#0B0C10]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono-num text-sm font-bold text-zinc-950 dark:text-white">
+                            {al.originIata} → {al.destinationIata}
+                          </span>
+                          {hitTarget && (
+                            <span className="text-[10px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
+                              Meta atingida!
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                          {al.originCity} → {al.destinationCity}
+                        </p>
+                        <p className="text-[11px] font-mono-num text-zinc-600 dark:text-zinc-300 mt-0.5">
+                          {formatShortBrDate(al.departureDate)}
+                          {al.tripType === 'roundtrip' && al.returnDate
+                            ? ` → ${formatShortBrDate(al.returnDate)}`
+                            : al.tripType === 'returnonly'
+                              ? ' · Só volta'
+                              : ' · Só ida'}{' '}
+                          · {al.passengers} pax
+                        </p>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => void deleteFlightAlert(al.id)}
+                        title="Remover alerta"
+                        aria-label={`Remover alerta ${al.originIata} para ${al.destinationIata}`}
+                        className="min-h-[30px] min-w-[30px] rounded-lg text-zinc-400 hover:text-red-500 hover:bg-red-500/10 flex items-center justify-center shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="flex items-baseline justify-between gap-2 pt-1 border-t border-zinc-200/70 dark:border-zinc-800/80">
+                      <div>
+                        <p className="text-[10px] uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                          Última tarifa
+                        </p>
+                        <p
+                          className={`text-sm font-bold font-mono-num ${
+                            hitTarget
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-amber-700 dark:text-yellow-400'
+                          }`}
+                        >
+                          {al.lastKnownPrice > 0 ? formatBRL(al.lastKnownPrice) : '—'}
+                        </p>
+                        {al.lastKnownAirline && (
+                          <p className="text-[10px] text-zinc-500 dark:text-zinc-400 truncate max-w-[130px]">
+                            {al.lastKnownAirline}
+                          </p>
+                        )}
+                      </div>
+                      <div className="text-right">
+                        <p className="text-[10px] uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                          Sua meta
+                        </p>
+                        <p className="text-sm font-bold font-mono-num text-zinc-900 dark:text-zinc-100">
+                          {formatBRL(al.targetMaxPrice)}
+                        </p>
+                        {al.lastCheckedAt && (
+                          <p className="text-[10px] font-mono-num text-zinc-500 dark:text-zinc-400">
+                            {formatFareUpdatedAt(al.lastCheckedAt)}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 pt-1">
+                      <button
+                        type="button"
+                        disabled={isChecking}
+                        onClick={() => void handleCheckMemberAlertPrice(al)}
+                        className="flex-1 min-h-[32px] px-2.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#13141A] text-[11px] font-semibold text-zinc-700 dark:text-zinc-200 hover:border-yellow-400 inline-flex items-center justify-center gap-1.5 disabled:opacity-55"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isChecking ? 'animate-spin' : ''}`} />
+                        <span>{isChecking ? 'Verificando...' : 'Verificar agora'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleLoadAlertSearch(al)}
+                        className="min-h-[32px] px-2.5 rounded-lg bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 text-[11px] font-semibold inline-flex items-center gap-1 hover:opacity-90"
+                      >
+                        <Search className="w-3 h-3" />
+                        <span>Buscar</span>
+                      </button>
+                      <a
+                        href={al.bookingUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="Abrir oferta no Google Voos"
+                        className="min-h-[32px] px-2.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold inline-flex items-center gap-1"
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )
+      ) : (
+        memberMode && (
+          <div className="rounded-2xl bg-white dark:bg-[#13141A] border border-zinc-200 dark:border-zinc-800 px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-amber-500/15 text-amber-600 dark:text-yellow-400 flex items-center justify-center shrink-0">
+                <Bell className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs sm:text-sm font-semibold text-zinc-950 dark:text-white">
+                  Salve alertas de queda de preço na sua conta
+                </p>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Membros logados monitoram rotas favoritas e conferem em 1 clique quando a tarifa atinge a meta desejada.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onRequireAuth?.('login')}
+              className="min-h-[38px] px-4 rounded-xl bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 text-xs font-semibold inline-flex items-center justify-center gap-1.5 hover:opacity-90 whitespace-nowrap shrink-0"
+            >
+              <Lock className="w-3.5 h-3.5" />
+              <span>Entrar para criar alertas</span>
+            </button>
+          </div>
+        )
+      )}
+
       {/* Comparison Results & 30-day Fare Chart */}
       {result && (
         <>
@@ -1390,27 +1712,76 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
                 )}
               </div>
 
-              {!memberMode && result.offers.length > 0 && (
+              {result.offers.length > 0 && (
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-xs text-zinc-500 dark:text-zinc-400">Alertar até R$</span>
-                    <input
-                      type="number"
-                      min={100}
-                      value={alertTargetPrice}
-                      onChange={(e) => setAlertTargetPrice(e.target.value)}
-                      className="w-24 min-h-[38px] px-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs font-mono-num text-zinc-900 dark:text-white"
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    disabled={creatingAlert}
-                    onClick={() => void handleCreateRouteAlert()}
-                    className="min-h-[38px] px-3.5 rounded-xl bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 whitespace-nowrap"
-                  >
-                    <Bell className="w-3.5 h-3.5" />
-                    <span>{creatingAlert ? 'Criando...' : 'Criar Alerta WhatsApp'}</span>
-                  </button>
+                  {memberMode ? (
+                    user ? (
+                      <>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs text-zinc-500 dark:text-zinc-400">Meta até R$</span>
+                          <input
+                            type="number"
+                            min={50}
+                            value={alertTargetPrice}
+                            onChange={(e) => setAlertTargetPrice(e.target.value)}
+                            className="w-24 min-h-[38px] px-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs font-mono-num text-zinc-900 dark:text-white"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          disabled={creatingAlert}
+                          onClick={() => void handleSaveMemberFlightAlert()}
+                          className="min-h-[38px] px-3.5 rounded-xl bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 whitespace-nowrap"
+                        >
+                          <BellRing className="w-3.5 h-3.5" />
+                          <span>{creatingAlert ? 'Salvando...' : 'Salvar Alerta na Conta'}</span>
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onRequireAuth?.('login')}
+                        className="min-h-[38px] px-3.5 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-zinc-800 dark:text-zinc-100 text-xs font-semibold inline-flex items-center gap-1.5 hover:border-yellow-400 whitespace-nowrap"
+                      >
+                        <Lock className="w-3.5 h-3.5 text-amber-600 dark:text-yellow-400" />
+                        <span>Entrar para alertar preço</span>
+                      </button>
+                    )
+                  ) : (
+                    <>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs text-zinc-500 dark:text-zinc-400">Alertar até R$</span>
+                        <input
+                          type="number"
+                          min={100}
+                          value={alertTargetPrice}
+                          onChange={(e) => setAlertTargetPrice(e.target.value)}
+                          className="w-24 min-h-[38px] px-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs font-mono-num text-zinc-900 dark:text-white"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        disabled={creatingAlert}
+                        onClick={() => void handleCreateRouteAlert()}
+                        className="min-h-[38px] px-3.5 rounded-xl bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950 text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 whitespace-nowrap"
+                      >
+                        <Bell className="w-3.5 h-3.5" />
+                        <span>{creatingAlert ? 'Criando...' : 'Criar Alerta WhatsApp'}</span>
+                      </button>
+                      {user && (
+                        <button
+                          type="button"
+                          disabled={creatingAlert}
+                          onClick={() => void handleSaveMemberFlightAlert()}
+                          title="Salvar alerta pessoal na sua conta"
+                          className="min-h-[38px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold text-zinc-700 dark:text-zinc-200 hover:border-yellow-400 inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <BellRing className="w-3.5 h-3.5 text-amber-600 dark:text-yellow-400" />
+                          <span>Salvar na conta</span>
+                        </button>
+                      )}
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -1462,6 +1833,13 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
             <div className="rounded-xl bg-amber-50 dark:bg-yellow-400/10 border border-amber-300 dark:border-yellow-400/40 px-4 py-3 text-xs font-medium text-amber-900 dark:text-yellow-300 flex items-center gap-2">
               <Sparkles className="w-4 h-4 shrink-0" />
               <span>{alertSavedMsg}</span>
+            </div>
+          )}
+
+          {alertErrorMsg && (
+            <div className="rounded-xl bg-red-50 dark:bg-red-500/10 border border-red-300 dark:border-red-500/40 px-4 py-3 text-xs font-medium text-red-800 dark:text-red-300 flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{alertErrorMsg}</span>
             </div>
           )}
 
@@ -1920,7 +2298,7 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2.5">
-                        {memberMode ? (
+                        {memberMode &&
                           (() => {
                             const effectiveDate =
                               result.tripType === 'returnonly'
@@ -1965,18 +2343,17 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
                                 <span>{saved ? 'Salvo' : 'Salvar'}</span>
                               </button>
                             );
-                          })()
-                        ) : (
-                          <a
-                            href={buildOfferWhatsAppLink(offer)}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="min-h-[38px] px-3.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
-                          >
-                            <MessageCircle className="w-3.5 h-3.5 text-amber-600 dark:text-yellow-400" />
-                            <span>WhatsApp</span>
-                          </a>
-                        )}
+                          })()}
+
+                        <button
+                          type="button"
+                          onClick={() => setShareOffer(offer)}
+                          title="Abrir card pronto de compartilhamento para WhatsApp"
+                          className="min-h-[38px] px-3.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-xs font-semibold text-emerald-700 dark:text-emerald-300 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                        >
+                          <MessageCircle className="w-3.5 h-3.5" />
+                          <span>WhatsApp</span>
+                        </button>
 
                         {offer.isSplitConnection && offer.legs ? (
                           <>
@@ -2094,6 +2471,16 @@ export const TravelFlightsView: React.FC<TravelFlightsViewProps> = ({
             )}
           </div>
         </>
+      )}
+
+      {shareOffer && result && (
+        <ShareFlightModal
+          result={result}
+          offer={shareOffer}
+          bookingUrl={getBestDirectBookingUrl(shareOffer)}
+          botConfig={botConfig}
+          onClose={() => setShareOffer(null)}
+        />
       )}
     </div>
   );

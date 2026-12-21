@@ -15,6 +15,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -34,7 +35,13 @@ import {
   isTrustedAdminUid,
   logFirestorePermissionWarningOnce,
 } from '../firebase.ts';
-import type {WhatsappForwarderSettings, WhatsappSubscriber} from '../types.ts';
+import type {
+  MemberFlightAlert,
+  TravelScope,
+  TripType,
+  WhatsappForwarderSettings,
+  WhatsappSubscriber,
+} from '../types.ts';
 import {normalizePhoneE164, normalizeWhatsappInviteUrl} from '../utils/phone.ts';
 
 export interface AppAuthUser {
@@ -105,6 +112,31 @@ interface PendingSignupDraft {
   whatsappPhone?: string;
 }
 
+export interface SaveFlightAlertInput {
+  scope: TravelScope;
+  originIata: string;
+  originCity: string;
+  destinationIata: string;
+  destinationCity: string;
+  departureDate: string;
+  returnDate?: string;
+  tripType: TripType;
+  passengers: number;
+  cabinClass: 'Econômica' | 'Econômica Premium' | 'Executiva';
+  targetMaxPrice: number;
+  lastKnownPrice: number;
+  lastKnownAirline?: string;
+  bookingUrl: string;
+}
+
+export interface UpdateFlightAlertPriceInput {
+  lastKnownPrice: number;
+  lastKnownAirline?: string;
+  bookingUrl?: string;
+  targetMaxPrice?: number;
+  lastCheckedAt?: string;
+}
+
 interface AuthContextValue {
   user: AppAuthUser | null;
   profile: UserProfileData | null;
@@ -115,6 +147,7 @@ interface AuthContextValue {
   authErrorCode: string | null;
   authErrorSource: 'google' | 'credentials' | null;
   savedDeals: SavedDealItem[];
+  flightAlerts: MemberFlightAlert[];
   forwarderSettings: WhatsappForwarderSettings | null;
   whatsappSubscription: WhatsappSubscriber | null;
   adminSubscribers: WhatsappSubscriber[];
@@ -126,6 +159,9 @@ interface AuthContextValue {
   updateUserProfile: (displayName: string, preferredCategories: string[]) => Promise<void>;
   toggleSaveDeal: (input: SaveDealInput) => Promise<boolean>;
   isDealSaved: (rawId: string) => boolean;
+  saveFlightAlert: (input: SaveFlightAlertInput) => Promise<MemberFlightAlert | null>;
+  updateFlightAlertPrice: (alertId: string, update: UpdateFlightAlertPriceInput) => Promise<void>;
+  deleteFlightAlert: (alertId: string) => Promise<void>;
   saveWhatsappSubscription: (input: SaveWhatsappSubscriptionInput) => Promise<void>;
   togglePrivateProductAlert: (productLabel: string) => Promise<boolean>;
   unlinkWhatsappSubscription: () => Promise<void>;
@@ -219,6 +255,7 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
   const [authErrorCode, setAuthErrorCode] = useState<string | null>(null);
   const [authErrorSource, setAuthErrorSource] = useState<'google' | 'credentials' | null>(null);
   const [savedDeals, setSavedDeals] = useState<SavedDealItem[]>([]);
+  const [flightAlerts, setFlightAlerts] = useState<MemberFlightAlert[]>([]);
   const [forwarderSettings, setForwarderSettings] = useState<WhatsappForwarderSettings | null>(null);
   const [whatsappSubscription, setWhatsappSubscription] = useState<WhatsappSubscriber | null>(null);
   const [adminSubscribers, setAdminSubscribers] = useState<WhatsappSubscriber[]>([]);
@@ -452,6 +489,7 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
                 user?: AppAuthUser;
                 profile?: UserProfileData;
                 savedDeals?: SavedDealItem[];
+                flightAlerts?: MemberFlightAlert[];
                 whatsappSubscription?: WhatsappSubscriber | null;
                 forwarderSettings?: WhatsappForwarderSettings | null;
               };
@@ -463,6 +501,7 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
                 setProfile(meData.profile);
                 setIsAdmin(false);
                 setSavedDeals(Array.isArray(meData.savedDeals) ? meData.savedDeals : []);
+                setFlightAlerts(Array.isArray(meData.flightAlerts) ? meData.flightAlerts : []);
                 setWhatsappSubscription(meData.whatsappSubscription || null);
                 setForwarderSettings(meData.forwarderSettings || null);
                 setAdminSubscribers([]);
@@ -476,6 +515,7 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
           setProfile(null);
           setIsAdmin(false);
           setSavedDeals([]);
+          setFlightAlerts([]);
           setForwarderSettings(null);
           setWhatsappSubscription(null);
           setAdminSubscribers([]);
@@ -542,6 +582,100 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
           return;
         }
         console.warn(`[Firestore] Listener ${dealsPath} interrompido:`, error);
+      },
+    );
+
+    return () => unsub();
+  }, [authReady, firebaseUser, profile]);
+
+  // Firestore real-time personal flight alerts listener (Google / Firebase Auth sessions only)
+  useEffect(() => {
+    if (!authReady || !firebaseUser || !profile) {
+      if (!localTokenRef.current) setFlightAlerts([]);
+      return;
+    }
+
+    const alertsPath = `users/${firebaseUser.uid}/flightAlerts`;
+    const alertsQuery = query(
+      collection(db, 'users', firebaseUser.uid, 'flightAlerts'),
+      where('userId', '==', firebaseUser.uid),
+      limit(25),
+    );
+
+    const unsub = onSnapshot(
+      alertsQuery,
+      (snap) => {
+        const items: MemberFlightAlert[] = snap.docs
+          .map((d) => {
+            const data = d.data();
+            const targetMaxPrice = Number(data.targetMaxPrice || 0);
+            const lastKnownPrice = Number(data.lastKnownPrice || 0);
+            return {
+              id: String(data.id || d.id),
+              userId: String(data.userId || firebaseUser.uid),
+              scope: (data.scope === 'international' ? 'international' : 'national') as TravelScope,
+              originIata: String(data.originIata || ''),
+              originCity: String(data.originCity || data.originIata || ''),
+              destinationIata: String(data.destinationIata || ''),
+              destinationCity: String(data.destinationCity || data.destinationIata || ''),
+              departureDate: String(data.departureDate || ''),
+              returnDate: data.returnDate ? String(data.returnDate) : undefined,
+              tripType: (
+                data.tripType === 'returnonly'
+                  ? 'returnonly'
+                  : data.tripType === 'oneway'
+                    ? 'oneway'
+                    : 'roundtrip'
+              ) as TripType,
+              passengers: Number(data.passengers || 1),
+              cabinClass: (
+                data.cabinClass === 'Executiva'
+                  ? 'Executiva'
+                  : data.cabinClass === 'Econômica Premium'
+                    ? 'Econômica Premium'
+                    : 'Econômica'
+              ) as MemberFlightAlert['cabinClass'],
+              targetMaxPrice,
+              lastKnownPrice,
+              lastKnownAirline: data.lastKnownAirline ? String(data.lastKnownAirline) : '',
+              bookingUrl: String(data.bookingUrl || 'https://www.google.com/travel/flights'),
+              active: data.active !== false,
+              triggered:
+                typeof data.triggered === 'boolean'
+                  ? data.triggered
+                  : lastKnownPrice > 0 && lastKnownPrice <= targetMaxPrice,
+              lastCheckedAt: String(data.lastCheckedAt || new Date().toISOString()),
+              createdAt: timestampToIso(data.createdAt),
+              updatedAt: timestampToIso(data.updatedAt),
+            };
+          })
+          .sort((a, b) => (b.updatedAt || b.lastCheckedAt || '').localeCompare(a.updatedAt || a.lastCheckedAt || ''));
+        setFlightAlerts(items);
+      },
+      (error) => {
+        if (isFirestorePermissionDeniedError(error)) {
+          logFirestorePermissionWarningOnce(error, OperationType.LIST, alertsPath);
+          void firebaseUser
+            .getIdToken()
+            .then((idToken) =>
+              fetch('/api/account/flight-alerts', {
+                credentials: 'same-origin',
+                headers: {
+                  'X-Requested-With': 'MegaAchadosApp',
+                  Authorization: `Bearer ${idToken}`,
+                },
+              }),
+            )
+            .then((resp) => (resp.ok ? resp.json() : null))
+            .then((data: {flightAlerts?: MemberFlightAlert[]} | null) => {
+              if (data && Array.isArray(data.flightAlerts)) {
+                setFlightAlerts(data.flightAlerts);
+              }
+            })
+            .catch(() => setFlightAlerts([]));
+          return;
+        }
+        console.warn(`[Firestore] Listener ${alertsPath} interrompido:`, error);
       },
     );
 
@@ -683,6 +817,7 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
       user: AppAuthUser;
       profile: UserProfileData;
       savedDeals?: SavedDealItem[];
+      flightAlerts?: MemberFlightAlert[];
       whatsappSubscription?: WhatsappSubscriber | null;
       forwarderSettings?: WhatsappForwarderSettings | null;
     }) => {
@@ -693,6 +828,7 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
       setProfile(payload.profile);
       setIsAdmin(false);
       setSavedDeals(Array.isArray(payload.savedDeals) ? payload.savedDeals : []);
+      setFlightAlerts(Array.isArray(payload.flightAlerts) ? payload.flightAlerts : []);
       setWhatsappSubscription(payload.whatsappSubscription || null);
       setForwarderSettings(payload.forwarderSettings || null);
       setAdminSubscribers([]);
@@ -723,6 +859,7 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
           user?: AppAuthUser;
           profile?: UserProfileData;
           savedDeals?: SavedDealItem[];
+          flightAlerts?: MemberFlightAlert[];
           whatsappSubscription?: WhatsappSubscriber | null;
           forwarderSettings?: WhatsappForwarderSettings | null;
         };
@@ -737,6 +874,7 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
           user: data.user,
           profile: data.profile,
           savedDeals: data.savedDeals,
+          flightAlerts: data.flightAlerts,
           whatsappSubscription: data.whatsappSubscription,
           forwarderSettings: data.forwarderSettings,
         });
@@ -775,6 +913,7 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
           user?: AppAuthUser;
           profile?: UserProfileData;
           savedDeals?: SavedDealItem[];
+          flightAlerts?: MemberFlightAlert[];
           whatsappSubscription?: WhatsappSubscriber | null;
           forwarderSettings?: WhatsappForwarderSettings | null;
         };
@@ -789,6 +928,7 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
           user: data.user,
           profile: data.profile,
           savedDeals: data.savedDeals,
+          flightAlerts: data.flightAlerts,
           whatsappSubscription: data.whatsappSubscription,
           forwarderSettings: data.forwarderSettings,
         });
@@ -1042,6 +1182,315 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
     [user, profile, isFirebaseSession, localUser, firebaseUser, savedDeals],
   );
 
+  const saveFlightAlert = useCallback(
+    async (input: SaveFlightAlertInput): Promise<MemberFlightAlert | null> => {
+      if (!user || !profile) return null;
+      const originIata = input.originIata.trim().toUpperCase().slice(0, 3);
+      const destinationIata = input.destinationIata.trim().toUpperCase().slice(0, 3);
+      const departureDate = input.departureDate.trim().slice(0, 10);
+      const returnDate =
+        input.tripType === 'roundtrip' && input.returnDate
+          ? input.returnDate.trim().slice(0, 10)
+          : '';
+      const alertId = sanitizeFirestoreId(
+        `flt-${originIata}-${destinationIata}-${departureDate}${returnDate ? `-${returnDate}` : ''}-${input.tripType}`,
+      );
+      const safeTarget = Math.max(50, Math.min(500000, Math.round(Number(input.targetMaxPrice) || 50)));
+      const safeLastPrice = Math.max(0, Math.min(500000, Math.round(Number(input.lastKnownPrice) || 0)));
+      const safeUrl =
+        input.bookingUrl.trim().length >= 8
+          ? input.bookingUrl.trim().slice(0, 1200)
+          : 'https://www.google.com/travel/flights';
+      const nowIso = new Date().toISOString();
+
+      if (!isFirebaseSession && localUser) {
+        const resp = await fetch('/api/account/flight-alerts', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'MegaAchadosApp',
+            ...(localTokenRef.current ? {Authorization: `Bearer ${localTokenRef.current}`} : {}),
+          },
+          body: JSON.stringify({
+            id: alertId,
+            ...input,
+            originIata,
+            destinationIata,
+            departureDate,
+            returnDate: returnDate || undefined,
+            targetMaxPrice: safeTarget,
+            lastKnownPrice: safeLastPrice,
+            bookingUrl: safeUrl,
+          }),
+        });
+        if (!resp.ok) return null;
+        const data = (await resp.json()) as {alert?: MemberFlightAlert; flightAlerts?: MemberFlightAlert[]};
+        if (Array.isArray(data.flightAlerts)) {
+          setFlightAlerts(data.flightAlerts);
+        }
+        return data.alert || null;
+      }
+
+      if (!firebaseUser) return null;
+      const alertPath = `users/${firebaseUser.uid}/flightAlerts/${alertId}`;
+      const alertRef = doc(db, 'users', firebaseUser.uid, 'flightAlerts', alertId);
+      const triggered = safeLastPrice > 0 && safeLastPrice <= safeTarget;
+      try {
+        const snap = await getDoc(alertRef);
+        if (!snap.exists()) {
+          await setDoc(alertRef, {
+            id: alertId,
+            userId: firebaseUser.uid,
+            scope: input.scope,
+            originIata,
+            originCity: (input.originCity || originIata).trim().slice(0, 80) || originIata,
+            destinationIata,
+            destinationCity: (input.destinationCity || destinationIata).trim().slice(0, 80) || destinationIata,
+            departureDate,
+            ...(returnDate ? {returnDate} : {}),
+            tripType: input.tripType,
+            passengers: Math.max(1, Math.min(9, Math.round(Number(input.passengers) || 1))),
+            cabinClass: input.cabinClass,
+            targetMaxPrice: safeTarget,
+            lastKnownPrice: safeLastPrice,
+            lastKnownAirline: String(input.lastKnownAirline || '').trim().slice(0, 80),
+            bookingUrl: safeUrl,
+            active: true,
+            triggered,
+            lastCheckedAt: nowIso,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await updateDoc(alertRef, {
+            targetMaxPrice: safeTarget,
+            lastKnownPrice: safeLastPrice,
+            lastKnownAirline: String(input.lastKnownAirline || '').trim().slice(0, 80),
+            bookingUrl: safeUrl,
+            active: true,
+            triggered,
+            lastCheckedAt: nowIso,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        return {
+          id: alertId,
+          userId: firebaseUser.uid,
+          scope: input.scope,
+          originIata,
+          originCity: input.originCity || originIata,
+          destinationIata,
+          destinationCity: input.destinationCity || destinationIata,
+          departureDate,
+          ...(returnDate ? {returnDate} : {}),
+          tripType: input.tripType,
+          passengers: Math.max(1, Math.min(9, Math.round(Number(input.passengers) || 1))),
+          cabinClass: input.cabinClass,
+          targetMaxPrice: safeTarget,
+          lastKnownPrice: safeLastPrice,
+          lastKnownAirline: String(input.lastKnownAirline || '').trim().slice(0, 80),
+          bookingUrl: safeUrl,
+          active: true,
+          triggered,
+          lastCheckedAt: nowIso,
+        };
+      } catch (err) {
+        if (isFirestorePermissionDeniedError(err)) {
+          logFirestorePermissionWarningOnce(err, OperationType.WRITE, alertPath);
+          try {
+            const idToken = await firebaseUser.getIdToken();
+            const resp = await fetch('/api/account/flight-alerts', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Requested-With': 'MegaAchadosApp',
+                Authorization: `Bearer ${idToken}`,
+              },
+              body: JSON.stringify({
+                id: alertId,
+                ...input,
+                originIata,
+                destinationIata,
+                departureDate,
+                returnDate: returnDate || undefined,
+                targetMaxPrice: safeTarget,
+                lastKnownPrice: safeLastPrice,
+                bookingUrl: safeUrl,
+              }),
+            });
+            if (resp.ok) {
+              const data = (await resp.json()) as {
+                alert?: MemberFlightAlert;
+                flightAlerts?: MemberFlightAlert[];
+              };
+              if (Array.isArray(data.flightAlerts)) {
+                setFlightAlerts(data.flightAlerts);
+              }
+              return data.alert || null;
+            }
+          } catch {
+            // Fall through
+          }
+          return null;
+        }
+        handleFirestoreError(err, OperationType.WRITE, alertPath);
+        return null;
+      }
+    },
+    [user, profile, isFirebaseSession, localUser, firebaseUser],
+  );
+
+  const updateFlightAlertPrice = useCallback(
+    async (alertId: string, update: UpdateFlightAlertPriceInput) => {
+      if (!user || !profile) return;
+      const existingAlert = flightAlerts.find((a) => a.id === alertId);
+      const nextTarget =
+        typeof update.targetMaxPrice === 'number'
+          ? Math.max(50, Math.min(500000, Math.round(update.targetMaxPrice)))
+          : existingAlert?.targetMaxPrice || 50;
+      const nextPrice = Math.max(0, Math.min(500000, Math.round(Number(update.lastKnownPrice) || 0)));
+      const nowIso = update.lastCheckedAt || new Date().toISOString();
+
+      if (!isFirebaseSession && localUser) {
+        const resp = await fetch(`/api/account/flight-alerts/${encodeURIComponent(alertId)}`, {
+          method: 'PATCH',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'MegaAchadosApp',
+            ...(localTokenRef.current ? {Authorization: `Bearer ${localTokenRef.current}`} : {}),
+          },
+          body: JSON.stringify({
+            lastKnownPrice: nextPrice,
+            lastKnownAirline: update.lastKnownAirline,
+            bookingUrl: update.bookingUrl,
+            targetMaxPrice: nextTarget,
+            lastCheckedAt: nowIso,
+          }),
+        });
+        if (resp.ok) {
+          const data = (await resp.json()) as {flightAlerts?: MemberFlightAlert[]};
+          if (Array.isArray(data.flightAlerts)) {
+            setFlightAlerts(data.flightAlerts);
+          }
+        }
+        return;
+      }
+
+      if (!firebaseUser) return;
+      const alertPath = `users/${firebaseUser.uid}/flightAlerts/${alertId}`;
+      try {
+        const patch: Record<string, unknown> = {
+          lastKnownPrice: nextPrice,
+          triggered: nextPrice > 0 && nextPrice <= nextTarget,
+          lastCheckedAt: nowIso.slice(0, 40),
+          updatedAt: serverTimestamp(),
+        };
+        if (typeof update.targetMaxPrice === 'number') {
+          patch.targetMaxPrice = nextTarget;
+        }
+        if (typeof update.lastKnownAirline === 'string') {
+          patch.lastKnownAirline = update.lastKnownAirline.trim().slice(0, 80);
+        }
+        if (typeof update.bookingUrl === 'string' && update.bookingUrl.trim().length >= 8) {
+          patch.bookingUrl = update.bookingUrl.trim().slice(0, 1200);
+        }
+        await updateDoc(doc(db, 'users', firebaseUser.uid, 'flightAlerts', alertId), patch);
+      } catch (err) {
+        if (isFirestorePermissionDeniedError(err)) {
+          logFirestorePermissionWarningOnce(err, OperationType.UPDATE, alertPath);
+          try {
+            const idToken = await firebaseUser.getIdToken();
+            const resp = await fetch(`/api/account/flight-alerts/${encodeURIComponent(alertId)}`, {
+              method: 'PATCH',
+              credentials: 'same-origin',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Requested-With': 'MegaAchadosApp',
+                Authorization: `Bearer ${idToken}`,
+              },
+              body: JSON.stringify({
+                lastKnownPrice: nextPrice,
+                lastKnownAirline: update.lastKnownAirline,
+                bookingUrl: update.bookingUrl,
+                targetMaxPrice: nextTarget,
+                lastCheckedAt: nowIso,
+              }),
+            });
+            if (resp.ok) {
+              const data = (await resp.json()) as {flightAlerts?: MemberFlightAlert[]};
+              if (Array.isArray(data.flightAlerts)) {
+                setFlightAlerts(data.flightAlerts);
+              }
+            }
+          } catch {
+            // Non-fatal
+          }
+          return;
+        }
+        handleFirestoreError(err, OperationType.UPDATE, alertPath);
+      }
+    },
+    [user, profile, flightAlerts, isFirebaseSession, localUser, firebaseUser],
+  );
+
+  const deleteFlightAlert = useCallback(
+    async (alertId: string) => {
+      if (!user) return;
+      if (!isFirebaseSession && localUser) {
+        const resp = await fetch(`/api/account/flight-alerts/${encodeURIComponent(alertId)}`, {
+          method: 'DELETE',
+          credentials: 'same-origin',
+          headers: {
+            'X-Requested-With': 'MegaAchadosApp',
+            ...(localTokenRef.current ? {Authorization: `Bearer ${localTokenRef.current}`} : {}),
+          },
+        });
+        if (resp.ok) {
+          const data = (await resp.json()) as {flightAlerts?: MemberFlightAlert[]};
+          if (Array.isArray(data.flightAlerts)) {
+            setFlightAlerts(data.flightAlerts);
+          }
+        }
+        return;
+      }
+
+      if (!firebaseUser) return;
+      const alertPath = `users/${firebaseUser.uid}/flightAlerts/${alertId}`;
+      try {
+        await deleteDoc(doc(db, 'users', firebaseUser.uid, 'flightAlerts', alertId));
+      } catch (err) {
+        if (isFirestorePermissionDeniedError(err)) {
+          logFirestorePermissionWarningOnce(err, OperationType.DELETE, alertPath);
+          try {
+            const idToken = await firebaseUser.getIdToken();
+            const resp = await fetch(`/api/account/flight-alerts/${encodeURIComponent(alertId)}`, {
+              method: 'DELETE',
+              credentials: 'same-origin',
+              headers: {
+                'X-Requested-With': 'MegaAchadosApp',
+                Authorization: `Bearer ${idToken}`,
+              },
+            });
+            if (resp.ok) {
+              const data = (await resp.json()) as {flightAlerts?: MemberFlightAlert[]};
+              if (Array.isArray(data.flightAlerts)) {
+                setFlightAlerts(data.flightAlerts);
+              }
+            }
+          } catch {
+            // Non-fatal
+          }
+          return;
+        }
+        handleFirestoreError(err, OperationType.DELETE, alertPath);
+      }
+    },
+    [user, isFirebaseSession, localUser, firebaseUser],
+  );
+
   const saveWhatsappSubscription = useCallback(
     async (input: SaveWhatsappSubscriptionInput) => {
       if (!user || !profile) {
@@ -1282,6 +1731,7 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
       setProfile(null);
       setIsAdmin(false);
       setSavedDeals([]);
+      setFlightAlerts([]);
       setForwarderSettings(null);
       setWhatsappSubscription(null);
       setAdminSubscribers([]);
@@ -1323,6 +1773,7 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
         authErrorCode,
         authErrorSource,
         savedDeals,
+        flightAlerts,
         forwarderSettings,
         whatsappSubscription,
         adminSubscribers,
@@ -1338,6 +1789,9 @@ export const AuthProvider: React.FC<{children: React.ReactNode}> = ({children}) 
         updateUserProfile,
         toggleSaveDeal,
         isDealSaved,
+        saveFlightAlert,
+        updateFlightAlertPrice,
+        deleteFlightAlert,
         saveWhatsappSubscription,
         togglePrivateProductAlert,
         unlinkWhatsappSubscription,

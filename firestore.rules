@@ -130,6 +130,99 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidFlightPriceAlert(data, userId, alertId) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'scope',
+          'originIata',
+          'originCity',
+          'destinationIata',
+          'destinationCity',
+          'departureDate',
+          'tripType',
+          'passengers',
+          'cabinClass',
+          'targetMaxPrice',
+          'lastKnownPrice',
+          'bookingUrl',
+          'active',
+          'triggered',
+          'lastCheckedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'userId',
+          'scope',
+          'originIata',
+          'originCity',
+          'destinationIata',
+          'destinationCity',
+          'departureDate',
+          'returnDate',
+          'tripType',
+          'passengers',
+          'cabinClass',
+          'targetMaxPrice',
+          'lastKnownPrice',
+          'lastKnownAirline',
+          'bookingUrl',
+          'active',
+          'triggered',
+          'lastCheckedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id == alertId
+        && isValidId(data.id)
+        && data.userId == userId
+        && isValidId(data.userId)
+        && data.scope in ['national', 'international']
+        && data.originIata is string
+        && data.originIata.size() == 3
+        && data.originIata.matches('^[A-Z]{3}$')
+        && data.originCity is string
+        && data.originCity.size() >= 1
+        && data.originCity.size() <= 80
+        && data.destinationIata is string
+        && data.destinationIata.size() == 3
+        && data.destinationIata.matches('^[A-Z]{3}$')
+        && data.destinationCity is string
+        && data.destinationCity.size() >= 1
+        && data.destinationCity.size() <= 80
+        && data.departureDate is string
+        && data.departureDate.size() == 10
+        && data.departureDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && (!('returnDate' in data)
+          || (data.returnDate is string
+            && (data.returnDate == ''
+              || (data.returnDate.size() == 10 && data.returnDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')))))
+        && data.tripType in ['roundtrip', 'oneway', 'returnonly']
+        && data.passengers is number
+        && data.passengers >= 1
+        && data.passengers <= 9
+        && data.cabinClass in ['Econômica', 'Econômica Premium', 'Executiva']
+        && data.targetMaxPrice is number
+        && data.targetMaxPrice >= 50
+        && data.targetMaxPrice <= 500000
+        && data.lastKnownPrice is number
+        && data.lastKnownPrice >= 0
+        && data.lastKnownPrice <= 500000
+        && (!('lastKnownAirline' in data) || (data.lastKnownAirline is string && data.lastKnownAirline.size() <= 80))
+        && data.bookingUrl is string
+        && data.bookingUrl.size() >= 8
+        && data.bookingUrl.size() <= 1200
+        && data.active is bool
+        && data.triggered is bool
+        && data.lastCheckedAt is string
+        && data.lastCheckedAt.size() >= 10
+        && data.lastCheckedAt.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidWhatsappSettings(data) {
       return data.keys().hasAll(['senderPhone', 'senderDisplayName', 'enabled', 'welcomeMessage', 'updatedByUid', 'updatedAt'])
         && data.keys().hasOnly([
@@ -539,6 +632,49 @@ service cloud.firestore {
         allow delete: if isVerified()
           && isValidId(userId)
           && isValidId(dealId)
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // --- Member Flight Price Alerts Subcollection: /users/{userId}/flightAlerts/{alertId} ---
+      match /flightAlerts/{alertId} {
+        allow get: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(alertId)
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(alertId)
+          && isValidFlightPriceAlert(incoming(), userId, alertId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidId(alertId)
+          && isValidFlightPriceAlert(incoming(), userId, alertId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && (isOwner(userId) || isAdmin())
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'targetMaxPrice',
+            'lastKnownPrice',
+            'lastKnownAirline',
+            'bookingUrl',
+            'active',
+            'triggered',
+            'lastCheckedAt',
+            'updatedAt'
+          ]);
+        allow delete: if isVerified()
+          && isValidId(userId)
+          && isValidId(alertId)
           && (isOwner(userId) || isAdmin())
           && exists(/databases/$(database)/documents/users/$(userId));
       }

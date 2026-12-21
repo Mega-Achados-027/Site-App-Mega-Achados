@@ -532,6 +532,61 @@ export interface FlightComparisonResult {
   filteredOutByThirdPartyCount?: number;
 }
 
+export interface FlightCalendarDayPrice {
+  date: string;
+  returnDate?: string;
+  lowestPrice: number | null;
+  airlineCode?: string;
+  isCheapest?: boolean;
+  isBelowAverage?: boolean;
+  isPast?: boolean;
+}
+
+export interface FlightMonthlyCalendarResult {
+  originIata: string;
+  originCity: string;
+  destinationIata: string;
+  destinationCity: string;
+  yearMonth: string; // YYYY-MM
+  tripType: TripType;
+  stayDays: number;
+  passengers: number;
+  cabinClass: 'Econômica' | 'Econômica Premium' | 'Executiva';
+  days: FlightCalendarDayPrice[];
+  lowestMonthPrice: number | null;
+  avgMonthPrice: number | null;
+  cheapestDate: string | null;
+  cheapestReturnDate?: string | null;
+  pricedDaysCount: number;
+  providerName: string;
+  fetchedAt: string;
+  stale?: boolean;
+}
+
+export interface MemberFlightAlert {
+  id: string;
+  userId: string;
+  scope: TravelScope;
+  originIata: string;
+  originCity: string;
+  destinationIata: string;
+  destinationCity: string;
+  departureDate: string;
+  returnDate?: string;
+  tripType: TripType;
+  passengers: number;
+  cabinClass: 'Econômica' | 'Econômica Premium' | 'Executiva';
+  targetMaxPrice: number;
+  lastKnownPrice: number;
+  lastKnownAirline?: string;
+  bookingUrl: string;
+  active: boolean;
+  triggered: boolean;
+  lastCheckedAt: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export interface WhatsappForwarderSettings {
   senderPhone: string;
   senderDisplayName: string;

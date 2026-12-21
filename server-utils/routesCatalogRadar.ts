@@ -29,6 +29,7 @@ import {
 import {parseSafePublicWebhookUrl} from './emailWebhookAlerts.ts';
 import {
   clearMlSession,
+  ensureMlHydratedFromRedis,
   exportMlSessionBundle,
   generateMlAffiliateLinkWithSession,
   getMlSessionStatus,
@@ -36,7 +37,9 @@ import {
   isMlSessionConnected,
   isOfficialMlShortUrl,
   parseMlSessionInput,
+  saveMlCacheToRedisNow,
   saveMlSession,
+  saveMlSessionToRedisNow,
 } from './mlLinkBuilder.ts';
 import type {RadarDealsEngine} from './radarDealsEngine.ts';
 import {
@@ -1531,6 +1534,7 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
       res.status(403).json({error: 'Acesso restrito ao administrador.'});
       return;
     }
+    await ensureMlHydratedFromRedis();
     res.json(getMlSessionStatus());
   });
 
@@ -1539,14 +1543,15 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
       res.status(403).json({error: 'Acesso restrito ao administrador.'});
       return;
     }
+    await ensureMlHydratedFromRedis();
     const rawInput = typeof req.body?.rawInput === 'string' ? req.body.rawInput : '';
     const tag = typeof req.body?.tag === 'string' ? req.body.tag.trim() : 'mh20241004134402';
     const verifyNow = req.body?.verifyNow !== false;
 
-    if (!rawInput.trim() || rawInput.length > 32768) {
+    if (!rawInput.trim() || rawInput.length > 131072) {
       res
         .status(400)
-        .json({error: 'Cole o comando cURL ou o Cookie da sua sessão do Mercado Livre.'});
+        .json({error: 'Cole o comando cURL, o cabeçalho Cookie, Header String ou JSON do Cookie-Editor.'});
       return;
     }
 
@@ -1554,12 +1559,13 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
     if (!parsed) {
       res.status(400).json({
         error:
-          'Não encontramos um cabeçalho Cookie válido no texto colado. Copie o comando "Copiar como cURL" da requisição createLink ou a string Cookie completa.',
+          'Não encontramos cookies válidos no texto colado. Aceitamos: "Copiar como cURL" de qualquer requisição em mercadolivre.com.br, "Cookie: ...", Header String puro ou JSON exportado pelo Cookie-Editor.',
       });
       return;
     }
 
     saveMlSession(parsed);
+    await saveMlSessionToRedisNow();
 
     if (!verifyNow) {
       res.json({
@@ -1584,6 +1590,9 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
     let syncSummary = {convertedCount: 0, totalChecked: 0};
     if (testResult.ok) {
       syncSummary = await upgradeActiveMlDealsToOfficialShortLinks();
+      await Promise.all([saveMlSessionToRedisNow(), saveMlCacheToRedisNow()]);
+    } else {
+      await saveMlSessionToRedisNow();
     }
 
     res.json({
@@ -1605,7 +1614,9 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
       res.status(403).json({error: 'Acesso restrito ao administrador.'});
       return;
     }
+    await ensureMlHydratedFromRedis();
     const status = clearMlSession();
+    await saveMlSessionToRedisNow(null);
     res.json({ok: true, status});
   });
 
@@ -1614,6 +1625,7 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
       res.status(403).json({error: 'Acesso restrito ao administrador.'});
       return;
     }
+    await ensureMlHydratedFromRedis();
     if (!isMlSessionConnected()) {
       res.status(400).json({error: 'Conecte sua conta do Mercado Livre primeiro.'});
       return;
@@ -1646,6 +1658,7 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
       broadcast('state:synced', getPublicStatePayload());
     }
 
+    await saveMlCacheToRedisNow();
     res.json({results, status: getMlSessionStatus()});
   });
 
@@ -1654,6 +1667,7 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
       res.status(403).json({error: 'Acesso restrito ao administrador.'});
       return;
     }
+    await ensureMlHydratedFromRedis();
     if (!isMlSessionConnected()) {
       res.status(400).json({error: 'Conecte sua conta do Mercado Livre primeiro.'});
       return;
@@ -1666,6 +1680,7 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
     }
 
     const {convertedCount, totalChecked} = await upgradeActiveMlDealsToOfficialShortLinks();
+    await saveMlCacheToRedisNow();
 
     res.json({
       convertedCount,
@@ -1679,6 +1694,7 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
       res.status(403).json({error: 'Acesso restrito ao administrador.'});
       return;
     }
+    await ensureMlHydratedFromRedis();
     const exported = exportMlSessionBundle();
     if (!exported.ok || !exported.bundle) {
       res
@@ -1699,6 +1715,7 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
       res.status(403).json({error: 'Acesso restrito ao administrador.'});
       return;
     }
+    await ensureMlHydratedFromRedis();
     const bundle = typeof req.body?.bundle === 'string' ? req.body.bundle.trim() : '';
     if (!bundle) {
       res.status(400).json({ok: false, error: 'Backup da sessão do Mercado Livre não informado.'});
@@ -1712,6 +1729,7 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
       });
       return;
     }
+    await Promise.all([saveMlSessionToRedisNow(), saveMlCacheToRedisNow()]);
     void upgradeActiveMlDealsToOfficialShortLinks().catch(() => {});
     res.json({ok: true, status: restored.status});
   });

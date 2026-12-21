@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import type express from 'express';
 import fs from 'fs';
 import path from 'path';
-import type {BotConfig} from '../src/types.ts';
+import type {BotConfig, MemberFlightAlert} from '../src/types.ts';
 import {normalizePhoneE164} from '../src/utils/phone.ts';
 
 export interface StoredLocalSavedDeal {
@@ -39,6 +39,7 @@ export interface StoredLocalAccount {
   passwordSalt: string;
   passwordHash: string;
   savedDeals: StoredLocalSavedDeal[];
+  flightAlerts?: MemberFlightAlert[];
   whatsappSubscription: StoredLocalWhatsappSub | null;
   createdAt: string;
   updatedAt: string;
@@ -265,6 +266,7 @@ export function registerAuthRoutes(
         preferredCategories: account.preferredCategories,
       },
       savedDeals: account.savedDeals,
+      flightAlerts: Array.isArray(account.flightAlerts) ? account.flightAlerts : [],
       whatsappSubscription: account.whatsappSubscription,
       forwarderSettings:
         botConfig.whatsappGroupInviteUrl || botConfig.whatsappPhone
@@ -396,6 +398,7 @@ export function registerAuthRoutes(
       passwordSalt: salt,
       passwordHash: hash,
       savedDeals: [],
+      flightAlerts: [],
       whatsappSubscription,
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -588,6 +591,215 @@ export function registerAuthRoutes(
     account.updatedAt = new Date().toISOString();
     saveLocalAccounts(localAccounts);
     res.json({ok: true});
+  });
+
+  // --- Member Personal Flight Price Alerts (Local Accounts + Firebase Fallback Store) ---
+  const externalFlightAlertsFile = path.join(deps.dataDir, 'member-flight-alerts.json');
+  const loadExternalFlightAlerts = (): Record<string, MemberFlightAlert[]> => {
+    try {
+      if (fs.existsSync(externalFlightAlertsFile)) {
+        const parsed = JSON.parse(fs.readFileSync(externalFlightAlertsFile, 'utf-8')) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, MemberFlightAlert[]>;
+        }
+      }
+    } catch {
+      // Ignore corrupt cache
+    }
+    return {};
+  };
+  const saveExternalFlightAlerts = (store: Record<string, MemberFlightAlert[]>) => {
+    try {
+      if (!fs.existsSync(deps.dataDir)) fs.mkdirSync(deps.dataDir, {recursive: true});
+      const tmp = `${externalFlightAlertsFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf-8');
+      fs.renameSync(tmp, externalFlightAlertsFile);
+    } catch {
+      // Ignore write errors
+    }
+  };
+  const externalFlightAlertsByUid: Record<string, MemberFlightAlert[]> = loadExternalFlightAlerts();
+
+  const resolveFlightAlertsOwner = async (
+    req: express.Request,
+  ): Promise<{
+    uid: string;
+    getList: () => MemberFlightAlert[];
+    setList: (next: MemberFlightAlert[]) => void;
+  } | null> => {
+    const localAcc = getAuthenticatedLocalAccount(req, true);
+    if (localAcc) {
+      return {
+        uid: localAcc.uid,
+        getList: () => (Array.isArray(localAcc.flightAlerts) ? localAcc.flightAlerts : []),
+        setList: (next) => {
+          localAcc.flightAlerts = next;
+          localAcc.updatedAt = new Date().toISOString();
+          saveLocalAccounts(localAccounts);
+        },
+      };
+    }
+    const customer = await verifyAuthenticatedCustomer(req);
+    if (customer) {
+      return {
+        uid: customer.uid,
+        getList: () =>
+          Array.isArray(externalFlightAlertsByUid[customer.uid])
+            ? externalFlightAlertsByUid[customer.uid]
+            : [],
+        setList: (next) => {
+          externalFlightAlertsByUid[customer.uid] = next;
+          saveExternalFlightAlerts(externalFlightAlertsByUid);
+        },
+      };
+    }
+    return null;
+  };
+
+  app.get('/api/account/flight-alerts', async (req, res) => {
+    const owner = await resolveFlightAlertsOwner(req);
+    if (!owner) {
+      res.status(401).json({error: 'Sessão inválida ou expirada.'});
+      return;
+    }
+    res.json({flightAlerts: owner.getList()});
+  });
+
+  app.post('/api/account/flight-alerts', async (req, res) => {
+    const owner = await resolveFlightAlertsOwner(req);
+    if (!owner) {
+      res.status(401).json({error: 'Sessão inválida ou expirada.'});
+      return;
+    }
+    const body = req.body || {};
+    const originIata = String(body.originIata || '').trim().toUpperCase();
+    const destinationIata = String(body.destinationIata || '').trim().toUpperCase();
+    const departureDate = String(body.departureDate || '').trim();
+    const returnDate = body.returnDate ? String(body.returnDate).trim() : '';
+    if (
+      !/^[A-Z]{3}$/.test(originIata) ||
+      !/^[A-Z]{3}$/.test(destinationIata) ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(departureDate)
+    ) {
+      res.status(400).json({error: 'Informe rota e data válidas para criar o alerta de voo.'});
+      return;
+    }
+    const tripType: 'roundtrip' | 'oneway' | 'returnonly' =
+      body.tripType === 'returnonly'
+        ? 'returnonly'
+        : body.tripType === 'oneway'
+          ? 'oneway'
+          : 'roundtrip';
+    const scope = body.scope === 'international' ? 'international' : 'national';
+    const passengers = Math.max(1, Math.min(9, Math.round(Number(body.passengers) || 1)));
+    const cabinClass: 'Econômica' | 'Econômica Premium' | 'Executiva' =
+      body.cabinClass === 'Executiva'
+        ? 'Executiva'
+        : body.cabinClass === 'Econômica Premium'
+          ? 'Econômica Premium'
+          : 'Econômica';
+    const targetMaxPrice = Math.max(50, Math.min(500000, Math.round(Number(body.targetMaxPrice) || 0)));
+    const lastKnownPrice = Math.max(0, Math.min(500000, Math.round(Number(body.lastKnownPrice) || 0)));
+    const rawId = String(body.id || `flt-${originIata}-${destinationIata}-${departureDate}-${tripType}`)
+      .replace(/[^a-zA-Z0-9_-]+/g, '-')
+      .slice(0, 120);
+    const nowIso = new Date().toISOString();
+    const cleanBookingUrl = String(body.bookingUrl || 'https://www.google.com/travel/flights').trim().slice(0, 1200);
+
+    const list = [...owner.getList()];
+    const existingIdx = list.findIndex((a) => a.id === rawId);
+    const entry: MemberFlightAlert = {
+      id: rawId,
+      userId: owner.uid,
+      scope,
+      originIata,
+      originCity: String(body.originCity || originIata).trim().slice(0, 80) || originIata,
+      destinationIata,
+      destinationCity: String(body.destinationCity || destinationIata).trim().slice(0, 80) || destinationIata,
+      departureDate,
+      ...(tripType === 'roundtrip' && /^\d{4}-\d{2}-\d{2}$/.test(returnDate) ? {returnDate} : {}),
+      tripType,
+      passengers,
+      cabinClass,
+      targetMaxPrice,
+      lastKnownPrice,
+      lastKnownAirline: String(body.lastKnownAirline || '').trim().slice(0, 80),
+      bookingUrl: cleanBookingUrl.length >= 8 ? cleanBookingUrl : 'https://www.google.com/travel/flights',
+      active: true,
+      triggered: lastKnownPrice > 0 && lastKnownPrice <= targetMaxPrice,
+      lastCheckedAt: nowIso,
+      createdAt: existingIdx >= 0 ? list[existingIdx].createdAt || nowIso : nowIso,
+      updatedAt: nowIso,
+    };
+
+    if (existingIdx >= 0) {
+      list[existingIdx] = entry;
+    } else {
+      list.unshift(entry);
+    }
+    const nextList = list.slice(0, 20);
+    owner.setList(nextList);
+    res.status(201).json({alert: entry, flightAlerts: nextList});
+  });
+
+  app.patch('/api/account/flight-alerts/:alertId', async (req, res) => {
+    const owner = await resolveFlightAlertsOwner(req);
+    if (!owner) {
+      res.status(401).json({error: 'Sessão inválida ou expirada.'});
+      return;
+    }
+    const alertId = String(req.params.alertId || '').trim();
+    const list = [...owner.getList()];
+    const idx = list.findIndex((a) => a.id === alertId);
+    if (idx < 0) {
+      res.status(404).json({error: 'Alerta de voo não encontrado.'});
+      return;
+    }
+    const body = req.body || {};
+    const current = list[idx];
+    const nextTarget =
+      typeof body.targetMaxPrice === 'number' && Number.isFinite(body.targetMaxPrice)
+        ? Math.max(50, Math.min(500000, Math.round(body.targetMaxPrice)))
+        : current.targetMaxPrice;
+    const nextPrice =
+      typeof body.lastKnownPrice === 'number' && Number.isFinite(body.lastKnownPrice)
+        ? Math.max(0, Math.min(500000, Math.round(body.lastKnownPrice)))
+        : current.lastKnownPrice;
+    const nowIso = new Date().toISOString();
+
+    const updated: MemberFlightAlert = {
+      ...current,
+      targetMaxPrice: nextTarget,
+      lastKnownPrice: nextPrice,
+      lastKnownAirline:
+        typeof body.lastKnownAirline === 'string'
+          ? body.lastKnownAirline.trim().slice(0, 80)
+          : current.lastKnownAirline,
+      bookingUrl:
+        typeof body.bookingUrl === 'string' && body.bookingUrl.trim().length >= 8
+          ? body.bookingUrl.trim().slice(0, 1200)
+          : current.bookingUrl,
+      active: typeof body.active === 'boolean' ? body.active : current.active,
+      triggered: nextPrice > 0 && nextPrice <= nextTarget,
+      lastCheckedAt: typeof body.lastCheckedAt === 'string' ? body.lastCheckedAt.slice(0, 40) : nowIso,
+      updatedAt: nowIso,
+    };
+
+    list[idx] = updated;
+    owner.setList(list);
+    res.json({alert: updated, flightAlerts: list});
+  });
+
+  app.delete('/api/account/flight-alerts/:alertId', async (req, res) => {
+    const owner = await resolveFlightAlertsOwner(req);
+    if (!owner) {
+      res.status(401).json({error: 'Sessão inválida ou expirada.'});
+      return;
+    }
+    const alertId = String(req.params.alertId || '').trim();
+    const nextList = owner.getList().filter((a) => a.id !== alertId);
+    owner.setList(nextList);
+    res.json({ok: true, flightAlerts: nextList});
   });
 
   const firebaseWebApiKey = (() => {
