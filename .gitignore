@@ -6,3 +6,16 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Local runtime data, caches & WhatsApp sessions
+data/
+Ju140576@/
+creds.json
+session-*.json
+sender-key-*.json
+whatsapp-mirror-config.json
+whatsapp-health-log.json
+whatsapp-last-good-bundle.txt
+ofertaradar-db.json
+flights-live-cache.json
+

@@ -249,7 +249,7 @@ export default function App() {
     [sendBrowserPush],
   );
 
-  const {state, connectionState, isLoading, error, refresh, patchLocalBotConfig} =
+  const {state, connectionState, isLoading, error, refresh, patchLocalBotConfig, patchLocalStores} =
     useBotSocket(handleIncomingAlert);
 
   useEffect(() => {
@@ -606,23 +606,40 @@ export default function App() {
   };
 
   const handleUpdateStore = async (storeId: string, patch: Partial<StoreConfig>) => {
-    await fetch(`/api/stores/${storeId}`, {
+    const resp = await fetch(`/api/stores/${storeId}`, {
       method: 'PATCH',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(patch),
     });
+    if (resp.ok) {
+      const updated = (await resp.json().catch(() => null)) as StoreConfig | null;
+      if (updated && updated.id) {
+        patchLocalStores((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+      }
+    }
   };
 
   const handleCreateStore = async (payload: Omit<StoreConfig, 'id' | 'isCustom'>) => {
-    await fetch('/api/stores', {
+    const resp = await fetch('/api/stores', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(payload),
     });
+    if (resp.ok) {
+      const created = (await resp.json().catch(() => null)) as StoreConfig | null;
+      if (created && created.id) {
+        patchLocalStores((prev) =>
+          prev.some((s) => s.id === created.id) ? prev : [...prev, created],
+        );
+      }
+    }
   };
 
   const handleDeleteStore = async (storeId: string) => {
-    await fetch(`/api/stores/${storeId}`, {method: 'DELETE'});
+    const resp = await fetch(`/api/stores/${storeId}`, {method: 'DELETE'});
+    if (resp.ok) {
+      patchLocalStores((prev) => prev.filter((s) => s.id !== storeId));
+    }
   };
 
   const handleMarkAlertRead = async (alertId: string) => {

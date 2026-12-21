@@ -306,6 +306,8 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
 
       setSenderPhone(normalizedPhone);
       setGroupInviteUrl(normalizedInvite);
+      setWebhookUrl(webhookUrl.trim());
+      setGroupJid(groupJid.trim());
       setSettingsFeedback({
         type: 'success',
         text: 'Grupo Oficial e número encaminhador salvos! Todas as novas promoções do site serão enviadas ao grupo.',
@@ -648,6 +650,7 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
                 data-lpignore="true"
                 data-1p-ignore="true"
                 data-bwignore="true"
+                data-form-type="other"
                 maxLength={100}
                 required
                 value={groupName}
@@ -669,6 +672,8 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
                 data-lpignore="true"
                 data-1p-ignore="true"
                 data-bwignore="true"
+                data-form-type="other"
+                spellCheck={false}
                 maxLength={300}
                 value={groupInviteUrl}
                 onChange={(e) => setGroupInviteUrl(e.target.value)}
@@ -718,6 +723,7 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
                   data-lpignore="true"
                   data-1p-ignore="true"
                   data-bwignore="true"
+                  data-form-type="other"
                   required
                   value={senderPhone}
                   onChange={(e) => setSenderPhone(e.target.value)}
@@ -737,6 +743,7 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
                   data-lpignore="true"
                   data-1p-ignore="true"
                   data-bwignore="true"
+                  data-form-type="other"
                   maxLength={80}
                   required
                   value={senderDisplayName}
@@ -757,6 +764,7 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
                   data-lpignore="true"
                   data-1p-ignore="true"
                   data-bwignore="true"
+                  data-form-type="other"
                   maxLength={400}
                   value={welcomeMessage}
                   onChange={(e) => setWelcomeMessage(e.target.value)}
@@ -805,6 +813,8 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
                 data-lpignore="true"
                 data-1p-ignore="true"
                 data-bwignore="true"
+                data-form-type="other"
+                spellCheck={false}
                 value={webhookUrl}
                 onChange={(e) => setWebhookUrl(e.target.value)}
                 placeholder="https://sua-api-whatsapp.com/webhook (Evolution, Z-API, n8n...)"
@@ -817,6 +827,8 @@ export const AdminWhatsAppForwarderView: React.FC<AdminWhatsAppForwarderViewProp
                 data-lpignore="true"
                 data-1p-ignore="true"
                 data-bwignore="true"
+                data-form-type="other"
+                spellCheck={false}
                 maxLength={120}
                 value={groupJid}
                 onChange={(e) => setGroupJid(e.target.value)}

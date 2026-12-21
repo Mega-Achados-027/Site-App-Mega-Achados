@@ -50,6 +50,7 @@ import {
   syncDealsIntoRadarProducts,
 } from './radarStateUtils.ts';
 import {buildValidStoreSearchUrl, matchConfiguredStore} from './storeCatalogData.ts';
+import {saveStoresConfigToRedis} from './redisConfigStore.ts';
 import {canonicalizeDirectStoreProductUrl, isSafePublicRetailHost} from './storeScrapers.ts';
 import {
   canAutoHealWhatsappDirect,
@@ -557,7 +558,7 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
 
   // --- Configurable & Expandable Stores + Affiliate Links ---
 
-  app.post('/api/stores', (req, res) => {
+  app.post('/api/stores', async (req, res) => {
     const state = getState();
     const body = req.body || {};
     const name = String(body.name || '').trim();
@@ -627,6 +628,7 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
     state.coupons = state.coupons.filter((c) => activeStoreIds.has(c.storeId));
     state.couponMeta = buildCouponMeta(state.stores, Date.now());
     saveState(state);
+    await saveStoresConfigToRedis(state.stores).catch(() => false);
     broadcast('store:created', newStore);
     broadcast('coupons:synced', {coupons: state.coupons, couponMeta: state.couponMeta});
     broadcast('state:synced', getPublicStatePayload());
@@ -634,7 +636,7 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
     res.status(201).json(newStore);
   });
 
-  app.patch('/api/stores/:id', (req, res) => {
+  app.patch('/api/stores/:id', async (req, res) => {
     const state = getState();
     const idx = state.stores.findIndex((s) => s.id === req.params.id);
     if (idx === -1) {
@@ -707,6 +709,7 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
     state.coupons = state.coupons.filter((c) => activeStoreIds.has(c.storeId));
     state.couponMeta = buildCouponMeta(state.stores, Date.now());
     saveState(state);
+    await saveStoresConfigToRedis(state.stores).catch(() => false);
     broadcast('store:updated', updated);
     broadcast('alerts:synced', state.alerts);
     broadcast('coupons:synced', {coupons: state.coupons, couponMeta: state.couponMeta});
@@ -1883,7 +1886,7 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
     res.json({ok: true, status: restored.status});
   });
 
-  app.delete('/api/stores/:id', (req, res) => {
+  app.delete('/api/stores/:id', async (req, res) => {
     const state = getState();
     const store = state.stores.find((s) => s.id === req.params.id);
     if (!store) {
@@ -1903,6 +1906,7 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
     state.coupons = state.coupons.filter((c) => activeStoreIds.has(c.storeId));
     state.couponMeta = buildCouponMeta(state.stores, Date.now());
     saveState(state);
+    await saveStoresConfigToRedis(state.stores).catch(() => false);
     broadcast('store:deleted', {id: req.params.id});
     broadcast('coupons:synced', {coupons: state.coupons, couponMeta: state.couponMeta});
     broadcast('state:synced', getPublicStatePayload());

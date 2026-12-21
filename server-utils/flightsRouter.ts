@@ -1,6 +1,7 @@
 import type {Express} from 'express';
 import fs from 'fs';
 import path from 'path';
+import {resolveSafeDataDir} from './dataDir.ts';
 import {
   ALL_AIRPORTS,
   BRAZILIAN_AIRPORTS,
@@ -229,7 +230,7 @@ const FLIGHT_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes fresh TTL to prevent s
 const FLIGHT_CACHE_STALE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // Keep up to 7 days for stale-if-error fallback
 const FLIGHT_CACHE_MAX_ENTRIES = 300;
 const FLIGHT_CACHE_DISK_PATH = path.resolve(
-  process.env.DATA_DIR || path.resolve(process.cwd(), 'data'),
+  resolveSafeDataDir(),
   'flights-live-cache.json',
 );
 

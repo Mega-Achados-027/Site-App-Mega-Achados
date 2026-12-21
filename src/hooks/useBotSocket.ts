@@ -1193,6 +1193,13 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
     setState((prev) => (prev ? {...prev, botConfig: nextBotConfig} : prev));
   }, []);
 
+  const patchLocalStores = useCallback(
+    (updater: (prevStores: AppStateSnapshot['stores']) => AppStateSnapshot['stores']) => {
+      setState((prev) => (prev ? {...prev, stores: updater(prev.stores)} : prev));
+    },
+    [],
+  );
+
   return {
     state,
     connectionState,
@@ -1200,6 +1207,7 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
     error,
     refresh: fetchSnapshot,
     patchLocalBotConfig,
+    patchLocalStores,
     getDiagnosticsSummary,
     clearDiagnostics,
     simulateDiagnosticMessage,

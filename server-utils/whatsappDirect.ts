@@ -5,6 +5,7 @@ import path from 'path';
 import zlib from 'zlib';
 import pino from 'pino';
 import QRCode from 'qrcode';
+import {resolveSafeDataDir, resolveSafeWhatsappAuthDir} from './dataDir.ts';
 import {
   Browsers,
   DisconnectReason,
@@ -138,13 +139,9 @@ export interface IncomingWhatsappChannelMessage {
   downloadImage: () => Promise<IncomingWhatsappMediaBuffer | null>;
 }
 
-const DATA_DIR = process.env.DATA_DIR
-  ? path.resolve(process.env.DATA_DIR)
-  : path.resolve(process.cwd(), 'data');
+const DATA_DIR = resolveSafeDataDir();
 const PUBLIC_DIR = path.resolve(process.cwd(), 'public');
-const AUTH_DIR = process.env.WHATSAPP_AUTH_DIR
-  ? path.resolve(process.env.WHATSAPP_AUTH_DIR)
-  : path.join(DATA_DIR, 'whatsapp-auth');
+const AUTH_DIR = resolveSafeWhatsappAuthDir();
 const LAST_GOOD_BUNDLE_FILE = path.join(DATA_DIR, 'whatsapp-last-good-bundle.txt');
 const GROUPS_CACHE_FILE = path.join(DATA_DIR, 'whatsapp-groups-cache.json');
 const GROUPS_DISK_CACHE_TTL_MS = 6 * 60 * 60 * 1000;

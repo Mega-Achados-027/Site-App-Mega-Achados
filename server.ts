@@ -8,6 +8,7 @@ import {
   flushCustomerWatchesSync,
   loadCustomerWatchesDb,
 } from './server-utils/customerLinkCompare.ts';
+import {resolveSafeDataDir} from './server-utils/dataDir.ts';
 import {createAlertDispatcher} from './server-utils/emailWebhookAlerts.ts';
 import {registerFlightsRoutes} from './server-utils/flightsRouter.ts';
 import {registerAuthRoutes} from './server-utils/localAuthStore.ts';
@@ -20,9 +21,17 @@ import {
   DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG,
   DEFAULT_WHATSAPP_GROUP_MIRROR_CONFIG,
   buildAffiliateUrl,
+  buildCouponMeta,
   getBrasiliaGreetingWindow,
   isWithinBotSchedule,
 } from './server-utils/radarStateUtils.ts';
+import {
+  applyPersistedBotPanelConfig,
+  isBotPanelConfigHydratedFromRedis,
+  loadBotPanelConfigFromRedis,
+  loadStoresConfigFromRedis,
+  mergeStoresWithRedisPriority,
+} from './server-utils/redisConfigStore.ts';
 import {registerBotWhatsappAdminRoutes} from './server-utils/routesBotWhatsappAdmin.ts';
 import {registerCatalogRadarRoutes} from './server-utils/routesCatalogRadar.ts';
 import {createStatePersistence} from './server-utils/statePersistence.ts';
@@ -73,9 +82,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 8080;
 const SERVER_BOOT_ID = crypto.randomUUID();
-const DATA_DIR = process.env.DATA_DIR
-  ? path.resolve(process.env.DATA_DIR)
-  : path.resolve(__dirname, 'data');
+const DATA_DIR = resolveSafeDataDir(__dirname);
 
 const customerWatchesDb = loadCustomerWatchesDb();
 const {loadState, saveState, flushStateSync} = createStatePersistence(DATA_DIR);
@@ -404,6 +411,42 @@ radarEngine.pruneExpiredAndInvalidDeals(false);
 // --- Express, WebSocket & Background Scheduler ---
 
 async function startServer() {
+  // Hydrate stores:config and bot:panel:config from Upstash Redis BEFORE serving requests or running Radar
+  try {
+    const [redisStores, redisBotPanel] = await Promise.all([
+      loadStoresConfigFromRedis(),
+      loadBotPanelConfigFromRedis(),
+    ]);
+    if (redisStores && redisStores.length > 0) {
+      state.stores = mergeStoresWithRedisPriority(state.stores, redisStores);
+      for (const store of state.stores) {
+        radarEngine.refreshAffiliateLinksForStore(store);
+      }
+      const activeStoreIds = new Set(state.stores.filter((s) => s.active).map((s) => s.id));
+      state.coupons = state.coupons.filter((c) => activeStoreIds.has(c.storeId));
+      state.couponMeta = buildCouponMeta(state.stores, Date.now());
+      radarEngine.pruneExpiredAndInvalidDeals(false);
+      const inactiveNames = state.stores.filter((s) => !s.active).map((s) => s.name);
+      console.log(
+        `[RedisConfig] stores:config carregado do Upstash Redis (${state.stores.length} lojas · ${activeStoreIds.size} ativas${inactiveNames.length > 0 ? ` · pausadas: ${inactiveNames.join(', ')}` : ''}).`,
+      );
+    }
+    if (redisBotPanel) {
+      state.botConfig = applyPersistedBotPanelConfig(state.botConfig, redisBotPanel);
+      console.log(
+        `[RedisConfig] bot:panel:config carregado do Upstash Redis (webhook=${state.botConfig.whatsappWebhookUrl ? 'definido' : 'vazio'}, groupJid=${state.botConfig.whatsappGroupJid ? 'definido' : 'vazio'}).`,
+      );
+    }
+    if (redisStores || redisBotPanel) {
+      saveState(state);
+    }
+  } catch (err) {
+    console.warn(
+      '[RedisConfig] Falha não-fatal ao hidratar configurações do Upstash Redis no boot:',
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+
   const app = express();
   app.set('trust proxy', 1);
 
@@ -840,7 +883,11 @@ async function startServer() {
 
   void autoRestoreWhatsappDirectSession()
     .then(({restoredMeta}) => {
-      if (restoredMeta?.groupJid && !state.botConfig.whatsappGroupJid) {
+      if (
+        restoredMeta?.groupJid &&
+        !state.botConfig.whatsappGroupJid &&
+        !isBotPanelConfigHydratedFromRedis()
+      ) {
         state.botConfig = {
           ...state.botConfig,
           whatsappGroupJid: restoredMeta.groupJid,

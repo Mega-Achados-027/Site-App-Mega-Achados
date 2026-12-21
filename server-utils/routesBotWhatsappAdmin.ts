@@ -49,6 +49,10 @@ import {
   isMercadoLivreUrl,
 } from './mlPriceExtractor.ts';
 import {checkAndReserveProductForPost} from './postedProductDedupStore.ts';
+import {
+  isBotPanelConfigHydratedFromRedis,
+  saveBotPanelConfigToRedis,
+} from './redisConfigStore.ts';
 import type {RadarDealsEngine} from './radarDealsEngine.ts';
 import {
   buildAffiliateUrl,
@@ -199,7 +203,8 @@ export function registerBotWhatsappAdminRoutes(
 
     return {
       serverBootId,
-      integrationUpdatedOnServer: integrationConfigTouchedOnServer,
+      integrationUpdatedOnServer:
+        integrationConfigTouchedOnServer || isBotPanelConfigHydratedFromRedis(),
       envConfigured: {
         whatsappNumber: envDefaults.hasEnvWhatsappNumber,
         whatsappGroupName: envDefaults.hasEnvWhatsappGroupName,
@@ -238,7 +243,7 @@ export function registerBotWhatsappAdminRoutes(
     );
     return {
       serverBootId,
-      mirrorUpdatedOnServer: mirrorConfigTouchedOnServer,
+      mirrorUpdatedOnServer: mirrorConfigTouchedOnServer || isBotPanelConfigHydratedFromRedis(),
       groupMirror,
       channelMirror,
       targetGroupJid: String(state.botConfig.whatsappGroupJid || '').trim(),
@@ -457,7 +462,13 @@ export function registerBotWhatsappAdminRoutes(
         void listWhatsappDirectGroups({forceRefresh: false}).catch(() => {});
       }
 
-      if (realGroups.length > 0) {
+      if (hasIncomingGroupJid && !rawIncomingJid) {
+        // Explicit clear of Group JID by the user in the admin panel
+        validatedIncomingGroupJid = '';
+        if (hasIncomingGroupName && rawIncomingName) {
+          validatedIncomingGroupName = rawIncomingName;
+        }
+      } else if (realGroups.length > 0) {
         if (hasIncomingGroupJid && rawIncomingJid) {
           const matchedByJid = realGroups.find((g) => g.id === rawIncomingJid);
           if (!matchedByJid) {
@@ -548,7 +559,7 @@ export function registerBotWhatsappAdminRoutes(
           : state.botConfig.couponGroupIntervalHours || 2,
       whatsappWebhookUrl:
         typeof body.whatsappWebhookUrl === 'string'
-          ? body.whatsappWebhookUrl
+          ? body.whatsappWebhookUrl.trim().slice(0, 500)
           : state.botConfig.whatsappWebhookUrl,
       whatsappTemplate:
         validatedIncomingTemplate !== undefined
@@ -703,13 +714,29 @@ export function registerBotWhatsappAdminRoutes(
       broadcast('bot:updated', state.botConfig);
     }
     if (
+      touchesIntegrationSettings ||
+      body.whatsappGroupJid !== undefined ||
+      body.whatsappGroupInviteUrl !== undefined ||
+      body.autoForwardAllDealsToGroup !== undefined ||
+      body.autoForwardCouponsToGroup !== undefined ||
+      body.emailAlertsEnabled !== undefined ||
+      body.emailRecipient !== undefined ||
+      body.emailWebhookUrl !== undefined
+    ) {
+      await saveBotPanelConfigToRedis(state.botConfig).catch(() => false);
+    }
+    if (
       body.whatsappGroupMirror !== undefined ||
       body.whatsappChannelMirror !== undefined ||
       body.whatsappGroupJid !== undefined ||
       body.whatsappGroupName !== undefined ||
       body.whatsappTemplate !== undefined
     ) {
-      if (body.whatsappGroupMirror !== undefined || body.whatsappChannelMirror !== undefined) {
+      if (
+        body.whatsappGroupMirror !== undefined ||
+        body.whatsappChannelMirror !== undefined ||
+        body.whatsappGroupJid !== undefined
+      ) {
         mirrorConfigTouchedOnServer = true;
       }
       persistCurrentMirrorSnapshotToDisk();
@@ -3169,9 +3196,9 @@ export function registerBotWhatsappAdminRoutes(
           envDefaults.whatsappGroupName ||
           DEFAULT_WHATSAPP_GROUP_NAME;
     const nextWhatsappWebhookUrl =
-      incomingWebhookUrl ||
-      String(state.botConfig.whatsappWebhookUrl || '').trim() ||
-      envDefaults.whatsappWebhookUrl;
+      typeof body.whatsappWebhookUrl === 'string'
+        ? incomingWebhookUrl
+        : String(state.botConfig.whatsappWebhookUrl || '').trim();
     const nextScanIntervalSec =
       incomingScanInterval ??
       (Number(state.botConfig.scanIntervalSec) ||

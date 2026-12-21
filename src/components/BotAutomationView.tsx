@@ -2115,6 +2115,7 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                         data-lpignore="true"
                         data-1p-ignore="true"
                         data-bwignore="true"
+                        data-form-type="other"
                         placeholder="seuemail@exemplo.com"
                         value={emailRecipient}
                         onChange={(e) => setEmailRecipient(e.target.value)}
@@ -2133,6 +2134,8 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
                         data-lpignore="true"
                         data-1p-ignore="true"
                         data-bwignore="true"
+                        data-form-type="other"
+                        spellCheck={false}
                         placeholder="https://hook.us1.make.com/..."
                         value={emailWebhookUrl}
                         onChange={(e) => setEmailWebhookUrl(e.target.value)}

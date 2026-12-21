@@ -282,6 +282,10 @@ export const StoresAffiliatesView: React.FC<StoresAffiliatesViewProps> = ({
                       Modo do Link de Afiliado
                     </label>
                     <select
+                      name={`store_${store.id}_affiliate_mode_config`}
+                      autoComplete="off"
+                      data-lpignore="true"
+                      data-form-type="other"
                       value={val.affiliateMode}
                       onChange={(e) =>
                         updateDraft(store.id, {affiliateMode: e.target.value as AffiliateMode})
@@ -300,6 +304,13 @@ export const StoresAffiliatesView: React.FC<StoresAffiliatesViewProps> = ({
                     </label>
                     <input
                       type="text"
+                      name={`store_${store.id}_affiliate_tag_config`}
+                      autoComplete="off"
+                      data-lpignore="true"
+                      data-1p-ignore="true"
+                      data-bwignore="true"
+                      data-form-type="other"
+                      spellCheck={false}
                       value={val.affiliateTag}
                       onChange={(e) => updateDraft(store.id, {affiliateTag: e.target.value})}
                       placeholder="Ex: megaachados027-20"
@@ -314,6 +325,13 @@ export const StoresAffiliatesView: React.FC<StoresAffiliatesViewProps> = ({
                       </label>
                       <input
                         type="text"
+                        name={`store_${store.id}_affiliate_param_config`}
+                        autoComplete="off"
+                        data-lpignore="true"
+                        data-1p-ignore="true"
+                        data-bwignore="true"
+                        data-form-type="other"
+                        spellCheck={false}
                         value={val.affiliateParam}
                         onChange={(e) => updateDraft(store.id, {affiliateParam: e.target.value})}
                         placeholder="tag, ref, awinaffid, matt_word..."
@@ -329,6 +347,13 @@ export const StoresAffiliatesView: React.FC<StoresAffiliatesViewProps> = ({
                       </label>
                       <input
                         type="text"
+                        name={`store_${store.id}_affiliate_template_config`}
+                        autoComplete="off"
+                        data-lpignore="true"
+                        data-1p-ignore="true"
+                        data-bwignore="true"
+                        data-form-type="other"
+                        spellCheck={false}
                         value={val.affiliateTemplate}
                         onChange={(e) => updateDraft(store.id, {affiliateTemplate: e.target.value})}
                         className="w-full min-h-[38px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs font-mono text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
@@ -343,6 +368,12 @@ export const StoresAffiliatesView: React.FC<StoresAffiliatesViewProps> = ({
                       </label>
                       <input
                         type="text"
+                        name={`store_${store.id}_shipping_config`}
+                        autoComplete="off"
+                        data-lpignore="true"
+                        data-1p-ignore="true"
+                        data-bwignore="true"
+                        data-form-type="other"
                         value={val.defaultShipping}
                         onChange={(e) => updateDraft(store.id, {defaultShipping: e.target.value})}
                         className="w-full min-h-[38px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
@@ -378,6 +409,13 @@ export const StoresAffiliatesView: React.FC<StoresAffiliatesViewProps> = ({
                   </div>
                   <input
                     type="text"
+                    name={`store_${store.id}_preview_url_tester`}
+                    autoComplete="off"
+                    data-lpignore="true"
+                    data-1p-ignore="true"
+                    data-bwignore="true"
+                    data-form-type="other"
+                    spellCheck={false}
                     value={testUrlInput[store.id] ?? ''}
                     onChange={(e) =>
                       setTestUrlInput((prev) => ({...prev, [store.id]: e.target.value}))
@@ -448,7 +486,7 @@ export const StoresAffiliatesView: React.FC<StoresAffiliatesViewProps> = ({
               </button>
             </div>
 
-            <form onSubmit={handleAddStoreSubmit} className="mt-5 space-y-4">
+            <form onSubmit={handleAddStoreSubmit} autoComplete="off" className="mt-5 space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
@@ -456,6 +494,12 @@ export const StoresAffiliatesView: React.FC<StoresAffiliatesViewProps> = ({
                   </label>
                   <input
                     type="text"
+                    name="new_store_name_config"
+                    autoComplete="off"
+                    data-lpignore="true"
+                    data-1p-ignore="true"
+                    data-bwignore="true"
+                    data-form-type="other"
                     required
                     value={newName}
                     onChange={(e) => setNewName(e.target.value)}
@@ -469,6 +513,13 @@ export const StoresAffiliatesView: React.FC<StoresAffiliatesViewProps> = ({
                   </label>
                   <input
                     type="text"
+                    name="new_store_domain_config"
+                    autoComplete="off"
+                    data-lpignore="true"
+                    data-1p-ignore="true"
+                    data-bwignore="true"
+                    data-form-type="other"
+                    spellCheck={false}
                     required
                     value={newDomain}
                     onChange={(e) => setNewDomain(e.target.value)}
@@ -484,6 +535,10 @@ export const StoresAffiliatesView: React.FC<StoresAffiliatesViewProps> = ({
                     Modo de Afiliado
                   </label>
                   <select
+                    name="new_store_mode_config"
+                    autoComplete="off"
+                    data-lpignore="true"
+                    data-form-type="other"
                     value={newMode}
                     onChange={(e) => setNewMode(e.target.value as AffiliateMode)}
                     className="w-full min-h-[42px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-sm text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
@@ -499,6 +554,13 @@ export const StoresAffiliatesView: React.FC<StoresAffiliatesViewProps> = ({
                   </label>
                   <input
                     type="text"
+                    name="new_store_affiliate_tag_config"
+                    autoComplete="off"
+                    data-lpignore="true"
+                    data-1p-ignore="true"
+                    data-bwignore="true"
+                    data-form-type="other"
+                    spellCheck={false}
                     value={newTag}
                     onChange={(e) => setNewTag(e.target.value)}
                     placeholder="Ex: megaachados027"
@@ -514,6 +576,13 @@ export const StoresAffiliatesView: React.FC<StoresAffiliatesViewProps> = ({
                   </label>
                   <input
                     type="text"
+                    name="new_store_affiliate_param_config"
+                    autoComplete="off"
+                    data-lpignore="true"
+                    data-1p-ignore="true"
+                    data-bwignore="true"
+                    data-form-type="other"
+                    spellCheck={false}
                     value={newParam}
                     onChange={(e) => setNewParam(e.target.value)}
                     placeholder="ref, tag, aff_id, p..."
@@ -527,6 +596,13 @@ export const StoresAffiliatesView: React.FC<StoresAffiliatesViewProps> = ({
                   </label>
                   <input
                     type="text"
+                    name="new_store_affiliate_template_config"
+                    autoComplete="off"
+                    data-lpignore="true"
+                    data-1p-ignore="true"
+                    data-bwignore="true"
+                    data-form-type="other"
+                    spellCheck={false}
                     value={newTemplate}
                     onChange={(e) => setNewTemplate(e.target.value)}
                     placeholder="https://redeafiliada.com/?id={id}&url={url}"
@@ -542,6 +618,12 @@ export const StoresAffiliatesView: React.FC<StoresAffiliatesViewProps> = ({
                   </label>
                   <input
                     type="text"
+                    name="new_store_shipping_config"
+                    autoComplete="off"
+                    data-lpignore="true"
+                    data-1p-ignore="true"
+                    data-bwignore="true"
+                    data-form-type="other"
                     value={newShipping}
                     onChange={(e) => setNewShipping(e.target.value)}
                     className="w-full min-h-[42px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-sm text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
@@ -553,6 +635,12 @@ export const StoresAffiliatesView: React.FC<StoresAffiliatesViewProps> = ({
                   </label>
                   <input
                     type="text"
+                    name="new_store_installments_config"
+                    autoComplete="off"
+                    data-lpignore="true"
+                    data-1p-ignore="true"
+                    data-bwignore="true"
+                    data-form-type="other"
                     value={newInstallments}
                     onChange={(e) => setNewInstallments(e.target.value)}
                     className="w-full min-h-[42px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-sm text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"

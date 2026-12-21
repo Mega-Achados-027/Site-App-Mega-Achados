@@ -279,7 +279,7 @@ export function createInitialState(): AppStateSnapshot {
     couponGroupIntervalHours: 2,
     lastCouponGroupSentAt: '',
     nextCouponGroupSendAt: '',
-    whatsappWebhookUrl: envDefaults.whatsappWebhookUrl,
+    whatsappWebhookUrl: '',
     whatsappTemplate: envDefaults.whatsappTemplate,
     whatsappGroupMirror: defaultMirror.groupMirror,
     whatsappChannelMirror: defaultMirror.channelMirror,
@@ -617,7 +617,9 @@ export function createStatePersistence(dataDir: string) {
             `[MirrorConfig] Configuração carregada (${resolvedMirror.source}): destino="${resolvedMirror.config.targetGroupName}" · grupos=${resolvedMirror.config.groupMirror.sourceGroups.length} (${resolvedMirror.config.groupMirror.enabled ? 'ATIVO' : 'pausado'}) · canais=${resolvedMirror.config.channelMirror.sourceChannels.length} (${resolvedMirror.config.channelMirror.enabled ? 'ATIVO' : 'pausado'})`,
           );
           const resolvedTargetJid =
-            rawBotConfig.whatsappGroupJid || resolvedMirror.config.targetGroupJid || '';
+            typeof rawBotConfig.whatsappGroupJid === 'string'
+              ? rawBotConfig.whatsappGroupJid.trim()
+              : resolvedMirror.config.targetGroupJid || '';
           const resolvedTargetName =
             rawBotConfig.whatsappGroupName?.trim() &&
             rawBotConfig.whatsappGroupName.trim() !== 'Grupo VIP Mega Achados 027'
@@ -640,14 +642,13 @@ export function createStatePersistence(dataDir: string) {
               ? rawMirrorTemplate
               : envDefaults.whatsappTemplate;
           const resolvedWhatsappPhone =
-            typeof rawBotConfig.whatsappPhone === 'string' && rawBotConfig.whatsappPhone.trim()
+            typeof rawBotConfig.whatsappPhone === 'string'
               ? rawBotConfig.whatsappPhone.trim()
               : envDefaults.whatsappPhone;
           const resolvedWhatsappWebhookUrl =
-            typeof rawBotConfig.whatsappWebhookUrl === 'string' &&
-            rawBotConfig.whatsappWebhookUrl.trim()
+            typeof rawBotConfig.whatsappWebhookUrl === 'string'
               ? rawBotConfig.whatsappWebhookUrl.trim()
-              : envDefaults.whatsappWebhookUrl;
+              : '';
           const resolvedScanIntervalSec =
             typeof rawBotConfig.scanIntervalSec === 'number' &&
             Number.isFinite(rawBotConfig.scanIntervalSec) &&

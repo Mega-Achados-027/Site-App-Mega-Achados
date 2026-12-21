@@ -58,6 +58,7 @@ export const AdminMercadoLivreConnector: React.FC = () => {
 
   const [tagInput, setTagInput] = useState('mh20241004134402');
   const [sessionInput, setSessionInput] = useState('');
+  const [tutorialTab, setTutorialTab] = useState<'extension' | 'cookie_editor' | 'manual'>('extension');
   const [connecting, setConnecting] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
   const [feedback, setFeedback] = useState<{type: 'success' | 'error'; text: string} | null>(null);
@@ -377,33 +378,125 @@ export const AdminMercadoLivreConnector: React.FC = () => {
       <div className="p-5 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Left Column: Connect ML Account Session */}
         <div className="lg:col-span-6 space-y-4">
-          <div className="rounded-xl bg-zinc-50 dark:bg-[#0B0C10] border border-zinc-200 dark:border-zinc-800 p-4 space-y-2.5">
+          <div className="rounded-xl bg-zinc-50 dark:bg-[#0B0C10] border border-zinc-200 dark:border-zinc-800 p-4 space-y-3">
             <p className="text-xs font-semibold text-zinc-900 dark:text-white flex items-center gap-1.5">
               <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
               Como conectar sua conta em 30 segundos (sem digitar sua senha aqui)
             </p>
-            <ol className="space-y-1.5 text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed">
-              <li>
-                <strong className="text-zinc-900 dark:text-yellow-400">1.</strong> Clique em{' '}
-                <strong>Abrir Portal Mercado Livre</strong> acima e faça login normalmente no site oficial.
-              </li>
-              <li>
-                <strong className="text-zinc-900 dark:text-yellow-400">2.</strong> No Gerador de Links, aperte{' '}
-                <kbd className="px-1.5 py-0.5 rounded bg-zinc-200 dark:bg-zinc-800 font-mono text-[11px]">F12</kbd>{' '}
-                → aba <strong>Rede (Network)</strong> → clique em <strong>Gerar</strong> em 1 produto qualquer.
-              </li>
-              <li>
-                <strong className="text-zinc-900 dark:text-yellow-400">3.</strong> Clique com o botão direito em{' '}
-                <strong>qualquer requisição autenticada</strong> de{' '}
-                <span className="font-mono text-amber-700 dark:text-yellow-400">mercadolivre.com.br</span>{' '}
-                (ex: <span className="font-mono">createLink</span> ou a própria página) →{' '}
-                <strong>Copiar → Copiar como cURL</strong> (ou cole a string{' '}
-                <span className="font-mono">Cookie: ...</span>) abaixo.
-              </li>
-            </ol>
+
+            {/* 3 Compact Tutorial Tabs */}
+            <div
+              role="tablist"
+              aria-label="Métodos de conexão com o Mercado Livre"
+              className="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-zinc-200/70 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tutorialTab === 'extension'}
+                onClick={() => setTutorialTab('extension')}
+                className={`px-2 py-1.5 rounded-md text-[11px] font-semibold transition-colors text-center leading-tight ${
+                  tutorialTab === 'extension'
+                    ? 'bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950'
+                    : 'text-zinc-700 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-white'
+                }`}
+              >
+                Extensão 1-Clique
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tutorialTab === 'cookie_editor'}
+                onClick={() => setTutorialTab('cookie_editor')}
+                className={`px-2 py-1.5 rounded-md text-[11px] font-semibold transition-colors text-center leading-tight ${
+                  tutorialTab === 'cookie_editor'
+                    ? 'bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950'
+                    : 'text-zinc-700 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-white'
+                }`}
+              >
+                Cookie-Editor
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tutorialTab === 'manual'}
+                onClick={() => setTutorialTab('manual')}
+                className={`px-2 py-1.5 rounded-md text-[11px] font-semibold transition-colors text-center leading-tight ${
+                  tutorialTab === 'manual'
+                    ? 'bg-zinc-950 dark:bg-yellow-400 text-white dark:text-zinc-950'
+                    : 'text-zinc-700 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-white'
+                }`}
+              >
+                Manual (F12 / cURL)
+              </button>
+            </div>
+
+            {tutorialTab === 'extension' && (
+              <ol className="space-y-1.5 text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed">
+                <li>
+                  <strong className="text-zinc-900 dark:text-yellow-400">1.</strong> Com sua conta do Mercado Livre já logada no Chrome, clique no ícone da extensão{' '}
+                  <strong>&ldquo;Sync Mercado Livre&rdquo;</strong>.
+                </li>
+                <li>
+                  <strong className="text-zinc-900 dark:text-yellow-400">2.</strong> Confira a URL do site e o seu{' '}
+                  <span className="font-mono text-amber-700 dark:text-yellow-400">ML_SYNC_TOKEN</span>{' '}
+                  (ficam salvos após o primeiro uso).
+                </li>
+                <li>
+                  <strong className="text-zinc-900 dark:text-yellow-400">3.</strong> Clique em{' '}
+                  <strong>&ldquo;Sincronizar Agora&rdquo;</strong> e atualize esta página — a sessão é enviada direto para{' '}
+                  <span className="font-mono text-amber-700 dark:text-yellow-400">/api/ml/sync-extension</span>{' '}
+                  e salva no Redis.
+                </li>
+              </ol>
+            )}
+
+            {tutorialTab === 'cookie_editor' && (
+              <ol className="space-y-1.5 text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed">
+                <li>
+                  <strong className="text-zinc-900 dark:text-yellow-400">1.</strong> Instale a extensão{' '}
+                  <strong>Cookie-Editor</strong> no navegador e abra o Mercado Livre logado.
+                </li>
+                <li>
+                  <strong className="text-zinc-900 dark:text-yellow-400">2.</strong> Clique no ícone do Cookie-Editor →{' '}
+                  <strong>Export</strong> → selecione <strong>&ldquo;Header String&rdquo;</strong> (ou{' '}
+                  <strong>&ldquo;JSON&rdquo;</strong>).
+                </li>
+                <li>
+                  <strong className="text-zinc-900 dark:text-yellow-400">3.</strong> Cole o conteúdo no campo{' '}
+                  <strong>&ldquo;Sessão do Mercado Livre&rdquo;</strong> abaixo e clique em{' '}
+                  <strong>&ldquo;Atualizar Sessão &amp; Testar&rdquo;</strong>.
+                </li>
+              </ol>
+            )}
+
+            {tutorialTab === 'manual' && (
+              <ol className="space-y-1.5 text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed">
+                <li>
+                  <strong className="text-zinc-900 dark:text-yellow-400">1.</strong> Clique em{' '}
+                  <strong>&ldquo;Abrir Portal Mercado Livre&rdquo;</strong> acima e faça login normalmente.
+                </li>
+                <li>
+                  <strong className="text-zinc-900 dark:text-yellow-400">2.</strong> Aperte{' '}
+                  <kbd className="px-1.5 py-0.5 rounded bg-zinc-200 dark:bg-zinc-800 font-mono text-[11px]">F12</kbd>{' '}
+                  → aba <strong>Rede (Network)</strong> e recarregue a página ou clique em <strong>Gerar</strong> em qualquer produto.
+                </li>
+                <li>
+                  <strong className="text-zinc-900 dark:text-yellow-400">3.</strong> Clique com o botão direito em qualquer requisição autenticada de{' '}
+                  <span className="font-mono text-amber-700 dark:text-yellow-400">mercadolivre.com.br</span>{' '}
+                  → <strong>Copiar → Copiar como cURL</strong> (ou copie o cabeçalho{' '}
+                  <span className="font-mono">Cookie: ...</span>), cole abaixo e clique em{' '}
+                  <strong>&ldquo;Atualizar Sessão &amp; Testar&rdquo;</strong>.
+                </li>
+              </ol>
+            )}
+
+            <p className="pt-2 border-t border-zinc-200/80 dark:border-zinc-800 text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
+              Dica: evite clicar em &apos;Sair&apos; no Mercado Livre após sincronizar para não invalidar a sessão salva no servidor.
+            </p>
           </div>
 
-          <form onSubmit={handleConnect} className="space-y-3">
+          <form onSubmit={handleConnect} autoComplete="off" className="space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
@@ -411,6 +504,12 @@ export const AdminMercadoLivreConnector: React.FC = () => {
                 </label>
                 <input
                   type="text"
+                  name="ml_affiliate_tag_config"
+                  autoComplete="off"
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                  data-bwignore="true"
+                  data-form-type="other"
                   value={tagInput}
                   onChange={(e) => setTagInput(e.target.value)}
                   placeholder="mh20241004134402"
@@ -434,6 +533,12 @@ export const AdminMercadoLivreConnector: React.FC = () => {
               </label>
               <textarea
                 rows={4}
+                name="ml_session_cookie_config"
+                autoComplete="off"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-bwignore="true"
+                data-form-type="other"
                 value={sessionInput}
                 onChange={(e) => setSessionInput(e.target.value)}
                 placeholder='Cole aqui o cURL de mercadolivre.com.br, "Cookie: ssid=...", Header String (ssid=...; _csrf=...) ou JSON do Cookie-Editor'

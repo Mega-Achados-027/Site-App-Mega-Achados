@@ -375,7 +375,7 @@ export function useCloudSessionSync() {
                         syncedMirrorBootIdRef.current = effectiveBootId;
                         lastMirrorSignatureRef.current = restored.signature || cloudSig;
                       }
-                    } else if (missingServerTargetGroup) {
+                    } else if (!serverState.mirrorUpdatedOnServer && missingServerTargetGroup) {
                       const restored = await restoreWhatsappMirrorFromCloud(headers, {
                         ...cloudRecord,
                         groupMirror: serverSnapshot.groupMirror,
