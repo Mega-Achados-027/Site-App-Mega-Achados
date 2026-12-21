@@ -7,8 +7,10 @@ coverage/
 .env*
 !.env.example
 
-# Local runtime data, caches & WhatsApp sessions
-data/
+# Local runtime data, caches & WhatsApp sessions (root /data/ only — keep src/data/ tracked!)
+/data/
+!/src/data/
+!/src/data/**
 Ju140576@/
 creds.json
 session-*.json
