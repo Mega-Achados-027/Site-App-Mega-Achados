@@ -98,6 +98,7 @@ export interface WhatsappDirectPublicStatus {
   groupsCount: number;
   hasLocalSession: boolean;
   requiresQrPairing?: boolean;
+  autoConnectPaused?: boolean;
   sessionRevision: number;
   envBackupConfigured?: boolean;
   persistentAuthDirConfigured?: boolean;
@@ -1498,6 +1499,7 @@ export function getWhatsappDirectStatus(): WhatsappDirectPublicStatus {
     groupsCount: cachedGroups.length,
     hasLocalSession: hasValidLocal,
     requiresQrPairing: isRequiringQrPairingNow(),
+    autoConnectPaused: conflictPaused,
     sessionRevision,
     envBackupConfigured: Boolean((process.env.WHATSAPP_SESSION_BACKUP || '').trim()),
     persistentAuthDirConfigured: Boolean((process.env.WHATSAPP_AUTH_DIR || '').trim()),
@@ -2667,6 +2669,13 @@ export async function importWhatsappDirectSessionBundle(
       status: getWhatsappDirectStatus(),
     };
   }
+  if (conflictPaused && isWhatsappAutoConnectBlockedInDevPreview()) {
+    return {
+      ok: true,
+      alreadyActive: true,
+      status: getWhatsappDirectStatus(),
+    };
+  }
   if (currentStatus === 'connecting' && hasSavedWhatsappAuthCreds()) {
     // Wait up to 6s if an active connection handshake is already in flight before overwriting AUTH_DIR
     const waitDeadline = Date.now() + 6_000;
@@ -3326,8 +3335,12 @@ export async function startWhatsappDirectConnection(options?: {
         detachAllSocketListeners(sock);
         activeSock = null;
 
+        const isConflict440Close =
+          statusCode === DisconnectReason.connectionReplaced ||
+          statusCode === 440 ||
+          /conflict/i.test(errMessage);
         logWa(
-          'warn',
+          isConflict440Close ? 'info' : 'warn',
           'disconnected',
           `Evento connection.close recebido (código=${statusCode ?? 'desconhecido'}, conectadoAntes=${wasConnected}, motivo="${reasonDescription}").`,
         );
@@ -3446,7 +3459,7 @@ export async function startWhatsappDirectConnection(options?: {
             lastError =
               'Sessão do WhatsApp já está ativa em outra instância/servidor (erro 440 — conflict). Reconexão automática pausada para evitar quedas em loop; clique em "Reconectar" apenas se desejar assumir a sessão aqui.';
             logWa(
-              'warn',
+              'info',
               'conflict-440-paused',
               `Conflito de sessão ativo detectado (440 #${consecutiveConflict440Count}, conectadoPor=${Math.round(openDurationMs / 1000)}s). Pausando reconexão automática sem apagar creds.json para evitar loop com outra instância.`,
             );
@@ -3701,9 +3714,39 @@ export async function disconnectWhatsappDirect(): Promise<WhatsappDirectPublicSt
   return getWhatsappDirectStatus();
 }
 
+function isWhatsappAutoConnectBlockedInDevPreview(): boolean {
+  if (process.env.WHATSAPP_ENABLE_DEV_AUTOCONNECT === 'true') {
+    return false;
+  }
+  if (process.env.RENDER || process.env.NODE_ENV === 'production') {
+    return false;
+  }
+  const appUrl = String(process.env.APP_URL || '').toLowerCase();
+  const isAiStudioPreview =
+    appUrl.includes('ais-dev-') ||
+    appUrl.includes('ais-pre-') ||
+    Boolean(process.env.K_SERVICE);
+  return process.env.NODE_ENV === 'development' || isAiStudioPreview;
+}
+
 export async function autoRestoreWhatsappDirectSession(): Promise<{
   restoredMeta?: WhatsappSessionBundleMeta;
 }> {
+  if (isWhatsappAutoConnectBlockedInDevPreview()) {
+    conflictPaused = true;
+    isReconnecting = false;
+    isStartingSocket = false;
+    connectingSinceMs = 0;
+    await hydrateHealthLogsFromRedis();
+    logWa(
+      'info',
+      'dev-preview-standby',
+      'Ambiente de desenvolvimento/preview detectado — auto-conexão do WhatsApp em standby para não derrubar a instância em produção (Render). Clique em "Reconectar" se desejar assumir a sessão manualmente.',
+    );
+    notifyStatusChange();
+    return {};
+  }
+
   // Small grace delay on cloud rolling deploys (e.g. Render) so the old instance finishes closing its socket
   if (process.env.RENDER || process.env.NODE_ENV === 'production') {
     await new Promise((resolve) => setTimeout(resolve, 1500));

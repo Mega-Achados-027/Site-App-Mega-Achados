@@ -1529,52 +1529,66 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
     return {convertedCount, totalChecked};
   }
 
-  app.get('/api/admin/mercadolivre-session', async (req, res) => {
-    if (!(await verifyAdminRequest(req))) {
-      res.status(403).json({error: 'Acesso restrito ao administrador.'});
-      return;
-    }
+  async function connectAndVerifyMlSession(params: {
+    rawInput: string;
+    tag: string;
+    userAgentOverride?: string;
+    verifyNow: boolean;
+  }): Promise<
+    | {ok: false; httpStatus: number; error: string}
+    | {
+        ok: true;
+        verified: boolean;
+        status: ReturnType<typeof getMlSessionStatus>;
+        testShortUrl: string | null;
+        convertedDealsCount: number;
+        totalMlDealsChecked: number;
+        message: string;
+        error?: string;
+      }
+  > {
     await ensureMlHydratedFromRedis();
-    res.json(getMlSessionStatus());
-  });
-
-  app.post('/api/admin/mercadolivre-session', async (req, res) => {
-    if (!(await verifyAdminRequest(req))) {
-      res.status(403).json({error: 'Acesso restrito ao administrador.'});
-      return;
-    }
-    await ensureMlHydratedFromRedis();
-    const rawInput = typeof req.body?.rawInput === 'string' ? req.body.rawInput : '';
-    const tag = typeof req.body?.tag === 'string' ? req.body.tag.trim() : 'mh20241004134402';
-    const verifyNow = req.body?.verifyNow !== false;
+    const rawInput = params.rawInput;
+    const tag = params.tag.trim() || 'mh20241004134402';
 
     if (!rawInput.trim() || rawInput.length > 131072) {
-      res
-        .status(400)
-        .json({error: 'Cole o comando cURL, o cabeçalho Cookie, Header String ou JSON do Cookie-Editor.'});
-      return;
+      return {
+        ok: false,
+        httpStatus: 400,
+        error: 'Cole o comando cURL, o cabeçalho Cookie, Header String ou JSON do Cookie-Editor.',
+      };
     }
 
     const parsed = parseMlSessionInput(rawInput, tag);
     if (!parsed) {
-      res.status(400).json({
+      return {
+        ok: false,
+        httpStatus: 400,
         error:
           'Não encontramos cookies válidos no texto colado. Aceitamos: "Copiar como cURL" de qualquer requisição em mercadolivre.com.br, "Cookie: ...", Header String puro ou JSON exportado pelo Cookie-Editor.',
-      });
-      return;
+      };
+    }
+
+    if (params.userAgentOverride) {
+      const cleanUa = params.userAgentOverride.replace(/[\r\n]+/g, ' ').trim().slice(0, 512);
+      if (cleanUa) {
+        parsed.userAgent = cleanUa;
+      }
     }
 
     saveMlSession(parsed);
     await saveMlSessionToRedisNow();
 
-    if (!verifyNow) {
-      res.json({
-        status: getMlSessionStatus(),
+    if (!params.verifyNow) {
+      return {
+        ok: true,
         verified: false,
+        status: getMlSessionStatus(),
         testShortUrl: null,
         convertedDealsCount: 0,
-      });
-      return;
+        totalMlDealsChecked: 0,
+        message: 'Sessão salva sem validação imediata.',
+      };
     }
 
     const liveMlDealUrl = getState().announcedDeals.find(
@@ -1595,17 +1609,152 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
       await saveMlSessionToRedisNow();
     }
 
-    res.json({
-      status: getMlSessionStatus(),
+    const message = testResult.ok
+      ? syncSummary.convertedCount > 0
+        ? `Conta conectada e validada (${testResult.shortUrl})! ${syncSummary.convertedCount} oferta(s) do Mercado Livre no site já foram atualizadas para links oficiais meli.la.`
+        : `Conta conectada e validada (${testResult.shortUrl})! Todas as ofertas do Mercado Livre já estão usando links oficiais meli.la.`
+      : testResult.error || 'Sessão salva, mas o teste de geração falhou.';
+
+    return {
+      ok: true,
       verified: testResult.ok,
+      status: getMlSessionStatus(),
       testShortUrl: testResult.shortUrl,
       convertedDealsCount: syncSummary.convertedCount,
       totalMlDealsChecked: syncSummary.totalChecked,
-      message: testResult.ok
-        ? syncSummary.convertedCount > 0
-          ? `Conta conectada e validada (${testResult.shortUrl})! ${syncSummary.convertedCount} oferta(s) do Mercado Livre no site já foram atualizadas para links oficiais meli.la.`
-          : `Conta conectada e validada (${testResult.shortUrl})! Todas as ofertas do Mercado Livre já estão usando links oficiais meli.la.`
-        : testResult.error || 'Sessão salva, mas o teste de geração falhou.',
+      message,
+      error: testResult.ok ? undefined : message,
+    };
+  }
+
+  function applyChromeExtensionSyncCors(req: express.Request, res: express.Response): void {
+    const rawOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (rawOrigin && /^chrome-extension:\/\/[a-zA-Z0-9._-]+$/.test(rawOrigin)) {
+      res.setHeader('Access-Control-Allow-Origin', rawOrigin);
+      res.setHeader('Vary', 'Origin');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-sync-token');
+    res.setHeader('Access-Control-Max-Age', '600');
+  }
+
+  function verifyMlExtensionSyncToken(req: express.Request): boolean {
+    let expected = String(process.env.ML_SYNC_TOKEN || '').trim();
+    while (
+      expected.length >= 2 &&
+      ((expected.startsWith('"') && expected.endsWith('"')) ||
+        (expected.startsWith("'") && expected.endsWith("'")) ||
+        (expected.startsWith('`') && expected.endsWith('`')))
+    ) {
+      expected = expected.slice(1, -1).trim();
+    }
+    if (!expected) return false;
+
+    const rawHeader = req.headers['x-sync-token'];
+    const provided = (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader || '').trim();
+    if (!provided) return false;
+
+    const expectedDigest = crypto.createHash('sha256').update(expected, 'utf8').digest();
+    const providedDigest = crypto.createHash('sha256').update(provided, 'utf8').digest();
+    return crypto.timingSafeEqual(expectedDigest, providedDigest);
+  }
+
+  app.options('/api/ml/sync-extension', (req, res) => {
+    applyChromeExtensionSyncCors(req, res);
+    res.status(204).end();
+  });
+
+  app.post('/api/ml/sync-extension', async (req, res) => {
+    applyChromeExtensionSyncCors(req, res);
+
+    if (!verifyMlExtensionSyncToken(req)) {
+      res.status(401).json({ok: false, error: 'Token inválido'});
+      return;
+    }
+
+    try {
+      const cookieHeader =
+        typeof req.body?.cookieHeader === 'string' ? req.body.cookieHeader : '';
+      const userAgent =
+        typeof req.body?.userAgent === 'string' ? req.body.userAgent : undefined;
+
+      if (!cookieHeader.trim()) {
+        res.status(400).json({ok: false, error: 'Campo cookieHeader não informado.'});
+        return;
+      }
+
+      await ensureMlHydratedFromRedis();
+      const existingTag = getMlSessionStatus().tag || 'mh20241004134402';
+
+      const result = await connectAndVerifyMlSession({
+        rawInput: cookieHeader,
+        tag: existingTag,
+        userAgentOverride: userAgent,
+        verifyNow: true,
+      });
+
+      if (!result.ok) {
+        res.status(result.httpStatus).json({ok: false, error: result.error});
+        return;
+      }
+
+      if (!result.verified) {
+        res.status(422).json({
+          ok: false,
+          error: result.error || 'Sessão salva, mas o Mercado Livre recusou o teste automático.',
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        message: 'Sessão sincronizada e conectada!',
+        testShortUrl: result.testShortUrl,
+        convertedDealsCount: result.convertedDealsCount,
+        status: result.status,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error:
+          err instanceof Error
+            ? `Erro interno ao sincronizar sessão: ${err.message}`
+            : 'Erro interno ao sincronizar sessão do Mercado Livre.',
+      });
+    }
+  });
+
+  app.get('/api/admin/mercadolivre-session', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    await ensureMlHydratedFromRedis();
+    res.json(getMlSessionStatus());
+  });
+
+  app.post('/api/admin/mercadolivre-session', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(403).json({error: 'Acesso restrito ao administrador.'});
+      return;
+    }
+    const rawInput = typeof req.body?.rawInput === 'string' ? req.body.rawInput : '';
+    const tag = typeof req.body?.tag === 'string' ? req.body.tag.trim() : 'mh20241004134402';
+    const verifyNow = req.body?.verifyNow !== false;
+
+    const result = await connectAndVerifyMlSession({rawInput, tag, verifyNow});
+    if (!result.ok) {
+      res.status(result.httpStatus).json({error: result.error});
+      return;
+    }
+
+    res.json({
+      status: result.status,
+      verified: result.verified,
+      testShortUrl: result.testShortUrl,
+      convertedDealsCount: result.convertedDealsCount,
+      totalMlDealsChecked: result.totalMlDealsChecked,
+      message: result.message,
     });
   });
 
