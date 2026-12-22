@@ -354,11 +354,19 @@ export async function fetchLiveShopeeDeals(opts: {
   fallbackCategory: string;
   store: StoreConfig;
   limit?: number;
+  page?: number;
+  sortType?: number;
+  listType?: number;
   nowIso: string;
   expiresIso: string;
 }): Promise<AnnouncedDeal[]> {
   const {query, fallbackCategory, store, nowIso, expiresIso} = opts;
-  const limit = Math.max(5, Math.min(50, opts.limit ?? 20));
+  const limit = Math.max(5, Math.min(50, opts.limit ?? 24));
+  const page = Math.max(1, Math.min(10, Math.floor(opts.page ?? 1)));
+  const sortType = [1, 2, 3, 4, 5].includes(Number(opts.sortType))
+    ? Number(opts.sortType)
+    : SHOPEE_SORT_TYPE;
+  const listType = [0, 1, 2].includes(Number(opts.listType)) ? Number(opts.listType) : 0;
   const cleanQuery = String(query || '').trim();
 
   const creds = resolveShopeeCredentials();
@@ -377,16 +385,22 @@ export async function fetchLiveShopeeDeals(opts: {
 
   try {
     let nodes: ShopeeProductOfferNode[] = [];
-    let modeLabel = 'destaque';
+    let modeLabel = `destaque:lt${listType}:p${page}:s${sortType}`;
 
     if (cleanQuery) {
-      modeLabel = `'${cleanQuery}'`;
+      modeLabel = `'${cleanQuery}':p${page}:s${sortType}`;
       const keywordLiteral = JSON.stringify(cleanQuery);
-      const gql = `{productOfferV2(keyword:${keywordLiteral},sortType:${SHOPEE_SORT_TYPE},page:1,limit:${limit}){nodes{${SHOPEE_PRODUCT_FIELDS}}}}`;
-      nodes = await queryShopeeNodesCached(`kw:${cleanQuery.toLowerCase()}:${limit}`, gql);
+      const gql = `{productOfferV2(keyword:${keywordLiteral},sortType:${sortType},page:${page},limit:${limit}){nodes{${SHOPEE_PRODUCT_FIELDS}}}}`;
+      nodes = await queryShopeeNodesCached(
+        `kw:${cleanQuery.toLowerCase()}:p${page}:s${sortType}:${limit}`,
+        gql,
+      );
     } else {
-      const gql = `{productOfferV2(listType:0,sortType:${SHOPEE_SORT_TYPE},page:1,limit:${limit}){nodes{${SHOPEE_PRODUCT_FIELDS}}}}`;
-      nodes = await queryShopeeNodesCached(`featured:${limit}`, gql);
+      const gql = `{productOfferV2(listType:${listType},sortType:${sortType},page:${page},limit:${limit}){nodes{${SHOPEE_PRODUCT_FIELDS}}}}`;
+      nodes = await queryShopeeNodesCached(
+        `featured:lt${listType}:p${page}:s${sortType}:${limit}`,
+        gql,
+      );
     }
 
     const seenIds = new Set<string>();

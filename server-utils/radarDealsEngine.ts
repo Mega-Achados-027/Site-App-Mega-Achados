@@ -4,6 +4,7 @@ import type {
   AppStateSnapshot,
   CouponSyncMeta,
   CrossStoreProductOffer,
+  DealScanCycleReport,
   GroupForwardEntry,
   LiveProductStoreSearchResult,
   MonitoredProduct,
@@ -12,6 +13,7 @@ import type {
   StoreCoupon,
   StoreOffer,
   StoreProductCoupon,
+  StoreScanDiagnostic,
 } from '../src/types.ts';
 import {
   buildSafeStoreInstallments,
@@ -77,11 +79,14 @@ import {
   fetchLiveAmazonSearchOffer,
   fetchLiveKabumDeals,
   fetchLiveKabumSearchOffer,
+  fetchLiveMercadoLivreDirectDeals,
   fetchLiveMercadoLivreSearchOffer,
   fetchLiveMonsterEnergyDealsForAmazonAndShopee,
   fetchLivePechinchouMercadoLivreDeals,
+  fetchLivePechinchouStoreDeals,
   fetchLivePromobitCouponsForStore,
   fetchPromobitPageCouponOffers,
+  fetchPromobitStoreOffers,
   fetchPromobitUrlValidation,
   isExactProductSpecMatch,
   isUnwantedAccessoryTitle,
@@ -93,6 +98,11 @@ import {
   type PechinchouPromoEntry,
   type StoreLivePriceCandidate,
 } from './storeScrapers.ts';
+import {
+  loadRadarRotationStateFromRedis,
+  saveRadarRotationStateToRedis,
+  type StoreRotationPointer,
+} from './redisConfigStore.ts';
 import {
   containsBlockedShopeeSearchUrl,
   isDirectShopeeProductUrl,
@@ -138,8 +148,12 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
   // Tracks coupons that failed live re-verification or were confirmed exhausted
   const deadCouponKeys = new Set<string>();
 
-  const RADAR_CYCLE_TIMEOUT_MS = 120_000;
-  const RADAR_LOCK_STUCK_MS = 135_000;
+  const RADAR_CYCLE_TIMEOUT_MS = 165_000;
+  const RADAR_LOCK_STUCK_MS = 3 * 60 * 1000; // 3 minutos — libera lock automaticamente se travar
+  const PER_STORE_TIMEOUT_MS = 25_000; // 25 segundos máximo por loja
+  const TARGET_NEW_DEALS_PER_STORE = 5; // Meta mínima de 4-6 ofertas novas por loja em cada ciclo
+  const MAX_NEW_DEALS_PER_STORE = 6;
+  const MAX_ANNOUNCED_DEALS_KEEP = 80;
 
   let isVerifyingActiveDeals = false;
   let isVerifyingActiveDealsStartedAtMs = 0;
@@ -154,6 +168,37 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
   let isReverifyingDealCouponsStartedAtMs = 0;
   let isScanningPrice = false;
   let isScanningPriceStartedAtMs = 0;
+
+  let rotationHydratedFromRedis = false;
+  const storeRotationPointers: Record<string, StoreRotationPointer> = {};
+
+  async function ensureRotationPointersHydrated(): Promise<void> {
+    if (rotationHydratedFromRedis) return;
+    rotationHydratedFromRedis = true;
+    try {
+      const persisted = await loadRadarRotationStateFromRedis();
+      if (persisted?.stores) {
+        for (const [storeId, ptr] of Object.entries(persisted.stores)) {
+          storeRotationPointers[storeId] = ptr;
+        }
+      }
+    } catch {
+      // Fall back to in-memory pointers seamlessly
+    }
+  }
+
+  function getOrInitStorePointer(storeId: string, storeIndex: number): StoreRotationPointer {
+    if (!storeRotationPointers[storeId]) {
+      storeRotationPointers[storeId] = {
+        termIndex: (storeIndex * 5) % LIVE_DEAL_TOPICS.length,
+        page: 1,
+        sortIndex: storeIndex % 4,
+        routeIndex: (storeIndex * 3) % Math.max(1, PROMOBIT_COUPON_ROUTES.length),
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    return storeRotationPointers[storeId];
+  }
 
   async function runRadarCycleWithTimeout<T>(
     label: string,
@@ -954,6 +999,17 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
       return {deals: state.announcedDeals, announcedNow, checkedCount: prod ? 1 : 0};
     }
 
+    // For general manual discovery (no specific query or category), run the full parallel multi-store engine
+    if (!qRaw && (!cat || cat === 'all')) {
+      const cycleResult = await publishScheduledDealBatch({trigger: 'manual', force: true});
+      const latestState = getState();
+      return {
+        deals: latestState.announcedDeals,
+        announcedNow: cycleResult.announcedNow,
+        checkedCount: cycleResult.report?.totalRaw ?? cycleResult.announcedNow,
+      };
+    }
+
     const isGeneralDiscoveryCycle = !qRaw;
     const amazonStore = activeStores.find((s) => s.domain.toLowerCase().includes('amazon.'));
     const kabumStore = activeStores.find((s) => s.domain.toLowerCase().includes('kabum.'));
@@ -1286,7 +1342,10 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
     const keptExisting = state.announcedDeals.filter((d) => !seenFinal.has(d.productId));
     state.announcedDeals =
       filteredCombinedFresh.length > 0
-        ? dedupeAnnouncedDealsById([...filteredCombinedFresh, ...keptExisting]).slice(0, 30)
+        ? dedupeAnnouncedDealsById([...filteredCombinedFresh, ...keptExisting]).slice(
+            0,
+            MAX_ANNOUNCED_DEALS_KEEP,
+          )
         : dedupeAnnouncedDealsById(state.announcedDeals);
     if (state.announcedDeals.length > 0) {
       const syncedRadar = syncDealsIntoRadarProducts(
@@ -1296,7 +1355,7 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
       );
       state.products = syncedRadar.products;
     }
-    state.dealFeedMeta = buildDealFeedMeta(Date.now(), false);
+    state.dealFeedMeta = buildDealFeedMeta(Date.now(), false, state.dealFeedMeta);
     saveState(state);
     broadcast('announcedDeals:synced', state.announcedDeals);
     broadcast('products:synced', state.products);
@@ -1313,291 +1372,717 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
     };
   }
 
-  async function publishScheduledDealBatch(): Promise<void> {
+  const KABUM_SORT_ROTATION: Array<'biggest_discount' | 'most_searched' | 'newest' | 'price_asc'> = [
+    'biggest_discount',
+    'most_searched',
+    'newest',
+    'price_asc',
+  ];
+  const AMAZON_SORT_ROTATION = [
+    'popularity-rank',
+    'review-rank',
+    'date-desc-rank',
+    'price-asc-rank',
+  ];
+  const SHOPEE_SORT_ROTATION = [2, 5, 1, 4]; // 2=mais vendidos, 5=maior comissão, 1=relevância, 4=menor preço
+  const SHOPEE_LIST_TYPE_ROTATION = [0, 1, 2];
+
+  function classifyStoreKind(
+    store: StoreConfig,
+  ): 'mercadolivre' | 'amazon' | 'shopee' | 'kabum' | 'magalu' | 'custom' {
+    const id = store.id.toLowerCase();
+    const dom = store.domain.toLowerCase();
+    if (id === 'mercadolivre' || dom.includes('mercadolivre') || dom.includes('mercadolibre')) {
+      return 'mercadolivre';
+    }
+    if (id === 'amazon' || dom.includes('amazon.')) return 'amazon';
+    if (id === 'shopee' || dom.includes('shopee.')) return 'shopee';
+    if (id === 'kabum' || dom.includes('kabum.')) return 'kabum';
+    if (id === 'magalu' || dom.includes('magazineluiza') || dom.includes('magalu.')) {
+      return 'magalu';
+    }
+    return 'custom';
+  }
+
+  async function discoverDealsForSingleStore(opts: {
+    store: StoreConfig;
+    storeIndex: number;
+    existingDeals: AnnouncedDeal[];
+    liveCoupons: StoreCoupon[];
+    nowIso: string;
+    expiresIso: string;
+    hardTimeoutMs: number;
+  }): Promise<{savedDeals: AnnouncedDeal[]; diagnostic: StoreScanDiagnostic}> {
+    const {
+      store,
+      storeIndex,
+      existingDeals,
+      liveCoupons,
+      nowIso,
+      expiresIso,
+      hardTimeoutMs,
+    } = opts;
+    const storeStartMs = Date.now();
+    const softDeadlineMs = storeStartMs + Math.max(8_000, hardTimeoutMs - 2_000);
+    const kind = classifyStoreKind(store);
+    const ptr = getOrInitStorePointer(store.id, storeIndex);
+
+    const savedDeals: AnnouncedDeal[] = [];
+    const seenProductIds = new Set<string>();
+    const seenRedisKeys = new Set<string>();
+    const existingStoreProductIds = new Set(
+      existingDeals.filter((d) => d.storeId === store.id).map((d) => d.productId),
+    );
+    const sourcesUsed = new Set<string>();
+    const errorsEncountered: string[] = [];
+
+    let encontradasBrutas = 0;
+    let descartadasPorDuplicidade = 0;
+    let descartadasPorFiltro = 0;
+    let pagesTried = 0;
+
+    const processRawCandidates = async (rawList: AnnouncedDeal[]): Promise<number> => {
+      encontradasBrutas += rawList.length;
+      if (rawList.length === 0) return 0;
+
+      const sanityValid: AnnouncedDeal[] = [];
+      for (const item of rawList) {
+        if (
+          !item ||
+          !item.productName?.trim() ||
+          !Number.isFinite(item.announcedPrice) ||
+          item.announcedPrice <= 0 ||
+          !item.rawUrl ||
+          isFakeProductUrl(item.rawUrl)
+        ) {
+          descartadasPorFiltro++;
+          continue;
+        }
+        if (
+          kind === 'shopee' &&
+          (containsBlockedShopeeSearchUrl(item.rawUrl) ||
+            containsBlockedShopeeSearchUrl(item.affiliateUrl))
+        ) {
+          descartadasPorFiltro++;
+          continue;
+        }
+        const redisKey = getDealCanonicalRedisKey(item);
+        if (seenProductIds.has(item.productId) || (redisKey && seenRedisKeys.has(redisKey))) {
+          descartadasPorDuplicidade++;
+          continue;
+        }
+        seenProductIds.add(item.productId);
+        if (redisKey) seenRedisKeys.add(redisKey);
+        sanityValid.push(item);
+      }
+
+      if (sanityValid.length === 0) return 0;
+
+      const unposted = await filterDealsNotPostedInRedis(sanityValid);
+      const redisDupCount = sanityValid.length - unposted.length;
+      if (redisDupCount > 0) {
+        descartadasPorDuplicidade += redisDupCount;
+      }
+      if (unposted.length === 0) return 0;
+
+      const needed = Math.max(0, MAX_NEW_DEALS_PER_STORE - savedDeals.length);
+      if (needed === 0) return 0;
+
+      const verifyPool = unposted.slice(0, needed + 3);
+      const verified = await ensureDirectProductUrlsForDeals(verifyPool, [store], needed);
+      const failedVerifyCount = Math.max(0, Math.min(verifyPool.length, needed) - verified.length);
+      if (verified.length === 0 && verifyPool.length > 0) {
+        descartadasPorFiltro += verifyPool.length;
+      } else if (failedVerifyCount > 0 && verified.length < verifyPool.length) {
+        descartadasPorFiltro += Math.min(verifyPool.length - verified.length, failedVerifyCount);
+      }
+
+      let addedNow = 0;
+      for (const v of verified) {
+        if (savedDeals.length >= MAX_NEW_DEALS_PER_STORE) break;
+        const enriched = attachEligibleLiveCouponToDeal(v, liveCoupons);
+        savedDeals.push(enriched);
+        addedNow++;
+      }
+      return addedNow;
+    };
+
+    const runStoreWorker = async (): Promise<void> => {
+      const maxAttempts = 4;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (savedDeals.length >= TARGET_NEW_DEALS_PER_STORE) break;
+        if (Date.now() >= softDeadlineMs) break;
+
+        pagesTried++;
+        const topic = LIVE_DEAL_TOPICS[ptr.termIndex % LIVE_DEAL_TOPICS.length];
+        const currentPage = ((ptr.page - 1) % 3) + 1;
+        let attemptRaw: AnnouncedDeal[] = [];
+
+        try {
+          if (kind === 'kabum') {
+            const sort = KABUM_SORT_ROTATION[ptr.sortIndex % KABUM_SORT_ROTATION.length];
+            const useQuery = attempt % 2 === 1;
+            const kabumPage = ((ptr.termIndex * 2 + currentPage + attempt) % 24) + 1;
+            sourcesUsed.add(useQuery ? `KaBuM Busca (${sort})` : `KaBuM Ofertas (${sort})`);
+            const primary = await fetchLiveKabumDeals({
+              query: useQuery ? topic.query : undefined,
+              pageNumber: kabumPage,
+              sort,
+              pageSize: 28,
+              store,
+              nowIso,
+              expiresIso,
+            });
+            attemptRaw.push(...primary);
+
+            if (attemptRaw.length < 4 && Date.now() < softDeadlineMs) {
+              sourcesUsed.add('Promobit KaBuM');
+              const [pbFallback, pchFallback] = await Promise.allSettled([
+                fetchPromobitStoreOffers({
+                  store,
+                  page: currentPage,
+                  routeVariant: attempt % 2 === 0 ? 'promocoes' : 'cupons',
+                  nowIso,
+                  expiresIso,
+                  deadCouponKeys,
+                }),
+                fetchLivePechinchouStoreDeals({
+                  store,
+                  query: attempt > 0 ? topic.query : undefined,
+                  page: currentPage,
+                  fallbackCategory: topic.category,
+                  nowIso,
+                  expiresIso,
+                  deadCouponKeys,
+                }),
+              ]);
+              if (pbFallback.status === 'fulfilled') attemptRaw.push(...pbFallback.value);
+              if (pchFallback.status === 'fulfilled') attemptRaw.push(...pchFallback.value);
+            }
+          } else if (kind === 'amazon') {
+            const sort = AMAZON_SORT_ROTATION[ptr.sortIndex % AMAZON_SORT_ROTATION.length];
+            sourcesUsed.add(`Amazon Busca (${topic.query}, p${currentPage})`);
+            const skipIds = new Set<string>([...existingStoreProductIds, ...seenProductIds]);
+            const primary = await fetchLiveAmazonDeals({
+              query: topic.query,
+              fallbackCategory: topic.category,
+              store,
+              page: currentPage,
+              sort,
+              verifyLimit: 8,
+              skipProductIds: skipIds,
+              nowIso,
+              expiresIso,
+            });
+            attemptRaw.push(...primary);
+
+            if (attemptRaw.length < 3 && Date.now() < softDeadlineMs) {
+              sourcesUsed.add('Pechinchou/Promobit Amazon');
+              const [pchRes, pbRes] = await Promise.allSettled([
+                fetchLivePechinchouStoreDeals({
+                  store,
+                  query: attempt % 2 === 1 ? topic.query : undefined,
+                  page: currentPage,
+                  fallbackCategory: topic.category,
+                  nowIso,
+                  expiresIso,
+                  deadCouponKeys,
+                }),
+                fetchPromobitStoreOffers({
+                  store,
+                  page: currentPage,
+                  routeVariant: attempt % 2 === 0 ? 'promocoes' : 'cupons',
+                  nowIso,
+                  expiresIso,
+                  deadCouponKeys,
+                }),
+              ]);
+              if (pchRes.status === 'fulfilled') attemptRaw.push(...pchRes.value);
+              if (pbRes.status === 'fulfilled') attemptRaw.push(...pbRes.value);
+            }
+          } else if (kind === 'shopee') {
+            const sortType = SHOPEE_SORT_ROTATION[ptr.sortIndex % SHOPEE_SORT_ROTATION.length];
+            const listType =
+              SHOPEE_LIST_TYPE_ROTATION[(ptr.routeIndex + attempt) % SHOPEE_LIST_TYPE_ROTATION.length];
+            const useKeyword = attempt % 2 === 1;
+            sourcesUsed.add(
+              useKeyword
+                ? `Shopee OpenAPI (${topic.query}, p${currentPage})`
+                : `Shopee OpenAPI (Lista ${listType}, p${currentPage})`,
+            );
+            const primary = await fetchLiveShopeeDeals({
+              query: useKeyword ? topic.query : undefined,
+              fallbackCategory: topic.category,
+              store,
+              limit: 28,
+              page: currentPage,
+              sortType,
+              listType,
+              nowIso,
+              expiresIso,
+            });
+            attemptRaw.push(...primary);
+
+            if (attemptRaw.length < 4 && Date.now() < softDeadlineMs) {
+              sourcesUsed.add('Promobit/Pechinchou Shopee');
+              const [pbRes, pchRes] = await Promise.allSettled([
+                fetchPromobitStoreOffers({
+                  store,
+                  page: currentPage,
+                  routeVariant: attempt % 2 === 0 ? 'promocoes' : 'cupons',
+                  nowIso,
+                  expiresIso,
+                  deadCouponKeys,
+                }),
+                fetchLivePechinchouStoreDeals({
+                  store,
+                  query: attempt > 0 ? topic.query : undefined,
+                  page: currentPage,
+                  fallbackCategory: topic.category,
+                  nowIso,
+                  expiresIso,
+                  deadCouponKeys,
+                }),
+              ]);
+              if (pbRes.status === 'fulfilled') attemptRaw.push(...pbRes.value);
+              if (pchRes.status === 'fulfilled') attemptRaw.push(...pchRes.value);
+            }
+          } else if (kind === 'mercadolivre') {
+            if (attempt === 0) {
+              sourcesUsed.add(`ML Ofertas/Pechinchou (p${currentPage})`);
+              const [pchRes, directRes] = await Promise.allSettled([
+                fetchLivePechinchouMercadoLivreDeals({
+                  store,
+                  page: currentPage,
+                  fallbackCategory: topic.category,
+                  nowIso,
+                  expiresIso,
+                  deadCouponKeys,
+                }),
+                fetchLiveMercadoLivreDirectDeals({
+                  store,
+                  query: topic.query,
+                  page: currentPage,
+                  fallbackCategory: topic.category,
+                  nowIso,
+                  expiresIso,
+                }),
+              ]);
+              if (pchRes.status === 'fulfilled') attemptRaw.push(...pchRes.value);
+              if (directRes.status === 'fulfilled') attemptRaw.push(...directRes.value);
+            } else if (attempt === 1) {
+              sourcesUsed.add(`Promobit ML (p${currentPage})`);
+              const [pbPromo, pbCpn] = await Promise.allSettled([
+                fetchPromobitStoreOffers({
+                  store,
+                  page: currentPage,
+                  routeVariant: 'promocoes',
+                  nowIso,
+                  expiresIso,
+                  deadCouponKeys,
+                }),
+                fetchPromobitStoreOffers({
+                  store,
+                  page: currentPage,
+                  routeVariant: 'cupons',
+                  nowIso,
+                  expiresIso,
+                  deadCouponKeys,
+                }),
+              ]);
+              if (pbPromo.status === 'fulfilled') attemptRaw.push(...pbPromo.value);
+              if (pbCpn.status === 'fulfilled') attemptRaw.push(...pbCpn.value);
+            } else {
+              sourcesUsed.add(`ML Busca Rotativa (${topic.query}, p${currentPage})`);
+              const [directRes, pchQueryRes] = await Promise.allSettled([
+                fetchLiveMercadoLivreDirectDeals({
+                  store,
+                  query: topic.query,
+                  page: currentPage + 1,
+                  fallbackCategory: topic.category,
+                  nowIso,
+                  expiresIso,
+                }),
+                fetchLivePechinchouStoreDeals({
+                  store,
+                  query: topic.query,
+                  page: currentPage,
+                  fallbackCategory: topic.category,
+                  nowIso,
+                  expiresIso,
+                  deadCouponKeys,
+                }),
+              ]);
+              if (directRes.status === 'fulfilled') attemptRaw.push(...directRes.value);
+              if (pchQueryRes.status === 'fulfilled') attemptRaw.push(...pchQueryRes.value);
+            }
+          } else if (kind === 'magalu') {
+            sourcesUsed.add(
+              attempt === 0
+                ? `Magalu Ofertas/HTTP (p${currentPage})`
+                : `Magalu Busca + Promobit/Pechinchou (p${currentPage})`,
+            );
+            const magaluTasks: Array<Promise<AnnouncedDeal[]>> = [
+              fetchLiveMagaluDeals({
+                terms: attempt === 0 ? ['__ofertasdodia__', topic.query] : [topic.query],
+                page: currentPage,
+                fallbackCategory: topic.category,
+                store,
+                nowIso,
+                expiresIso,
+              }),
+              fetchPromobitStoreOffers({
+                store,
+                page: currentPage,
+                routeVariant: attempt % 2 === 0 ? 'promocoes' : 'cupons',
+                nowIso,
+                expiresIso,
+                deadCouponKeys,
+              }),
+              fetchLivePechinchouStoreDeals({
+                store,
+                query: attempt > 0 ? topic.query : undefined,
+                page: currentPage,
+                fallbackCategory: topic.category,
+                nowIso,
+                expiresIso,
+                deadCouponKeys,
+              }),
+            ];
+            const settled = await Promise.allSettled(magaluTasks);
+            for (const s of settled) {
+              if (s.status === 'fulfilled') attemptRaw.push(...s.value);
+            }
+          } else {
+            sourcesUsed.add(`Promobit/Pechinchou ${store.name} (p${currentPage})`);
+            const [pbRes, pchRes] = await Promise.allSettled([
+              fetchPromobitStoreOffers({
+                store,
+                page: currentPage,
+                routeVariant: attempt % 2 === 0 ? 'promocoes' : 'cupons',
+                nowIso,
+                expiresIso,
+                deadCouponKeys,
+              }),
+              fetchLivePechinchouStoreDeals({
+                store,
+                query: attempt > 0 ? topic.query : undefined,
+                page: currentPage,
+                fallbackCategory: topic.category,
+                nowIso,
+                expiresIso,
+                deadCouponKeys,
+              }),
+            ]);
+            if (pbRes.status === 'fulfilled') attemptRaw.push(...pbRes.value);
+            if (pchRes.status === 'fulfilled') attemptRaw.push(...pchRes.value);
+          }
+
+          // Extra category route fallback on Promobit if store yielded very few raw deals
+          if (attemptRaw.length < 3 && Date.now() < softDeadlineMs) {
+            const route =
+              PROMOBIT_COUPON_ROUTES[(ptr.routeIndex + attempt) % PROMOBIT_COUPON_ROUTES.length];
+            if (route) {
+              sourcesUsed.add(`Promobit Categoria (${route.category})`);
+              const catDeals = await fetchPromobitPageCouponOffers({
+                routePath: route.path,
+                fallbackCategory: route.category,
+                activeStores: [store],
+                nowIso,
+                expiresIso,
+                deadCouponKeys,
+              });
+              attemptRaw.push(...catDeals.filter((d) => d.storeId === store.id));
+            }
+          }
+        } catch (err) {
+          errorsEncountered.push(err instanceof Error ? err.message : String(err));
+        }
+
+        const addedThisAttempt = await processRawCandidates(attemptRaw);
+
+        // Smart rotation advancement: move page 1 -> 2 -> 3 and advance term/sort/route when duplicates dominate
+        const nextPage = (ptr.page % 3) + 1;
+        ptr.page = nextPage;
+        if (nextPage === 1 || addedThisAttempt < 2) {
+          ptr.termIndex = (ptr.termIndex + 1) % LIVE_DEAL_TOPICS.length;
+          ptr.sortIndex = (ptr.sortIndex + 1) % 4;
+          ptr.routeIndex = (ptr.routeIndex + 1) % Math.max(1, PROMOBIT_COUPON_ROUTES.length);
+        }
+        ptr.updatedAt = new Date().toISOString();
+      }
+    };
+
+    let timedOut = false;
+    let storeTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        runStoreWorker(),
+        new Promise<void>((resolve) => {
+          storeTimer = setTimeout(() => {
+            timedOut = true;
+            resolve();
+          }, hardTimeoutMs);
+          if (typeof (storeTimer as {unref?: () => void}).unref === 'function') {
+            (storeTimer as {unref: () => void}).unref();
+          }
+        }),
+      ]);
+    } catch (err) {
+      errorsEncountered.push(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (storeTimer) clearTimeout(storeTimer);
+    }
+
+    const erro = timedOut
+      ? savedDeals.length > 0
+        ? `Timeout de ${Math.round(hardTimeoutMs / 1000)}s (${savedDeals.length} parcial(is) salva(s))`
+        : `Timeout de ${Math.round(hardTimeoutMs / 1000)}s atingido`
+      : errorsEncountered.length > 0 && savedDeals.length === 0
+        ? errorsEncountered[0].slice(0, 140)
+        : null;
+
+    return {
+      savedDeals,
+      diagnostic: {
+        storeId: store.id,
+        storeName: store.name,
+        encontradas_brutas: encontradasBrutas,
+        descartadas_por_duplicidade: descartadasPorDuplicidade,
+        descartadas_por_filtro: descartadasPorFiltro,
+        novas_salvas: savedDeals.length,
+        erro,
+        durationMs: Date.now() - storeStartMs,
+        pagesTried,
+        sourceLabel: Array.from(sourcesUsed).slice(0, 3).join(' · ') || store.name,
+        timedOut,
+      },
+    };
+  }
+
+  async function publishScheduledDealBatch(options?: {
+    trigger?: 'scheduler' | 'cron' | 'manual';
+    force?: boolean;
+  }): Promise<{
+    ok: boolean;
+    skipped?: boolean;
+    reason?: string;
+    announcedNow: number;
+    report?: DealScanCycleReport;
+  }> {
+    const trigger = options?.trigger || 'scheduler';
     if (isPublishingScheduledDeals) {
-      if (
-        isPublishingScheduledDealsStartedAtMs > 0 &&
-        Date.now() - isPublishingScheduledDealsStartedAtMs > RADAR_LOCK_STUCK_MS
-      ) {
-        console.warn('[Deal Publisher] Lock antigo detectado (>2min); liberando novo ciclo.');
+      const lockAgeMs =
+        isPublishingScheduledDealsStartedAtMs > 0
+          ? Date.now() - isPublishingScheduledDealsStartedAtMs
+          : 0;
+      if (isPublishingScheduledDealsStartedAtMs > 0 && lockAgeMs > RADAR_LOCK_STUCK_MS) {
+        console.warn(
+          `[Deal Publisher] Lock antigo detectado (${Math.round(lockAgeMs / 1000)}s > 180s); expirando lock automaticamente para liberar novo ciclo (${trigger}).`,
+        );
         isPublishingScheduledDeals = false;
         isPublishingScheduledDealsStartedAtMs = 0;
       } else {
-        return;
+        return {
+          ok: true,
+          skipped: true,
+          reason: `Ciclo já em andamento há ${Math.round(lockAgeMs / 1000)}s`,
+          announcedNow: 0,
+        };
       }
     }
+
     const startMs = Date.now();
+    const startedAtIso = new Date(startMs).toISOString();
     isPublishingScheduledDeals = true;
     isPublishingScheduledDealsStartedAtMs = startMs;
 
     const state = getState();
+    const prevMeta = state.dealFeedMeta || buildDealFeedMeta(startMs);
     state.dealFeedMeta = {
-      ...(state.dealFeedMeta || buildDealFeedMeta(startMs)),
+      ...prevMeta,
       isPublishing: true,
+      scanStartedAt: startedAtIso,
       publishIntervalMinutes: 5,
     };
     broadcast('dealFeedMeta:synced', state.dealFeedMeta);
 
+    let cycleReport: DealScanCycleReport | undefined;
+    let announcedNow = 0;
+
     try {
-      await runRadarCycleWithTimeout('publishScheduledDealBatch', async () => {
+      await runRadarCycleWithTimeout(`publishScheduledDealBatch:${trigger}`, async () => {
+        await ensureRotationPointersHydrated();
         pruneExpiredAndInvalidDeals(false);
         const activeStores = state.stores.filter((s) => s.active);
-        if (activeStores.length === 0) return;
-
-      const nowMs = Date.now();
-      const nowIso = new Date(nowMs).toISOString();
-      const expiresIso = new Date(nowMs + DEAL_TTL_MS).toISOString();
-
-      const amazonStore = activeStores.find((s) => s.domain.toLowerCase().includes('amazon.'));
-      const kabumStore = activeStores.find((s) => s.domain.toLowerCase().includes('kabum.'));
-      const shopeeStore = activeStores.find(
-        (s) => s.id === 'shopee' || s.domain.toLowerCase().includes('shopee.'),
-      );
-      const magaluStore = activeStores.find(
-        (s) =>
-          s.id === 'magalu' ||
-          s.domain.toLowerCase().includes('magazineluiza.') ||
-          s.domain.toLowerCase().includes('magalu.'),
-      );
-
-      const dropSize = state.announcedDeals.length < 6 ? 8 : 4;
-      const freshCandidates: AnnouncedDeal[] = [];
-      const seenNewIds = new Set<string>();
-      const seenNewRedisKeys = new Set<string>();
-
-      const collectNeverRepeated = (list: AnnouncedDeal[]) => {
-        for (const d of list) {
-          if (seenNewIds.has(d.productId)) continue;
-          const redisKey = getDealCanonicalRedisKey(d);
-          if (redisKey && seenNewRedisKeys.has(redisKey)) continue;
-          seenNewIds.add(d.productId);
-          if (redisKey) seenNewRedisKeys.add(redisKey);
-          freshCandidates.push(d);
-        }
-      };
-
-      const directOnlyFallback: AnnouncedDeal[] = [];
-      const mlRoute = PROMOBIT_COUPON_ROUTES.find((r) => r.path === '/cupons/loja/mercado-livre/');
-      const mlStore = activeStores.find((s) => s.id === 'mercadolivre');
-
-      for (let pass = 0; pass < 3 && freshCandidates.length < dropSize * 2; pass++) {
-        manualSearchCursor = (manualSearchCursor + 1) % LIVE_DEAL_TOPICS.length;
-        const rotatingTopic = LIVE_DEAL_TOPICS[manualSearchCursor];
-        const rotatingKabumPage = ((manualSearchCursor + pass * 9) % 36) + 1;
-        const routeOffset = (manualSearchCursor * 3 + pass * 3) % PROMOBIT_COUPON_ROUTES.length;
-        const selectedRoutes = [
-          PROMOBIT_COUPON_ROUTES[routeOffset % PROMOBIT_COUPON_ROUTES.length],
-          PROMOBIT_COUPON_ROUTES[(routeOffset + 1) % PROMOBIT_COUPON_ROUTES.length],
-          PROMOBIT_COUPON_ROUTES[(routeOffset + 2) % PROMOBIT_COUPON_ROUTES.length],
-        ];
-        if (
-          pass === 0 &&
-          mlStore &&
-          mlRoute &&
-          !selectedRoutes.some((r) => r.path === mlRoute.path)
-        ) {
-          selectedRoutes.unshift(mlRoute);
+        if (activeStores.length === 0) {
+          cycleReport = {
+            cycleId: `cycle-${startMs}`,
+            trigger,
+            startedAt: startedAtIso,
+            finishedAt: new Date().toISOString(),
+            durationMs: Date.now() - startMs,
+            activeStoresCount: 0,
+            totalRaw: 0,
+            totalDuplicate: 0,
+            totalFiltered: 0,
+            totalSaved: 0,
+            perStore: [],
+          };
+          return;
         }
 
-        const [
-          promobitBatches,
-          liveMlRaw,
-          liveAmazonRaw,
-          liveKabumRaw,
-          liveShopeeRaw,
-          liveMagaluRaw,
-          liveMonsterDeals,
-        ] = await Promise.all([
-          Promise.all(
-            selectedRoutes.map((route) =>
-              fetchPromobitPageCouponOffers({
-                routePath: route.path,
-                fallbackCategory: route.category,
-                activeStores,
-                nowIso,
-                expiresIso,
-              }),
-            ),
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const expiresIso = new Date(nowMs + DEAL_TTL_MS).toISOString();
+
+        // Execute ALL active stores in parallel with individual 25s timeout via Promise.allSettled
+        const storeSettled = await Promise.allSettled(
+          activeStores.map((store, idx) =>
+            discoverDealsForSingleStore({
+              store,
+              storeIndex: idx,
+              existingDeals: state.announcedDeals,
+              liveCoupons: state.coupons,
+              nowIso,
+              expiresIso,
+              hardTimeoutMs: PER_STORE_TIMEOUT_MS,
+            }),
           ),
-          pass === 0 && mlStore
-            ? fetchLivePechinchouMercadoLivreDeals({
-                store: mlStore,
-                fallbackCategory: rotatingTopic.category,
-                nowIso,
-                expiresIso,
-              })
-            : Promise.resolve([]),
-          amazonStore
-            ? fetchLiveAmazonDeals({
-                query: rotatingTopic.query,
-                fallbackCategory: rotatingTopic.category,
-                store: amazonStore,
-                nowIso,
-                expiresIso,
-              })
-            : Promise.resolve([]),
-          kabumStore
-            ? fetchLiveKabumDeals({
-                query: pass === 0 ? undefined : rotatingTopic.query,
-                pageNumber: rotatingKabumPage,
-                store: kabumStore,
-                nowIso,
-                expiresIso,
-              })
-            : Promise.resolve([]),
-          shopeeStore
-            ? fetchLiveShopeeDeals({
-                query: pass === 0 ? undefined : rotatingTopic.query,
-                fallbackCategory: rotatingTopic.category,
-                store: shopeeStore,
-                limit: 20,
-                nowIso,
-                expiresIso,
-              })
-            : Promise.resolve([]),
-          magaluStore && pass === 0
-            ? fetchLiveMagaluDeals({
-                query: rotatingTopic.query,
-                fallbackCategory: rotatingTopic.category,
-                store: magaluStore,
-                nowIso,
-                expiresIso,
-              })
-            : Promise.resolve([]),
-          pass === 0
-            ? fetchLiveMonsterEnergyDealsForAmazonAndShopee({
-                activeStores,
-                existingDeals: state.announcedDeals,
-                liveCoupons: state.coupons,
-                deadCouponKeys,
-                maxResults: 2,
-                nowIso,
-                expiresIso,
-              })
-            : Promise.resolve([]),
-        ]);
-
-        if (liveMonsterDeals.length > 0) {
-          collectNeverRepeated(liveMonsterDeals);
-        }
-
-        const promoFlat = [...liveMlRaw, ...promobitBatches.flat()].sort((a, b) => {
-          const aDirectMl =
-            a.storeId === 'mercadolivre' && /meli\.la/i.test(a.rawUrl)
-              ? 2
-              : a.storeId === 'mercadolivre'
-                ? 1
-                : 0;
-          const bDirectMl =
-            b.storeId === 'mercadolivre' && /meli\.la/i.test(b.rawUrl)
-              ? 2
-              : b.storeId === 'mercadolivre'
-                ? 1
-                : 0;
-          if (aDirectMl !== bDirectMl) return bDirectMl - aDirectMl;
-          return b.announcedDiscountPercent - a.announcedDiscountPercent;
-        });
-        const amazonDeals = liveAmazonRaw.map((d) =>
-          attachEligibleLiveCouponToDeal(d, state.coupons),
-        );
-        const kabumDeals = liveKabumRaw.map((d) =>
-          attachEligibleLiveCouponToDeal(d, state.coupons),
-        );
-        const shopeeDeals = liveShopeeRaw.map((d) =>
-          attachEligibleLiveCouponToDeal(d, state.coupons),
-        );
-        const magaluDeals = liveMagaluRaw.map((d) =>
-          attachEligibleLiveCouponToDeal(d, state.coupons),
         );
 
-        // Interleave Shopee, Magalu, Promobit/ML, Amazon, and KaBuM so all active stores get fair representation
-        const interleaved: AnnouncedDeal[] = [];
-        const maxLen = Math.max(
-          shopeeDeals.length,
-          magaluDeals.length,
-          promoFlat.length,
-          amazonDeals.length,
-          kabumDeals.length,
-        );
-        for (let i = 0; i < maxLen; i++) {
-          if (shopeeDeals[i]) interleaved.push(shopeeDeals[i]);
-          if (magaluDeals[i]) interleaved.push(magaluDeals[i]);
-          if (promoFlat[i]) interleaved.push(promoFlat[i]);
-          if (amazonDeals[i]) interleaved.push(amazonDeals[i]);
-          if (kabumDeals[i]) interleaved.push(kabumDeals[i]);
-        }
-        collectNeverRepeated(interleaved);
+        const perStoreDiagnostics: StoreScanDiagnostic[] = [];
+        const dealsByStore: AnnouncedDeal[][] = [];
 
-        for (const d of [
-          ...liveMonsterDeals,
-          ...shopeeDeals,
-          ...magaluDeals,
-          ...amazonDeals,
-          ...kabumDeals,
-        ]) {
-          if (!isStoreSearchUrl(d.rawUrl)) {
-            directOnlyFallback.push(d);
+        for (let i = 0; i < activeStores.length; i++) {
+          const store = activeStores[i];
+          const res = storeSettled[i];
+          if (res.status === 'fulfilled') {
+            perStoreDiagnostics.push(res.value.diagnostic);
+            dealsByStore.push(res.value.savedDeals);
+          } else {
+            const errMsg =
+              res.reason instanceof Error ? res.reason.message : String(res.reason || 'erro');
+            perStoreDiagnostics.push({
+              storeId: store.id,
+              storeName: store.name,
+              encontradas_brutas: 0,
+              descartadas_por_duplicidade: 0,
+              descartadas_por_filtro: 0,
+              novas_salvas: 0,
+              erro: errMsg.slice(0, 140),
+              durationMs: Date.now() - nowMs,
+              pagesTried: 0,
+              sourceLabel: store.name,
+            });
+            dealsByStore.push([]);
           }
         }
-      }
 
-      // Filter candidates exclusively against Upstash Redis BEFORE resolving URLs/publishing
-      const unpostedCandidates = await filterDealsNotPostedInRedis(freshCandidates);
-      const unpostedFallback = await filterDealsNotPostedInRedis(directOnlyFallback);
+        // Persist updated per-store rotation pointers to Upstash Redis
+        void saveRadarRotationStateToRedis(storeRotationPointers).catch(() => {});
 
-      const resolvedBatch = await ensureDirectProductUrlsForDeals(
-        unpostedCandidates,
-        activeStores,
-        dropSize,
-      );
-
-      const newlyPublished: AnnouncedDeal[] = [...resolvedBatch];
-      if (newlyPublished.length < dropSize && unpostedFallback.length > 0) {
-        const takenIds = new Set(newlyPublished.map((d) => d.productId));
-        const takenRedisKeys = new Set(
-          newlyPublished
-            .map((d) => getDealCanonicalRedisKey(d))
-            .filter((k): k is string => Boolean(k)),
-        );
-        for (const d of unpostedFallback) {
-          if (newlyPublished.length >= dropSize) break;
-          if (takenIds.has(d.productId)) continue;
-          const redisKey = getDealCanonicalRedisKey(d);
-          if (redisKey && takenRedisKeys.has(redisKey)) continue;
-          takenIds.add(d.productId);
-          if (redisKey) takenRedisKeys.add(redisKey);
-          newlyPublished.push(d);
+        // Round-robin interleave deals across all active stores so feed shows balanced coverage
+        const interleavedFresh: AnnouncedDeal[] = [];
+        const maxPerStoreLen = Math.max(0, ...dealsByStore.map((list) => list.length));
+        for (let idx = 0; idx < maxPerStoreLen; idx++) {
+          for (const storeList of dealsByStore) {
+            if (storeList[idx]) {
+              interleavedFresh.push(storeList[idx]);
+            }
+          }
         }
-      }
 
-      const finalUnpostedBatch = await filterDealsNotPostedInRedis(newlyPublished);
-      if (finalUnpostedBatch.length > 0) {
-        state.announcedDeals = dedupeAnnouncedDealsById([
-          ...finalUnpostedBatch,
-          ...state.announcedDeals,
-        ]).slice(0, 30);
-        const syncedRadar = syncDealsIntoRadarProducts(
-          state.products,
-          state.announcedDeals,
-          state.stores,
+        // Final Redis dedup safety pass (preserves existing Redis cooldown contract)
+        const finalUnpostedBatch = await filterDealsNotPostedInRedis(interleavedFresh);
+        announcedNow = finalUnpostedBatch.length;
+
+        if (finalUnpostedBatch.length > 0) {
+          state.announcedDeals = dedupeAnnouncedDealsById([
+            ...finalUnpostedBatch,
+            ...state.announcedDeals,
+          ]).slice(0, MAX_ANNOUNCED_DEALS_KEEP);
+          const syncedRadar = syncDealsIntoRadarProducts(
+            state.products,
+            state.announcedDeals,
+            state.stores,
+          );
+          state.products = syncedRadar.products;
+        }
+
+        const finishedMs = Date.now();
+        const finishedIso = new Date(finishedMs).toISOString();
+        const totalRaw = perStoreDiagnostics.reduce((acc, s) => acc + s.encontradas_brutas, 0);
+        const totalDuplicate = perStoreDiagnostics.reduce(
+          (acc, s) => acc + s.descartadas_por_duplicidade,
+          0,
         );
-        state.products = syncedRadar.products;
-      }
+        const totalFiltered = perStoreDiagnostics.reduce(
+          (acc, s) => acc + s.descartadas_por_filtro,
+          0,
+        );
 
-      state.dealFeedMeta = buildDealFeedMeta(Date.now(), false);
-      saveState(state);
-      broadcast('announcedDeals:synced', state.announcedDeals);
-      broadcast('products:synced', state.products);
-      broadcast('dealFeedMeta:synced', state.dealFeedMeta);
+        cycleReport = {
+          cycleId: `cycle-${startMs}`,
+          trigger,
+          startedAt: startedAtIso,
+          finishedAt: finishedIso,
+          durationMs: finishedMs - startMs,
+          activeStoresCount: activeStores.length,
+          totalRaw,
+          totalDuplicate,
+          totalFiltered,
+          totalSaved: finalUnpostedBatch.length,
+          perStore: perStoreDiagnostics,
+        };
 
-      if (finalUnpostedBatch.length > 0) {
-        void forwardDealsToWhatsappGroup(finalUnpostedBatch);
-      }
+        // Structured per-store diagnostic logging
+        console.log(
+          `[Radar Cycle][${trigger}] Concluído em ${(cycleReport.durationMs / 1000).toFixed(1)}s | Lojas ativas: ${activeStores.length} | Brutas=${totalRaw} | Duplicadas(Redis)=${totalDuplicate} | Filtradas=${totalFiltered} | Novas salvas=${finalUnpostedBatch.length}`,
+        );
+        for (const diag of perStoreDiagnostics) {
+          console.log(
+            `  • ${diag.storeName}: encontradas_brutas=${diag.encontradas_brutas} | descartadas_por_duplicidade=${diag.descartadas_por_duplicidade} | descartadas_por_filtro=${diag.descartadas_por_filtro} | novas_salvas=${diag.novas_salvas} | paginas=${diag.pagesTried} | tempo=${(diag.durationMs / 1000).toFixed(1)}s | erro=${diag.erro || 'nenhum'}`,
+          );
+        }
+
+        const prevRecent = Array.isArray(state.dealFeedMeta?.recentCycleReports)
+          ? state.dealFeedMeta.recentCycleReports
+          : [];
+        const recentCycleReports = [cycleReport, ...prevRecent].slice(0, 8);
+
+        state.dealFeedMeta = {
+          ...buildDealFeedMeta(finishedMs, false),
+          scanStartedAt: null,
+          lastScanCompletedAt: finishedIso,
+          lastScanTrigger: trigger,
+          lastCycleReport: cycleReport,
+          recentCycleReports,
+        };
+        saveState(state);
+        broadcast('announcedDeals:synced', state.announcedDeals);
+        broadcast('products:synced', state.products);
+        broadcast('dealFeedMeta:synced', state.dealFeedMeta);
+
+        if (finalUnpostedBatch.length > 0) {
+          void forwardDealsToWhatsappGroup(finalUnpostedBatch);
+        }
       });
+
+      return {ok: true, announcedNow, report: cycleReport};
     } catch (err) {
-      console.warn('Scheduled 5-minute deal publish error:', err);
-      state.dealFeedMeta = buildDealFeedMeta(Date.now(), false);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.warn(`[Radar Cycle][${trigger}] Erro/timeout na busca automática:`, errMsg);
+      const finishedMs = Date.now();
+      state.dealFeedMeta = {
+        ...buildDealFeedMeta(finishedMs, false, state.dealFeedMeta),
+        scanStartedAt: null,
+        lastScanCompletedAt: new Date(finishedMs).toISOString(),
+        lastScanTrigger: trigger,
+      };
+      saveState(state);
       broadcast('dealFeedMeta:synced', state.dealFeedMeta);
+      return {ok: false, reason: errMsg, announcedNow};
     } finally {
       if (isPublishingScheduledDealsStartedAtMs === startMs) {
         isPublishingScheduledDeals = false;

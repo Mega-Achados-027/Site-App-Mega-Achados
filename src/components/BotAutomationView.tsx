@@ -21,7 +21,13 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import type {BotConfig, ParsedTelegramRule, SoundAlertTone, WhatsappQueueStatus} from '../types.ts';
+import type {
+  BotConfig,
+  DealFeedMeta,
+  ParsedTelegramRule,
+  SoundAlertTone,
+  WhatsappQueueStatus,
+} from '../types.ts';
 import {
   DEFAULT_WHATSAPP_TEMPLATE,
   extractFooterFromWhatsAppTemplate,
@@ -32,6 +38,7 @@ import {formatBRL} from '../utils/format.ts';
 import {playCustomAlertSound, SOUND_ALERT_TONES} from '../utils/soundAlerts.ts';
 import {AdminWhatsAppDirectQrPanel} from './AdminWhatsAppDirectQrPanel.tsx';
 import {BotSyncStatusMonitor} from './BotSyncStatusMonitor.tsx';
+import {DealScanDiagnosticsPanel} from './DealScanDiagnosticsPanel.tsx';
 import {MessagePerformanceMonitor} from './MessagePerformanceMonitor.tsx';
 import {WhatsAppConnectionHealthMonitor} from './WhatsAppConnectionHealthMonitor.tsx';
 import {WhatsAppWebhookTutorialPanel} from './WhatsAppWebhookTutorialPanel.tsx';
@@ -52,6 +59,7 @@ export interface WhatsAppTestDispatchResult {
 
 interface BotAutomationViewProps {
   botConfig: BotConfig;
+  dealFeedMeta?: DealFeedMeta;
   whatsappQueueStatus?: WhatsappQueueStatus;
   pushPermission: NotificationPermission | 'unsupported';
   onRequestPushPermission: () => Promise<NotificationPermission | 'unsupported'>;
@@ -59,6 +67,7 @@ interface BotAutomationViewProps {
   onTestWhatsApp: () => Promise<WhatsAppTestDispatchResult | void>;
   onTestPush: () => Promise<void>;
   onImportTelegram: (payload: string) => Promise<{importedCount: number}>;
+  onTriggerFullScan?: () => Promise<void>;
 }
 
 const SAMPLE_TELEGRAM_BOT_PAYLOAD = `[
@@ -151,6 +160,7 @@ function isBotActiveInBrasiliaWindow(
 
 export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   botConfig,
+  dealFeedMeta,
   whatsappQueueStatus,
   pushPermission,
   onRequestPushPermission,
@@ -158,6 +168,7 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   onTestWhatsApp,
   onTestPush,
   onImportTelegram,
+  onTriggerFullScan,
 }) => {
   const {isAdmin, getAdminAuthHeaders} = useAuth();
   const [phone, setPhone] = useState(botConfig.whatsappPhone);
@@ -1151,6 +1162,11 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
           setMaxAcceptablePingMs(String(nextMs));
           await onUpdateBotConfig({maxAcceptablePingMs: nextMs});
         }}
+      />
+
+      <DealScanDiagnosticsPanel
+        dealFeedMeta={dealFeedMeta}
+        onTriggerFullScan={onTriggerFullScan}
       />
 
       <WhatsAppConnectionHealthMonitor />

@@ -1316,20 +1316,25 @@ export async function verifyDealProductExistsOnStore(deal: {
 export async function fetchLiveKabumDeals(opts: {
   query?: string;
   pageNumber: number;
+  sort?: 'most_searched' | 'biggest_discount' | 'price_asc' | 'newest';
+  pageSize?: number;
   store: StoreConfig;
   nowIso: string;
   expiresIso: string;
 }): Promise<AnnouncedDeal[]> {
   const {query, pageNumber, store, nowIso, expiresIso} = opts;
+  const sort = opts.sort || 'most_searched';
+  const pageSize = Math.max(12, Math.min(36, opts.pageSize ?? 24));
+  const safePage = Math.max(1, Math.min(40, Math.floor(pageNumber)));
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6500);
+  const timer = setTimeout(() => controller.abort(), 7_500);
 
   try {
     const endpoint = query?.trim()
       ? `https://servicespub.prod.api.aws.grupokabum.com.br/catalog/v2/products?query=${encodeURIComponent(
           query.trim(),
-        )}&page_number=${pageNumber}&page_size=16&sort=most_searched`
-      : `https://servicespub.prod.api.aws.grupokabum.com.br/catalog/v2/products?page_number=${pageNumber}&page_size=16&facet_filters=eyJoYXNfb2ZmZXIiOlsidHJ1ZSJdfQ==&sort=most_searched`;
+        )}&page_number=${safePage}&page_size=${pageSize}&sort=${encodeURIComponent(sort)}`
+      : `https://servicespub.prod.api.aws.grupokabum.com.br/catalog/v2/products?page_number=${safePage}&page_size=${pageSize}&facet_filters=eyJoYXNfb2ZmZXIiOlsidHJ1ZSJdfQ==&sort=${encodeURIComponent(sort)}`;
 
     const resp = await fetch(endpoint, {
       headers: {
@@ -1410,6 +1415,10 @@ export async function fetchLiveAmazonDeals(opts: {
   query: string;
   fallbackCategory: string;
   store: StoreConfig;
+  page?: number;
+  sort?: string;
+  verifyLimit?: number;
+  skipProductIds?: ReadonlySet<string>;
   nowIso: string;
   expiresIso: string;
 }): Promise<AnnouncedDeal[]> {
@@ -1417,11 +1426,17 @@ export async function fetchLiveAmazonDeals(opts: {
     return [];
   }
   const {query, fallbackCategory, store, nowIso, expiresIso} = opts;
+  const page = Math.max(1, Math.min(5, Math.floor(opts.page ?? 1)));
+  const sort = typeof opts.sort === 'string' && opts.sort.trim() ? opts.sort.trim() : '';
+  const verifyLimit = Math.max(4, Math.min(10, opts.verifyLimit ?? 7));
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6500);
+  const timer = setTimeout(() => controller.abort(), 7_500);
 
   try {
-    const url = `https://www.amazon.com.br/s?k=${encodeURIComponent(query.trim())}`;
+    const params = new URLSearchParams({k: query.trim()});
+    if (page > 1) params.set('page', String(page));
+    if (sort) params.set('s', sort);
+    const url = `https://www.amazon.com.br/s?${params.toString()}`;
     const resp = await fetch(url, {
       headers: {
         'User-Agent':
@@ -1532,9 +1547,12 @@ export async function fetchLiveAmazonDeals(opts: {
       });
     }
 
-    // Confirm real One-Time Purchase BuyBox price on the actual Amazon product page for top candidates
+    // Confirm real One-Time Purchase BuyBox price on the actual Amazon product page for top fresh candidates
     const results: AnnouncedDeal[] = [];
-    const candidatesToVerify = rawCandidates.slice(0, 5);
+    const freshRawCandidates = opts.skipProductIds
+      ? rawCandidates.filter((c) => !opts.skipProductIds?.has(`amazon-${c.asin}`))
+      : rawCandidates;
+    const candidatesToVerify = freshRawCandidates.slice(0, verifyLimit);
     const verifiedBatch = await Promise.all(
       candidatesToVerify.map(async (cand) => {
         const live = await verifyAmazonLiveBuyBoxPrice(cand.rawUrl);
@@ -1824,6 +1842,7 @@ export async function fetchPromobitPageCouponOffers(opts: {
 export async function fetchLivePechinchouMercadoLivreDeals(opts: {
   store: StoreConfig;
   query?: string;
+  page?: number;
   fallbackCategory?: string;
   nowIso: string;
   expiresIso: string;
@@ -1832,16 +1851,22 @@ export async function fetchLivePechinchouMercadoLivreDeals(opts: {
   const {
     store,
     query,
+    page = 1,
     fallbackCategory,
     nowIso,
     expiresIso,
     deadCouponKeys = EMPTY_DEAD_COUPON_KEYS,
   } = opts;
+  const safePage = Math.max(1, Math.min(8, Math.floor(page)));
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6000);
+  const timer = setTimeout(() => controller.abort(), 6500);
 
   try {
-    const resp = await fetch('https://pechinchou.com.br/lojas/mercado-livre', {
+    const targetUrl =
+      safePage > 1
+        ? `https://pechinchou.com.br/lojas/mercado-livre?page=${safePage}`
+        : 'https://pechinchou.com.br/lojas/mercado-livre';
+    const resp = await fetch(targetUrl, {
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -1988,6 +2013,465 @@ export async function fetchLivePechinchouMercadoLivreDeals(opts: {
   } finally {
     clearTimeout(timer);
   }
+}
+
+const PECHINCHOU_STORE_SLUGS: Record<string, string[]> = {
+  mercadolivre: ['mercado-livre'],
+  amazon: ['amazon'],
+  magalu: ['magazine-luiza', 'magalu'],
+  kabum: ['kabum'],
+  shopee: ['shopee'],
+  casasbahia: ['casas-bahia'],
+};
+
+function matchesStoreDomainOrHint(
+  store: StoreConfig,
+  candidateUrl: string,
+  storeHint: string,
+): boolean {
+  const dom = store.domain.toLowerCase().replace(/^www\./, '');
+  const u = candidateUrl.toLowerCase();
+  const h = storeHint.toLowerCase();
+  if (store.id === 'mercadolivre' || dom.includes('mercadolivre')) {
+    return /meli\.la|mercadolivre\.com\.br|mercadolibre\./i.test(u) || h.includes('mercado');
+  }
+  if (store.id === 'amazon' || dom.includes('amazon.')) {
+    return /amazon\.com\.br|amzn\.to/i.test(u) || h.includes('amazon');
+  }
+  if (store.id === 'magalu' || dom.includes('magazineluiza') || dom.includes('magalu')) {
+    return /magazineluiza|magazinevoce|magalu|mglu\.ec/i.test(u) || h.includes('magalu') || h.includes('magazine');
+  }
+  if (store.id === 'kabum' || dom.includes('kabum')) {
+    return /kabum\.com\.br/i.test(u) || h.includes('kabum');
+  }
+  if (store.id === 'shopee' || dom.includes('shopee')) {
+    return /shopee\.com\.br|s\.shopee\.|shp\.ee|shope\.ee/i.test(u) || h.includes('shopee');
+  }
+  return u.includes(dom) || h.includes(store.name.toLowerCase());
+}
+
+/**
+ * Multi-store Pechinchou fallback fetcher with page & search rotation.
+ * Supports Mercado Livre, Amazon, Magalu, KaBuM, Shopee, and custom stores.
+ */
+export async function fetchLivePechinchouStoreDeals(opts: {
+  store: StoreConfig;
+  query?: string;
+  page?: number;
+  fallbackCategory?: string;
+  nowIso: string;
+  expiresIso: string;
+  deadCouponKeys?: ReadonlySet<string>;
+}): Promise<AnnouncedDeal[]> {
+  const {
+    store,
+    query,
+    page = 1,
+    fallbackCategory = 'Ofertas',
+    nowIso,
+    expiresIso,
+    deadCouponKeys = EMPTY_DEAD_COUPON_KEYS,
+  } = opts;
+  const safePage = Math.max(1, Math.min(8, Math.floor(page)));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7_000);
+
+  try {
+    const rawList: PechinchouPromoEntry[] = [];
+    const slugs = PECHINCHOU_STORE_SLUGS[store.id] || [resolvePromobitStoreSlug(store)];
+    const cleanQuery = String(query || '').trim();
+
+    if (cleanQuery) {
+      const apiUrl = `https://admin2.pechinchou.com.br/api/v2/produto/listar_produtos_em_destaque/home/?search=${encodeURIComponent(cleanQuery)}&page=${safePage}&hide_closed=true`;
+      const resp = await fetch(apiUrl, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      });
+      if (resp.ok) {
+        const parsed = (await resp.json()) as {results?: PechinchouPromoEntry[]} | PechinchouPromoEntry[];
+        const arr = Array.isArray(parsed)
+          ? parsed
+          : Array.isArray(parsed?.results)
+            ? parsed.results
+            : [];
+        rawList.push(...arr);
+      }
+    }
+
+    if (rawList.length < 4 && slugs[0]) {
+      const pageUrl =
+        safePage > 1
+          ? `https://pechinchou.com.br/lojas/${encodeURIComponent(slugs[0])}?page=${safePage}`
+          : `https://pechinchou.com.br/lojas/${encodeURIComponent(slugs[0])}`;
+      const resp = await fetch(pageUrl, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          'Accept-Language': 'pt-BR,pt;q=0.9',
+        },
+        signal: controller.signal,
+      });
+      if (resp.ok) {
+        const html = await resp.text();
+        const match = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+        if (match?.[1]) {
+          const parsed = JSON.parse(match[1]) as {
+            props?: {
+              pageProps?: {
+                products?: {results?: PechinchouPromoEntry[]} | PechinchouPromoEntry[];
+                promos?: {results?: PechinchouPromoEntry[]} | PechinchouPromoEntry[];
+              };
+            };
+          };
+          const pp = parsed?.props?.pageProps;
+          const pageArr: PechinchouPromoEntry[] = Array.isArray(pp?.products)
+            ? pp.products
+            : Array.isArray(pp?.products?.results)
+              ? pp.products.results
+              : Array.isArray(pp?.promos)
+                ? pp.promos
+                : Array.isArray(pp?.promos?.results)
+                  ? pp.promos.results
+                  : [];
+          rawList.push(...pageArr);
+        }
+      }
+    }
+
+    const seenIds = new Set<string>();
+    const results: AnnouncedDeal[] = [];
+    const nowMs = Date.now();
+    const isAmazon = store.id === 'amazon' || store.domain.toLowerCase().includes('amazon.');
+    const isShopee = store.id === 'shopee' || store.domain.toLowerCase().includes('shopee.');
+    let amazonChecks = 0;
+
+    for (const item of rawList) {
+      const idStr = String(item.id || '').trim();
+      if (!idStr || seenIds.has(idStr)) continue;
+      if (item.status && String(item.status).toUpperCase() !== 'ACTIVE') continue;
+
+      const storeHint = `${item.store?.name || ''} ${item.store?.slug || ''} ${item.store?.slug_url || ''}`;
+      const candidateUrl = String(item.long_url || item.short_url || '').trim();
+      if (!candidateUrl || !/^https?:\/\//i.test(candidateUrl)) continue;
+      if (!matchesStoreDomainOrHint(store, candidateUrl, storeHint)) continue;
+
+      const rawTitle = stripHtmlTags(String(item.title || '')).trim();
+      let price = Number(item.price || 0);
+      const isMonsterOrBeverage =
+        /\b(monster|energ[eé]tico|mango\s+loco|pipeline\s+punch|pacific\s+punch|aussie\s+lemonade|dragon\s+ice\s+tea)\b/i.test(
+          rawTitle,
+        );
+      if (isMonsterOrBeverage && !isMonsterMultiPackOfSixOrMore(rawTitle, price)) continue;
+      if (!rawTitle || price < (isMonsterOrBeverage ? 25 : 20)) continue;
+      if (/^cupom\s+/i.test(rawTitle) || /whatsapp|telegram|grupo|esgotad|expirad|encerrad|acabou/i.test(rawTitle)) {
+        continue;
+      }
+
+      let finalRawUrl = stripCompetitorAffiliateParams(candidateUrl, store);
+      if (isShopee) {
+        if (isShopeeSearchUrl(finalRawUrl) || containsBlockedShopeeSearchUrl(finalRawUrl)) continue;
+        const directShopee = canonicalizeDirectStoreProductUrl(finalRawUrl, store, rawTitle);
+        if (!directShopee || !isDirectShopeeProductUrl(directShopee)) continue;
+        finalRawUrl = directShopee;
+      }
+
+      let finalTitle = rawTitle;
+      let finalImageUrl = String(item.image || '').trim();
+      let finalReferencePrice =
+        Number(item.old_price || 0) > price * 1.03
+          ? Number(item.old_price)
+          : Number((price * 1.18).toFixed(2));
+      let finalInstallments =
+        price < 20
+          ? 'À vista no Pix ou Cartão'
+          : buildSafeStoreInstallments(store.installmentsInfo, price);
+      let extraCoupon:
+        | {couponCode: string; couponLabel?: string; couponIsPageActivation?: boolean}
+        | undefined;
+
+      if (isAmazon) {
+        if (isAmazonCircuitOpen().open || amazonChecks >= 5) continue;
+        amazonChecks++;
+        const live = await verifyAmazonLiveBuyBoxPrice(finalRawUrl);
+        if (!live.confirmedBuyBox || live.unavailable || live.price === null || live.price <= 0) {
+          continue;
+        }
+        price = Math.round(live.price * 100) / 100;
+        finalRawUrl = live.canonicalUrl || finalRawUrl;
+        finalTitle = live.title || rawTitle;
+        finalImageUrl = live.imageUrl || finalImageUrl;
+        finalReferencePrice =
+          live.referencePrice && live.referencePrice > price * 1.02
+            ? Math.round(live.referencePrice * 100) / 100
+            : price;
+        finalInstallments = sanitizeCoherentInstallments(live.installments, price);
+        if (live.couponCode) {
+          extraCoupon = {
+            couponCode: live.couponCode,
+            couponLabel: live.couponLabel,
+            couponIsPageActivation: Boolean(live.couponIsPageActivation),
+          };
+        }
+      }
+
+      seenIds.add(idStr);
+
+      const discountPercent =
+        finalReferencePrice > price
+          ? Number((((finalReferencePrice - price) / finalReferencePrice) * 100).toFixed(1))
+          : 0;
+      if (isAmazon && discountPercent < 6 && !extraCoupon) continue;
+
+      const createdAtMs = item.created_at ? new Date(item.created_at).getTime() : NaN;
+      const isFreshForCoupon = !Number.isFinite(createdAtMs) || nowMs - createdAtMs <= 8 * 60 * 60 * 1000;
+      const firstCoupon =
+        extraCoupon?.couponCode ||
+        (isFreshForCoupon
+          ? (Array.isArray(item.coupons) && item.coupons[0] ? String(item.coupons[0]) : '') ||
+            String(item.discount_coupon || '')
+          : '');
+      const cleanCoupon = firstCoupon
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9_-]/g, '');
+      const validCouponCode =
+        cleanCoupon.length >= 3 &&
+        cleanCoupon.length <= 28 &&
+        !deadCouponKeys.has(`${store.id}:${cleanCoupon}`)
+          ? cleanCoupon
+          : undefined;
+
+      const subCatHint = item.subcategory?.category?.name || item.subcategory?.name || fallbackCategory;
+      const category = mapRetailerCategory(finalTitle, subCatHint);
+      const brand = isMonsterOrBeverage ? 'Monster' : finalTitle.split(' ')[0] || store.name;
+
+      results.push({
+        id: `deal-${validCouponCode ? 'cpn' : 'promo'}-${store.id}-pch-${idStr}`,
+        productId: `pechinchou-${store.id}-${idStr}`,
+        productName: finalTitle.slice(0, 120),
+        category,
+        brand,
+        imageUrl: finalImageUrl,
+        storeId: store.id,
+        storeName: store.name,
+        announcedPrice: Math.round(price * 100) / 100,
+        referencePrice: Math.round(finalReferencePrice * 100) / 100,
+        announcedDiscountPercent: discountPercent,
+        installments: finalInstallments,
+        shipping: store.defaultShipping,
+        rawUrl: finalRawUrl,
+        affiliateUrl: buildAffiliateUrl(finalRawUrl, store),
+        verifiedByManualSearch: true,
+        isLiveDiscovered: true,
+        ...(validCouponCode
+          ? {
+              couponCode: validCouponCode,
+              couponLabel: extraCoupon?.couponLabel || 'Cupom verificado para este produto',
+              couponRule: `Aplique o cupom ${validCouponCode} no carrinho da ${store.name} para este item.`,
+              couponIsPageActivation: Boolean(extraCoupon?.couponIsPageActivation),
+            }
+          : {}),
+        announcedAt: nowIso,
+        expiresAt: expiresIso,
+        lastVerifiedAt: nowIso,
+      });
+    }
+
+    return results;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Fetches live Mercado Livre deals directly from the authenticated ML session search
+ * and/or public ML Ofertas do Dia pages (with page rotation) for high volume & diversity.
+ */
+export async function fetchLiveMercadoLivreDirectDeals(opts: {
+  store: StoreConfig;
+  query?: string;
+  page?: number;
+  fallbackCategory?: string;
+  nowIso: string;
+  expiresIso: string;
+}): Promise<AnnouncedDeal[]> {
+  const {store, query, page = 1, fallbackCategory = 'Ofertas', nowIso, expiresIso} = opts;
+  const results: AnnouncedDeal[] = [];
+  const seenUrls = new Set<string>();
+
+  // 1. Authenticated ML session direct product search (gives direct /p/MLB... URLs with real prices)
+  if (query && isMlSessionConnected()) {
+    try {
+      const hits = await searchMlDirectProductsWithSession(query);
+      for (const hit of hits) {
+        if (!hit.url || seenUrls.has(hit.url) || hit.price < 20) continue;
+        if (isUnwantedAccessoryTitle(query, hit.title)) continue;
+        const refPrice =
+          hit.originalPrice && hit.originalPrice > hit.price * 1.04
+            ? hit.originalPrice
+            : Number((hit.price * 1.16).toFixed(2));
+        const discountPct = Number((((refPrice - hit.price) / refPrice) * 100).toFixed(1));
+        if (discountPct < 6) continue;
+        seenUrls.add(hit.url);
+        const mlbMatch = hit.url.match(/MLB-?(\d{6,})/i);
+        const mlbKey = mlbMatch?.[1] || String(Math.abs(hit.url.split('').reduce((a, c) => (a * 31 + c.charCodeAt(0)) | 0, 7)));
+        results.push({
+          id: `deal-live-ml-${mlbKey}`,
+          productId: `ml-${mlbKey}`,
+          productName: hit.title.slice(0, 120),
+          category: mapRetailerCategory(hit.title, fallbackCategory),
+          brand: hit.title.split(' ')[0] || 'Mercado Livre',
+          imageUrl: hit.imageUrl || '',
+          storeId: store.id,
+          storeName: store.name,
+          announcedPrice: Math.round(hit.price * 100) / 100,
+          referencePrice: Math.round(refPrice * 100) / 100,
+          announcedDiscountPercent: discountPct,
+          installments: buildSafeStoreInstallments(store.installmentsInfo, hit.price),
+          shipping: store.defaultShipping,
+          rawUrl: hit.url,
+          affiliateUrl: buildAffiliateUrl(hit.url, store),
+          verifiedByManualSearch: true,
+          isLiveDiscovered: true,
+          announcedAt: nowIso,
+          expiresAt: expiresIso,
+          lastVerifiedAt: nowIso,
+        });
+      }
+    } catch {
+      // Fall through to public ofertas page
+    }
+  }
+
+  // 2. Public Mercado Livre Ofertas do Dia HTML extractor (supports ?page=1,2,3...)
+  if (results.length < 6) {
+    const safePage = Math.max(1, Math.min(8, Math.floor(page)));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6_500);
+    try {
+      const ofertasUrl = `https://www.mercadolivre.com.br/ofertas?container_id=MLB779362-1&page=${safePage}`;
+      const resp = await fetch(ofertasUrl, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          'Accept-Language': 'pt-BR,pt;q=0.9',
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        },
+        signal: controller.signal,
+      });
+      if (resp.ok) {
+        const html = await resp.text();
+        const cardChunks = html.split(/(?=<div[^>]+class="[^"]*poly-card[^"]*")/i).slice(1, 36);
+        for (const chunk of cardChunks) {
+          const urlMatch = chunk.match(
+            /href="(https?:\/\/(?:www\.|produto\.)?mercadolivre\.com\.br[^"]*?(?:\/p\/MLB\d+|\/MLB-?\d{6,})[^"]*)"/i,
+          );
+          if (!urlMatch?.[1]) continue;
+          const cleanUrl = canonicalizeDirectStoreProductUrl(decodeHtmlEntities(urlMatch[1]), store);
+          if (!cleanUrl || seenUrls.has(cleanUrl)) continue;
+
+          const titleMatch =
+            chunk.match(/class="[^"]*poly-component__title[^"]*"[^>]*>([^<]{6,160})</i) ||
+            chunk.match(/<h2[^>]*>([^<]{6,160})<\/h2>/i) ||
+            chunk.match(/alt="([^"]{6,160})"/i);
+          const title = titleMatch?.[1] ? decodeHtmlEntities(titleMatch[1]).trim() : '';
+          if (!title) continue;
+
+          const priceFractions = [...chunk.matchAll(/andes-money-amount__fraction[^>]*>([\d.]+)</gi)]
+            .map((m) => Number(m[1].replace(/\./g, '')))
+            .filter((n) => Number.isFinite(n) && n >= 20);
+          if (priceFractions.length === 0) continue;
+
+          // If strike price appears first, lower valid price is the offer price
+          const currentPrice =
+            priceFractions.length >= 2 && priceFractions[0] > priceFractions[1]
+              ? priceFractions[1]
+              : priceFractions[0];
+          const oldPrice =
+            priceFractions.length >= 2 && priceFractions[0] > priceFractions[1]
+              ? priceFractions[0]
+              : Number((currentPrice * 1.18).toFixed(2));
+          const discountPct = Number((((oldPrice - currentPrice) / oldPrice) * 100).toFixed(1));
+          if (discountPct < 6) continue;
+
+          const imgMatch = chunk.match(/https?:\/\/http2\.mlstatic\.com\/[^"'\s<>]+/i);
+          seenUrls.add(cleanUrl);
+          const mlbMatch = cleanUrl.match(/MLB-?(\d{6,})/i);
+          const mlbKey = mlbMatch?.[1] || String(seenUrls.size);
+          results.push({
+            id: `deal-live-ml-of-${mlbKey}`,
+            productId: `ml-${mlbKey}`,
+            productName: title.slice(0, 120),
+            category: mapRetailerCategory(title, fallbackCategory),
+            brand: title.split(' ')[0] || 'Mercado Livre',
+            imageUrl: imgMatch?.[0] || '',
+            storeId: store.id,
+            storeName: store.name,
+            announcedPrice: currentPrice,
+            referencePrice: oldPrice,
+            announcedDiscountPercent: discountPct,
+            installments: buildSafeStoreInstallments(store.installmentsInfo, currentPrice),
+            shipping: store.defaultShipping,
+            rawUrl: cleanUrl,
+            affiliateUrl: buildAffiliateUrl(cleanUrl, store),
+            verifiedByManualSearch: true,
+            isLiveDiscovered: true,
+            announcedAt: nowIso,
+            expiresAt: expiresIso,
+            lastVerifiedAt: nowIso,
+          });
+        }
+      }
+    } catch {
+      // Ignore transient ML public page fetch errors
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return results.sort((a, b) => b.announcedDiscountPercent - a.announcedDiscountPercent);
+}
+
+/**
+ * Fetches Promobit deals strictly for a specific configured store using store routes
+ * (/promocoes/loja/{slug}/ and /cupons/loja/{slug}/) with optional page rotation.
+ */
+export async function fetchPromobitStoreOffers(opts: {
+  store: StoreConfig;
+  page?: number;
+  routeVariant?: 'promocoes' | 'cupons';
+  nowIso: string;
+  expiresIso: string;
+  deadCouponKeys?: ReadonlySet<string>;
+}): Promise<AnnouncedDeal[]> {
+  const {
+    store,
+    page = 1,
+    routeVariant = 'promocoes',
+    nowIso,
+    expiresIso,
+    deadCouponKeys = EMPTY_DEAD_COUPON_KEYS,
+  } = opts;
+  const slug = resolvePromobitStoreSlug(store);
+  if (!slug) return [];
+  const safePage = Math.max(1, Math.min(6, Math.floor(page)));
+  const basePath = `/${routeVariant}/loja/${slug}/`;
+  const routePath = safePage > 1 ? `${basePath}?page=${safePage}` : basePath;
+  const deals = await fetchPromobitPageCouponOffers({
+    routePath,
+    fallbackCategory: 'Ofertas',
+    activeStores: [store],
+    nowIso,
+    expiresIso,
+    deadCouponKeys,
+  });
+  return deals.filter((d) => d.storeId === store.id);
 }
 
 export async function fetchLivePechinchouStoreMonsterDeals(opts: {

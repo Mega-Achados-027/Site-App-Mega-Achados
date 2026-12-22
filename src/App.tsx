@@ -1899,6 +1899,7 @@ export default function App() {
                 <Suspense fallback={<LazyViewFallback label="Carregando painel de automação..." />}>
                   <BotAutomationView
                     botConfig={botConfig}
+                    dealFeedMeta={state?.dealFeedMeta}
                     whatsappQueueStatus={state?.whatsappQueueStatus}
                     pushPermission={pushPermission}
                     onRequestPushPermission={requestPermission}
@@ -1906,6 +1907,9 @@ export default function App() {
                     onTestWhatsApp={handleTestWhatsApp}
                     onTestPush={handleTestPush}
                     onImportTelegram={handleImportTelegram}
+                    onTriggerFullScan={async () => {
+                      await handleManualDealSearch({});
+                    }}
                   />
                 </Suspense>
               )}

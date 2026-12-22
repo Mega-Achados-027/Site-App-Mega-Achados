@@ -2,7 +2,22 @@ import type {AffiliateMode, BotConfig, StoreConfig} from '../src/types.ts';
 
 const STORES_REDIS_KEY = 'stores:config';
 const BOT_PANEL_CONFIG_REDIS_KEY = 'bot:panel:config';
+const RADAR_ROTATION_REDIS_KEY = 'radar:rotation:state';
 const UPSTASH_TIMEOUT_MS = 5_000;
+
+export interface StoreRotationPointer {
+  termIndex: number;
+  page: number;
+  sortIndex: number;
+  routeIndex: number;
+  updatedAt: string;
+}
+
+export interface RadarRotationState {
+  version: number;
+  updatedAt: string;
+  stores: Record<string, StoreRotationPointer>;
+}
 
 export interface PersistedBotPanelConfig {
   whatsappPhone?: string;
@@ -351,4 +366,70 @@ export function applyPersistedBotPanelConfig(
       ? {emailWebhookUrl: persisted.emailWebhookUrl}
       : {}),
   };
+}
+
+function sanitizeRotationPointer(raw: unknown): StoreRotationPointer | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const termIndex = Math.max(0, Math.floor(Number(obj.termIndex) || 0));
+  const page = Math.max(1, Math.min(20, Math.floor(Number(obj.page) || 1)));
+  const sortIndex = Math.max(0, Math.floor(Number(obj.sortIndex) || 0));
+  const routeIndex = Math.max(0, Math.floor(Number(obj.routeIndex) || 0));
+  return {
+    termIndex,
+    page,
+    sortIndex,
+    routeIndex,
+    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : new Date().toISOString(),
+  };
+}
+
+export async function loadRadarRotationStateFromRedis(): Promise<RadarRotationState | null> {
+  if (!getUpstashConfigStoreCreds()) return null;
+  const res = await runUpstashConfigCmd(['GET', RADAR_ROTATION_REDIS_KEY]);
+  if (!res.ok || typeof res.result !== 'string' || !res.result.trim()) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(res.result) as {
+      version?: number;
+      updatedAt?: string;
+      stores?: Record<string, unknown>;
+    };
+    if (!parsed || typeof parsed !== 'object' || !parsed.stores || typeof parsed.stores !== 'object') {
+      return null;
+    }
+    const stores: Record<string, StoreRotationPointer> = {};
+    for (const [storeId, rawPtr] of Object.entries(parsed.stores)) {
+      const cleanId = storeId.trim();
+      if (!cleanId) continue;
+      const sanitized = sanitizeRotationPointer(rawPtr);
+      if (sanitized) stores[cleanId] = sanitized;
+    }
+    return {
+      version: 1,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+      stores,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveRadarRotationStateToRedis(
+  stores: Record<string, StoreRotationPointer>,
+): Promise<boolean> {
+  if (!getUpstashConfigStoreCreds()) return false;
+  const cleanStores: Record<string, StoreRotationPointer> = {};
+  for (const [storeId, ptr] of Object.entries(stores)) {
+    const sanitized = sanitizeRotationPointer(ptr);
+    if (sanitized) cleanStores[storeId] = sanitized;
+  }
+  const payload: RadarRotationState = {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    stores: cleanStores,
+  };
+  const res = await runUpstashConfigCmd(['SET', RADAR_ROTATION_REDIS_KEY, JSON.stringify(payload)]);
+  return res.ok;
 }

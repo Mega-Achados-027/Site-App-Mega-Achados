@@ -301,11 +301,44 @@ export interface CouponRefreshResult {
   affectedDealsCount?: number;
 }
 
+export interface StoreScanDiagnostic {
+  storeId: string;
+  storeName: string;
+  encontradas_brutas: number;
+  descartadas_por_duplicidade: number;
+  descartadas_por_filtro: number;
+  novas_salvas: number;
+  erro: string | null;
+  durationMs: number;
+  pagesTried: number;
+  sourceLabel?: string;
+  timedOut?: boolean;
+}
+
+export interface DealScanCycleReport {
+  cycleId: string;
+  trigger: 'scheduler' | 'cron' | 'manual';
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  activeStoresCount: number;
+  totalRaw: number;
+  totalDuplicate: number;
+  totalFiltered: number;
+  totalSaved: number;
+  perStore: StoreScanDiagnostic[];
+}
+
 export interface DealFeedMeta {
   lastPublishedAt: string;
   nextPublishAt: string;
   publishIntervalMinutes: number;
   isPublishing: boolean;
+  scanStartedAt?: string | null;
+  lastScanCompletedAt?: string | null;
+  lastScanTrigger?: 'scheduler' | 'cron' | 'manual';
+  lastCycleReport?: DealScanCycleReport;
+  recentCycleReports?: DealScanCycleReport[];
 }
 
 export interface StoreProductCoupon {

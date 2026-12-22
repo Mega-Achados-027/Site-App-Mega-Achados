@@ -1069,7 +1069,7 @@ async function startServer() {
 
       const schedulerStatus = radarEngine.getSchedulerStatus();
 
-      // 2. Automatically publish new real deals every 5 minutes
+      // 2. Automatically publish new real deals every 5 minutes (lock auto-expires after 3 minutes)
       const nextDealPublishMs = state.dealFeedMeta?.nextPublishAt
         ? new Date(state.dealFeedMeta.nextPublishAt).getTime()
         : 0;
@@ -1077,11 +1077,13 @@ async function startServer() {
         botActiveNow &&
         (!schedulerStatus.isPublishingScheduledDeals ||
           (schedulerStatus.isPublishingScheduledDealsStartedAtMs > 0 &&
-            Date.now() - schedulerStatus.isPublishingScheduledDealsStartedAtMs > 135_000)) &&
+            Date.now() - schedulerStatus.isPublishingScheduledDealsStartedAtMs > 180_000)) &&
         Date.now() >= nextDealPublishMs
       ) {
-        runBackgroundCycleSafe('publishScheduledDealBatch', () =>
-          radarEngine.publishScheduledDealBatch(),
+        runBackgroundCycleSafe(
+          'publishScheduledDealBatch',
+          () => radarEngine.publishScheduledDealBatch({trigger: 'scheduler'}),
+          170_000,
         );
       }
 

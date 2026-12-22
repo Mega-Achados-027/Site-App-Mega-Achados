@@ -46,12 +46,23 @@ export function buildAffiliateUrl(rawUrl: string, store?: StoreConfig | null): s
   return buildBaseAffiliateUrl(rawUrl, store);
 }
 
-export function buildDealFeedMeta(nowMs: number, isPublishing = false): DealFeedMeta {
+export function buildDealFeedMeta(
+  nowMs: number,
+  isPublishing = false,
+  previous?: DealFeedMeta | null,
+): DealFeedMeta {
   return {
     lastPublishedAt: new Date(nowMs).toISOString(),
     nextPublishAt: new Date(nowMs + DEAL_PUBLISH_INTERVAL_MS).toISOString(),
     publishIntervalMinutes: 5,
     isPublishing,
+    scanStartedAt: isPublishing ? new Date(nowMs).toISOString() : null,
+    ...(previous?.lastScanCompletedAt ? {lastScanCompletedAt: previous.lastScanCompletedAt} : {}),
+    ...(previous?.lastScanTrigger ? {lastScanTrigger: previous.lastScanTrigger} : {}),
+    ...(previous?.lastCycleReport ? {lastCycleReport: previous.lastCycleReport} : {}),
+    ...(Array.isArray(previous?.recentCycleReports)
+      ? {recentCycleReports: previous.recentCycleReports}
+      : {}),
   };
 }
 

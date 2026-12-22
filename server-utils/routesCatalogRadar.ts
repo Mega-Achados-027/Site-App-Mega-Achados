@@ -314,6 +314,90 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
     }
   });
 
+  const verifyCronSecretToken = (req: express.Request): {ok: boolean; status: number; error?: string} => {
+    const expectedRaw = String(process.env.CRON_SECRET || '').trim();
+    if (!expectedRaw) {
+      return {
+        ok: false,
+        status: 503,
+        error: 'CRON_SECRET não configurado nas variáveis de ambiente do servidor.',
+      };
+    }
+    const querySecret = typeof req.query?.secret === 'string' ? req.query.secret.trim() : '';
+    const headerSecret =
+      typeof req.headers['x-cron-secret'] === 'string'
+        ? req.headers['x-cron-secret'].trim()
+        : '';
+    const authHeader =
+      typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+    const bearerSecret = /^Bearer\s+(.+)$/i.test(authHeader)
+      ? authHeader.replace(/^Bearer\s+/i, '').trim()
+      : '';
+    const provided = querySecret || headerSecret || bearerSecret;
+    if (!provided) {
+      return {ok: false, status: 401, error: 'Token de cron ausente ou inválido.'};
+    }
+    const expectedHash = crypto.createHash('sha256').update(expectedRaw, 'utf8').digest();
+    const providedHash = crypto.createHash('sha256').update(provided, 'utf8').digest();
+    if (!crypto.timingSafeEqual(expectedHash, providedHash)) {
+      return {ok: false, status: 401, error: 'Token de cron inválido.'};
+    }
+    return {ok: true, status: 200};
+  };
+
+  const handleCronScanRequest = async (req: express.Request, res: express.Response) => {
+    const auth = verifyCronSecretToken(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ok: false, error: auth.error});
+      return;
+    }
+    try {
+      const result = await radarEngine.publishScheduledDealBatch({trigger: 'cron', force: true});
+      const latestState = getState();
+      res.json({
+        ok: result.ok,
+        skipped: Boolean(result.skipped),
+        reason: result.reason || null,
+        announcedNow: result.announcedNow,
+        dealsCount: latestState.announcedDeals.length,
+        lastPublishedAt: latestState.dealFeedMeta?.lastPublishedAt || null,
+        lastScanCompletedAt: latestState.dealFeedMeta?.lastScanCompletedAt || null,
+        cycleReport: result.report || latestState.dealFeedMeta?.lastCycleReport || null,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Erro interno ao executar ciclo de busca.',
+      });
+    }
+  };
+
+  app.get('/api/cron/scan', (req, res) => {
+    void handleCronScanRequest(req, res);
+  });
+
+  app.post('/api/cron/scan', (req, res) => {
+    void handleCronScanRequest(req, res);
+  });
+
+  app.get('/api/deals/meta', (_req, res) => {
+    const state = getState();
+    const meta = state.dealFeedMeta;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      dealsCount: state.announcedDeals.length,
+      lastPublishedAt: meta?.lastPublishedAt || null,
+      lastScanCompletedAt: meta?.lastScanCompletedAt || null,
+      nextPublishAt: meta?.nextPublishAt || null,
+      isPublishing: Boolean(meta?.isPublishing),
+      scanStartedAt: meta?.scanStartedAt || null,
+      lastScanTrigger: meta?.lastScanTrigger || null,
+      lastCycleReport: meta?.lastCycleReport || null,
+      recentCycleReports: meta?.recentCycleReports || [],
+    });
+  });
+
   app.post('/api/deals/manual-search', async (req, res) => {
     const body = req.body || {};
     const query = typeof body.query === 'string' ? body.query : undefined;

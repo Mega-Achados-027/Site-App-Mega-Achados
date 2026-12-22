@@ -1107,6 +1107,90 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
       }
     };
 
+    let lastSeenPublishedAt = '';
+    let lastSeenScanCompletedAt = '';
+    let lastSeenDealsCount = -1;
+    let wasPublishingMeta = false;
+    let metaPollInFlight = false;
+
+    const pollDealsMeta = async () => {
+      if (disposed || isTabHidden() || metaPollInFlight) return;
+      metaPollInFlight = true;
+      try {
+        const resp = await fetch('/api/deals/meta', {cache: 'no-store'});
+        if (!resp.ok || disposed) return;
+        const meta = (await resp.json()) as {
+          ok?: boolean;
+          dealsCount?: number;
+          lastPublishedAt?: string | null;
+          lastScanCompletedAt?: string | null;
+          nextPublishAt?: string | null;
+          isPublishing?: boolean;
+          scanStartedAt?: string | null;
+          lastScanTrigger?: 'scheduler' | 'cron' | 'manual' | null;
+          lastCycleReport?: DealFeedMeta['lastCycleReport'];
+          recentCycleReports?: DealFeedMeta['recentCycleReports'];
+        };
+        if (!meta?.ok || disposed) return;
+
+        const nextPublishedAt = meta.lastPublishedAt || '';
+        const nextScanCompletedAt = meta.lastScanCompletedAt || '';
+        const nextDealsCount = typeof meta.dealsCount === 'number' ? meta.dealsCount : -1;
+        const isPubNow = Boolean(meta.isPublishing);
+
+        // Keep dealFeedMeta & diagnostics live even if WS is disconnected
+        setState((prev) => {
+          if (!prev) return prev;
+          const prevMeta = prev.dealFeedMeta;
+          const updatedMeta: DealFeedMeta = {
+            lastPublishedAt: nextPublishedAt || prevMeta?.lastPublishedAt || new Date().toISOString(),
+            nextPublishAt: meta.nextPublishAt || prevMeta?.nextPublishAt || new Date().toISOString(),
+            publishIntervalMinutes: prevMeta?.publishIntervalMinutes || 5,
+            isPublishing: isPubNow,
+            scanStartedAt: meta.scanStartedAt ?? null,
+            lastScanCompletedAt: nextScanCompletedAt || prevMeta?.lastScanCompletedAt || null,
+            lastScanTrigger: meta.lastScanTrigger || prevMeta?.lastScanTrigger,
+            lastCycleReport: meta.lastCycleReport || prevMeta?.lastCycleReport,
+            recentCycleReports:
+              Array.isArray(meta.recentCycleReports) && meta.recentCycleReports.length > 0
+                ? meta.recentCycleReports
+                : prevMeta?.recentCycleReports,
+          };
+          return {...prev, dealFeedMeta: updatedMeta};
+        });
+
+        const hasInitializedBaseline = lastSeenPublishedAt !== '' || lastSeenDealsCount >= 0;
+        const publishedAdvanced =
+          Boolean(nextPublishedAt) && nextPublishedAt !== lastSeenPublishedAt;
+        const scanCompletedAdvanced =
+          Boolean(nextScanCompletedAt) && nextScanCompletedAt !== lastSeenScanCompletedAt;
+        const dealsCountChanged =
+          nextDealsCount >= 0 && lastSeenDealsCount >= 0 && nextDealsCount !== lastSeenDealsCount;
+        const justFinishedPublishing = wasPublishingMeta && !isPubNow;
+
+        lastSeenPublishedAt = nextPublishedAt || lastSeenPublishedAt;
+        lastSeenScanCompletedAt = nextScanCompletedAt || lastSeenScanCompletedAt;
+        if (nextDealsCount >= 0) lastSeenDealsCount = nextDealsCount;
+        wasPublishingMeta = isPubNow;
+
+        if (
+          hasInitializedBaseline &&
+          (publishedAdvanced || scanCompletedAdvanced || dealsCountChanged || justFinishedPublishing)
+        ) {
+          lastDeltaRefreshAtMs = Date.now();
+          void fetchSnapshot();
+        }
+      } catch {
+        // Ignore transient polling network errors
+      } finally {
+        metaPollInFlight = false;
+      }
+    };
+
+    const dealsMetaPollInterval = window.setInterval(() => {
+      void pollDealsMeta();
+    }, 30_000);
+
     const handleVisibilityChange = () => {
       if (disposed) return;
       if (isTabHidden()) {
@@ -1154,6 +1238,8 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
           needsRefreshOnVisible = false;
           lastDeltaRefreshAtMs = Date.now();
           void fetchSnapshot();
+        } else {
+          void pollDealsMeta();
         }
       }
     };
@@ -1164,12 +1250,14 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
 
     if (!isTabHidden()) {
       connect();
+      void pollDealsMeta();
     } else {
       pausedByHiddenTab = true;
     }
 
     return () => {
       disposed = true;
+      window.clearInterval(dealsMetaPollInterval);
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleVisibilityChange);
       }

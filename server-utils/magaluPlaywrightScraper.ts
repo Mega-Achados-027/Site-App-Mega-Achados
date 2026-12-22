@@ -423,26 +423,89 @@ function mapMagaluOfferToDeal(
   };
 }
 
+async function fetchMagaluTermsViaHttp(
+  terms: string[],
+  page = 1,
+): Promise<Map<string, RawMagaluOffer[]>> {
+  const results = new Map<string, RawMagaluOffer[]>();
+  const safePage = Math.max(1, Math.min(6, Math.floor(page)));
+
+  for (const term of terms) {
+    const cacheKey = `http:${term.toLowerCase()}:p${safePage}`;
+    const cached = magaluTermCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAtMs < MAGALU_CACHE_TTL_MS) {
+      results.set(term, cached.offers);
+      continue;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7_500);
+    try {
+      const baseUrl =
+        term === '__ofertasdodia__'
+          ? `https://www.magazineluiza.com.br/selecao/ofertasdodia/?page=${safePage}`
+          : `${MAGALU_SEARCH_URL.replace('{term}', encodeURIComponent(term))}?page=${safePage}`;
+      const resp = await fetch(baseUrl, {
+        headers: {
+          'User-Agent': MAGALU_STEALTH_UA,
+          'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8',
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          Referer: 'https://www.magazineluiza.com.br/',
+        },
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        results.set(term, []);
+        continue;
+      }
+      const html = await resp.text();
+      const extracted = extractOffersFromMagaluHtml(html);
+      if (extracted.offers.length > 0) {
+        magaluTermCache.set(cacheKey, {
+          offers: extracted.offers,
+          fetchedAtMs: Date.now(),
+        });
+        if (magaluTermCache.size > 60) {
+          const oldestKey = magaluTermCache.keys().next().value;
+          if (oldestKey) magaluTermCache.delete(oldestKey);
+        }
+      }
+      results.set(term, extracted.offers);
+    } catch {
+      results.set(term, []);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return results;
+}
+
 /**
- * Fetches live Magazine Luiza deals using Playwright stealth mode.
+ * Fetches live Magazine Luiza deals using lightweight HTTP extraction first (supports page rotation)
+ * and falls back to Playwright stealth mode when ENABLE_MAGALU_PLAYWRIGHT=true.
  */
 export async function fetchLiveMagaluDeals(opts: {
   query?: string;
   terms?: string[];
+  page?: number;
   fallbackCategory: string;
   store: StoreConfig;
   nowIso: string;
   expiresIso: string;
 }): Promise<AnnouncedDeal[]> {
-  const {query, terms, fallbackCategory, store, nowIso, expiresIso} = opts;
+  const {query, terms, page = 1, fallbackCategory, store, nowIso, expiresIso} = opts;
   const cleanQuery = String(query || '').trim();
   const effectiveTerms = cleanQuery
     ? [cleanQuery]
     : Array.isArray(terms) && terms.length > 0
       ? terms.map((t) => t.trim()).filter(Boolean).slice(0, 2)
-      : [MAGALU_DEFAULT_TERMS[Math.floor(Date.now() / (5 * 60 * 1000)) % MAGALU_DEFAULT_TERMS.length]];
+      : [
+          '__ofertasdodia__',
+          MAGALU_DEFAULT_TERMS[Math.floor(Date.now() / (5 * 60 * 1000)) % MAGALU_DEFAULT_TERMS.length],
+        ];
 
-  const scrapedByTerm = await scrapeMagaluTermsWithPlaywright(effectiveTerms);
+  const scrapedByTerm = await fetchMagaluTermsViaHttp(effectiveTerms, page);
   const seenIds = new Set<string>();
   const deals: AnnouncedDeal[] = [];
 
@@ -451,6 +514,20 @@ export async function fetchLiveMagaluDeals(opts: {
       if (seenIds.has(rawOffer.productId)) continue;
       seenIds.add(rawOffer.productId);
       deals.push(mapMagaluOfferToDeal(rawOffer, {store, fallbackCategory, nowIso, expiresIso}));
+    }
+  }
+
+  if (deals.length === 0 && isMagaluPlaywrightEnabled()) {
+    const pwTerms = effectiveTerms.filter((t) => t !== '__ofertasdodia__');
+    if (pwTerms.length > 0) {
+      const pwScraped = await scrapeMagaluTermsWithPlaywright(pwTerms);
+      for (const list of pwScraped.values()) {
+        for (const rawOffer of list) {
+          if (seenIds.has(rawOffer.productId)) continue;
+          seenIds.add(rawOffer.productId);
+          deals.push(mapMagaluOfferToDeal(rawOffer, {store, fallbackCategory, nowIso, expiresIso}));
+        }
+      }
     }
   }
 
