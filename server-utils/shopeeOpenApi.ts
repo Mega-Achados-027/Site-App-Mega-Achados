@@ -163,6 +163,46 @@ export function isShopeeOpenApiConfigured(): boolean {
   return true;
 }
 
+export function getShopeeCredentialsDiagnostic(): {
+  configured: boolean;
+  missing: boolean;
+  reason: string | null;
+} {
+  const appId = cleanEnvSecret(process.env.SHOPEE_APP_ID, 'SHOPEE_APP_ID');
+  const appSecret = cleanEnvSecret(process.env.SHOPEE_APP_SECRET, 'SHOPEE_APP_SECRET');
+  if (!appId || !appSecret) {
+    return {
+      configured: false,
+      missing: true,
+      reason: 'Credenciais Shopee ausentes',
+    };
+  }
+  const creds = resolveShopeeCredentials();
+  if (!creds) {
+    return {
+      configured: false,
+      missing: false,
+      reason: rejectedCredState?.reason || 'Credenciais Shopee inválidas',
+    };
+  }
+  if (
+    rejectedCredState &&
+    rejectedCredState.fingerprint === creds.fingerprint &&
+    Date.now() - rejectedCredState.rejectedAtMs < SHOPEE_AUTH_COOLDOWN_MS
+  ) {
+    return {
+      configured: false,
+      missing: false,
+      reason: rejectedCredState.reason || 'Credenciais Shopee rejeitadas',
+    };
+  }
+  return {
+    configured: true,
+    missing: false,
+    reason: null,
+  };
+}
+
 async function callShopeeGraphql(query: string): Promise<ShopeeGraphqlResponse['data']> {
   const creds = resolveShopeeCredentials();
   if (!creds) {

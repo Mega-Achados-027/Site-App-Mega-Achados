@@ -99,7 +99,7 @@ export const DealScanDiagnosticsPanel: React.FC<DealScanDiagnosticsPanelProps> =
             ) : null}
           </div>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
-            Execução paralela com timeout de 25s por loja, rotação de páginas/termos salva no Redis e auto-expiração de lock após 3 min.
+            Execução paralela com timeout de 48s por loja (salvando parciais), rotação de páginas/termos salva no Redis e auto-expiração de lock após 3 min.
           </p>
         </div>
 

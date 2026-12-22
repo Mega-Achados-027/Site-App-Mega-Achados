@@ -977,9 +977,15 @@ async function startServer() {
 
   runAutomaticDiagnosticLogCleanup(true);
   radarEngine.pruneExpiredAndInvalidDeals(true);
-  runBackgroundCycleSafe('verifyAndHealActiveDealsAndImages:boot', () =>
-    radarEngine.verifyAndHealActiveDealsAndImages(),
-  );
+  const bootVerifyTimer = setTimeout(() => {
+    lastDealExistenceAndImageVerifyMs = Date.now();
+    runBackgroundCycleSafe('verifyAndHealActiveDealsAndImages:boot', () =>
+      radarEngine.verifyAndHealActiveDealsAndImages(),
+    );
+  }, 45_000);
+  if (typeof bootVerifyTimer.unref === 'function') {
+    bootVerifyTimer.unref();
+  }
 
   const heartbeatTimer = setInterval(logBotHeartbeat, HEARTBEAT_INTERVAL_MS);
   if (typeof heartbeatTimer.unref === 'function') {

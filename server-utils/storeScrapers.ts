@@ -969,15 +969,15 @@ export function isAmazonStoreOrUrl(storeId?: string, rawUrl?: string): boolean {
 }
 
 const AMAZON_CIRCUIT_BACKOFF_STEPS_MS = [
+  30_000, // 30s
   60_000, // 1 min
-  180_000, // 3 min
-  300_000, // 5 min
-  600_000, // 10 min
-  900_000, // 15 min
+  90_000, // 1.5 min
+  120_000, // 2 min (teto máximo)
 ];
 
 let amazonConsecutiveRateLimits = 0;
 let amazonCircuitOpenUntilMs = 0;
+let lastAmazonEscalationAtMs = 0;
 
 function isAmazonCircuitOpen(): {open: boolean; remainingSec: number} {
   const remainingMs = amazonCircuitOpenUntilMs - Date.now();
@@ -989,23 +989,29 @@ function isAmazonCircuitOpen(): {open: boolean; remainingSec: number} {
 
 function recordAmazonHttpStatus(status: number, context: string): void {
   if (status === 503 || status === 429) {
-    amazonConsecutiveRateLimits = Math.min(
-      amazonConsecutiveRateLimits + 1,
-      AMAZON_CIRCUIT_BACKOFF_STEPS_MS.length,
-    );
+    const now = Date.now();
+    // Avoid escalating multiple steps from the same concurrent burst within 5 seconds
+    if (now - lastAmazonEscalationAtMs >= 5_000 || amazonConsecutiveRateLimits === 0) {
+      amazonConsecutiveRateLimits = Math.min(
+        amazonConsecutiveRateLimits + 1,
+        AMAZON_CIRCUIT_BACKOFF_STEPS_MS.length,
+      );
+      lastAmazonEscalationAtMs = now;
+    }
     const delayMs =
       AMAZON_CIRCUIT_BACKOFF_STEPS_MS[
         Math.min(amazonConsecutiveRateLimits - 1, AMAZON_CIRCUIT_BACKOFF_STEPS_MS.length - 1)
       ];
-    amazonCircuitOpenUntilMs = Date.now() + delayMs;
+    amazonCircuitOpenUntilMs = now + delayMs;
     console.warn(
-      `[Amazon CircuitBreaker] HTTP ${status} em ${context} (falha #${amazonConsecutiveRateLimits}). Pausando consultas HTTP à Amazon por ${Math.round(delayMs / 1000)}s para economizar banda.`,
+      `[Amazon CircuitBreaker] HTTP ${status} em ${context} (falha #${amazonConsecutiveRateLimits}). Pausando consultas diretas à Amazon por ${Math.round(delayMs / 1000)}s (fallback ativo).`,
     );
     return;
   }
   if (status >= 200 && status < 400 && amazonConsecutiveRateLimits > 0) {
     amazonConsecutiveRateLimits = 0;
     amazonCircuitOpenUntilMs = 0;
+    lastAmazonEscalationAtMs = 0;
   }
 }
 
@@ -1280,7 +1286,13 @@ export async function verifyDealProductExistsOnStore(deal: {
 
   if (isAmazonStoreOrUrl(deal.storeId, url)) {
     const live = await verifyAmazonLiveBuyBoxPrice(url);
-    return live.confirmedBuyBox && !live.unavailable && live.price !== null && live.price > 0;
+    if (live.unavailable) return false;
+    if (live.confirmedBuyBox && live.price !== null && live.price > 0) return true;
+    // On temporary HTTP 503/botWall/circuit-breaker, avoid discarding valid Amazon ASINs
+    if (live.isBotWall || isAmazonCircuitOpen().open) {
+      return /\/dp\/[A-Z0-9]{10}/i.test(canonicalizeAmazonProductUrl(url));
+    }
+    return false;
   }
 
   const isShopee =
@@ -1547,74 +1559,137 @@ export async function fetchLiveAmazonDeals(opts: {
       });
     }
 
-    // Confirm real One-Time Purchase BuyBox price on the actual Amazon product page for top fresh candidates
+    // Confirm BuyBox price with gentle concurrency (max 2 at a time) so Amazon doesn't trigger 503/botWall,
+    // and fall back to verified search-card data if BuyBox hits 503/botWall.
     const results: AnnouncedDeal[] = [];
     const freshRawCandidates = opts.skipProductIds
       ? rawCandidates.filter((c) => !opts.skipProductIds?.has(`amazon-${c.asin}`))
       : rawCandidates;
     const candidatesToVerify = freshRawCandidates.slice(0, verifyLimit);
-    const verifiedBatch = await Promise.all(
-      candidatesToVerify.map(async (cand) => {
-        const live = await verifyAmazonLiveBuyBoxPrice(cand.rawUrl);
-        return {cand, live};
-      }),
-    );
 
-    for (const {cand, live} of verifiedBatch) {
-      if (!live.confirmedBuyBox || live.unavailable || live.price === null || live.price <= 0) {
-        continue;
-      }
-
-      const realPrice = Math.round(live.price * 100) / 100;
+    const buildSearchFallbackDeal = (cand: (typeof rawCandidates)[number]): AnnouncedDeal | null => {
       const minPriceFloor = cand.isMonsterOrBeverage ? 25 : 15;
-      if (realPrice < minPriceFloor) continue;
-      if (cand.isMonsterOrBeverage && !isMonsterMultiPackOfSixOrMore(cand.rawTitle, realPrice)) {
-        continue;
+      if (cand.cardPrice < minPriceFloor) return null;
+      if (cand.isMonsterOrBeverage && !isMonsterMultiPackOfSixOrMore(cand.rawTitle, cand.cardPrice)) {
+        return null;
       }
-
-      // Only accept a real BuyBox strike-through reference price (never fabricate a fake discount!)
-      const realRefPrice =
-        live.referencePrice && live.referencePrice > realPrice * 1.02
-          ? Math.round(live.referencePrice * 100) / 100
+      const refPrice =
+        cand.cardRefPrice && cand.cardRefPrice > cand.cardPrice * 1.05
+          ? cand.cardRefPrice
           : null;
-      const discountPct = realRefPrice
-        ? Number((((realRefPrice - realPrice) / realRefPrice) * 100).toFixed(1))
+      const discountPct = refPrice
+        ? Number((((refPrice - cand.cardPrice) / refPrice) * 100).toFixed(1))
         : 0;
-
-      // Require either a real >= 6% BuyBox discount OR an explicit on-page coupon
-      if (discountPct < 6 && !live.couponCode) continue;
-
-      const installments = sanitizeCoherentInstallments(live.installments, realPrice);
-
-      results.push({
+      if (discountPct < 6) return null;
+      return {
         id: `deal-live-amazon-${cand.asin}`,
         productId: `amazon-${cand.asin}`,
-        productName: (live.title || cand.rawTitle).slice(0, 120),
+        productName: cand.rawTitle.slice(0, 120),
         category: cand.category,
         brand: cand.brand,
-        imageUrl: live.imageUrl || cand.imageUrl,
+        imageUrl: cand.imageUrl,
         storeId: store.id,
         storeName: store.name,
-        announcedPrice: realPrice,
-        referencePrice: realRefPrice ?? realPrice,
+        announcedPrice: cand.cardPrice,
+        referencePrice: refPrice ?? cand.cardPrice,
         announcedDiscountPercent: discountPct,
-        installments,
+        installments: buildSafeStoreInstallments(store.installmentsInfo, cand.cardPrice),
         shipping: store.defaultShipping,
-        rawUrl: live.canonicalUrl || cand.rawUrl,
-        affiliateUrl: buildAffiliateUrl(live.canonicalUrl || cand.rawUrl, store),
+        rawUrl: cand.rawUrl,
+        affiliateUrl: buildAffiliateUrl(cand.rawUrl, store),
         verifiedByManualSearch: true,
         isLiveDiscovered: true,
-        ...(live.couponCode
-          ? {
-              couponCode: live.couponCode,
-              couponLabel: live.couponLabel,
-              couponIsPageActivation: Boolean(live.couponIsPageActivation),
-            }
-          : {}),
         announcedAt: nowIso,
         expiresAt: expiresIso,
         lastVerifiedAt: nowIso,
-      });
+      };
+    };
+
+    for (let i = 0; i < candidatesToVerify.length; i += 2) {
+      const chunk = candidatesToVerify.slice(i, i + 2);
+      if (isAmazonCircuitOpen().open) {
+        // CircuitBreaker already open: use search-card fallback without firing more BuyBox requests
+        for (const cand of chunk) {
+          const fallback = buildSearchFallbackDeal(cand);
+          if (fallback) results.push(fallback);
+        }
+        continue;
+      }
+
+      const verifiedChunk = await Promise.all(
+        chunk.map(async (cand) => {
+          const live = await verifyAmazonLiveBuyBoxPrice(cand.rawUrl);
+          return {cand, live};
+        }),
+      );
+
+      for (const {cand, live} of verifiedChunk) {
+        if (live.unavailable) continue;
+
+        if (!live.confirmedBuyBox || live.price === null || live.price <= 0) {
+          // If blocked by 503/botWall/circuit-breaker, fall back to already-parsed search card data
+          if (live.isBotWall || isAmazonCircuitOpen().open) {
+            const fallback = buildSearchFallbackDeal(cand);
+            if (fallback) results.push(fallback);
+          }
+          continue;
+        }
+
+        const realPrice = Math.round(live.price * 100) / 100;
+        const minPriceFloor = cand.isMonsterOrBeverage ? 25 : 15;
+        if (realPrice < minPriceFloor) continue;
+        if (cand.isMonsterOrBeverage && !isMonsterMultiPackOfSixOrMore(cand.rawTitle, realPrice)) {
+          continue;
+        }
+
+        const realRefPrice =
+          live.referencePrice && live.referencePrice > realPrice * 1.02
+            ? Math.round(live.referencePrice * 100) / 100
+            : cand.cardRefPrice && cand.cardRefPrice > realPrice * 1.05
+              ? cand.cardRefPrice
+              : null;
+        const discountPct = realRefPrice
+          ? Number((((realRefPrice - realPrice) / realRefPrice) * 100).toFixed(1))
+          : 0;
+
+        if (discountPct < 6 && !live.couponCode) continue;
+
+        const installments = sanitizeCoherentInstallments(live.installments, realPrice);
+
+        results.push({
+          id: `deal-live-amazon-${cand.asin}`,
+          productId: `amazon-${cand.asin}`,
+          productName: (live.title || cand.rawTitle).slice(0, 120),
+          category: cand.category,
+          brand: cand.brand,
+          imageUrl: live.imageUrl || cand.imageUrl,
+          storeId: store.id,
+          storeName: store.name,
+          announcedPrice: realPrice,
+          referencePrice: realRefPrice ?? realPrice,
+          announcedDiscountPercent: discountPct,
+          installments,
+          shipping: store.defaultShipping,
+          rawUrl: live.canonicalUrl || cand.rawUrl,
+          affiliateUrl: buildAffiliateUrl(live.canonicalUrl || cand.rawUrl, store),
+          verifiedByManualSearch: true,
+          isLiveDiscovered: true,
+          ...(live.couponCode
+            ? {
+                couponCode: live.couponCode,
+                couponLabel: live.couponLabel,
+                couponIsPageActivation: Boolean(live.couponIsPageActivation),
+              }
+            : {}),
+          announcedAt: nowIso,
+          expiresAt: expiresIso,
+          lastVerifiedAt: nowIso,
+        });
+      }
+
+      if (i + 2 < candidatesToVerify.length && !isAmazonCircuitOpen().open) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
     }
 
     return results.sort((a, b) => b.announcedDiscountPercent - a.announcedDiscountPercent);
@@ -2194,27 +2269,37 @@ export async function fetchLivePechinchouStoreDeals(opts: {
         | undefined;
 
       if (isAmazon) {
-        if (isAmazonCircuitOpen().open || amazonChecks >= 5) continue;
-        amazonChecks++;
-        const live = await verifyAmazonLiveBuyBoxPrice(finalRawUrl);
-        if (!live.confirmedBuyBox || live.unavailable || live.price === null || live.price <= 0) {
+        const canonicalAmz = canonicalizeAmazonProductUrl(finalRawUrl);
+        if (!/\/dp\/[A-Z0-9]{10}/i.test(canonicalAmz)) {
           continue;
         }
-        price = Math.round(live.price * 100) / 100;
-        finalRawUrl = live.canonicalUrl || finalRawUrl;
-        finalTitle = live.title || rawTitle;
-        finalImageUrl = live.imageUrl || finalImageUrl;
-        finalReferencePrice =
-          live.referencePrice && live.referencePrice > price * 1.02
-            ? Math.round(live.referencePrice * 100) / 100
-            : price;
-        finalInstallments = sanitizeCoherentInstallments(live.installments, price);
-        if (live.couponCode) {
-          extraCoupon = {
-            couponCode: live.couponCode,
-            couponLabel: live.couponLabel,
-            couponIsPageActivation: Boolean(live.couponIsPageActivation),
-          };
+        finalRawUrl = canonicalAmz;
+        if (!isAmazonCircuitOpen().open && amazonChecks < 4) {
+          amazonChecks++;
+          const live = await verifyAmazonLiveBuyBoxPrice(finalRawUrl);
+          if (live.unavailable) continue;
+          if (live.confirmedBuyBox && live.price !== null && live.price > 0) {
+            price = Math.round(live.price * 100) / 100;
+            finalRawUrl = live.canonicalUrl || finalRawUrl;
+            finalTitle = live.title || rawTitle;
+            finalImageUrl = live.imageUrl || finalImageUrl;
+            finalReferencePrice =
+              live.referencePrice && live.referencePrice > price * 1.02
+                ? Math.round(live.referencePrice * 100) / 100
+                : finalReferencePrice;
+            finalInstallments = sanitizeCoherentInstallments(live.installments, price);
+            if (live.couponCode) {
+              extraCoupon = {
+                couponCode: live.couponCode,
+                couponLabel: live.couponLabel,
+                couponIsPageActivation: Boolean(live.couponIsPageActivation),
+              };
+            }
+          } else if (!live.isBotWall && !isAmazonCircuitOpen().open) {
+            // Only skip if NOT a temporary botWall/503
+            continue;
+          }
+          // On botWall/503, seamlessly fall back to the active Pechinchou API data
         }
       }
 

@@ -88,6 +88,7 @@ import {
   fetchPromobitPageCouponOffers,
   fetchPromobitStoreOffers,
   fetchPromobitUrlValidation,
+  getAmazonCircuitBreakerStatus,
   isExactProductSpecMatch,
   isUnwantedAccessoryTitle,
   isUrlSlugConsistentWithTitle,
@@ -115,6 +116,7 @@ import {
   fetchLiveShopeeDeals,
   fetchLiveShopeeSearchOffer,
   fetchShopeeProductImageByItemId,
+  getShopeeCredentialsDiagnostic,
   isOfficialShopeeAffiliateUrl,
   isShopeeOpenApiConfigured,
 } from './shopeeOpenApi.ts';
@@ -150,7 +152,7 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
 
   const RADAR_CYCLE_TIMEOUT_MS = 165_000;
   const RADAR_LOCK_STUCK_MS = 3 * 60 * 1000; // 3 minutos — libera lock automaticamente se travar
-  const PER_STORE_TIMEOUT_MS = 25_000; // 25 segundos máximo por loja
+  const PER_STORE_TIMEOUT_MS = 48_000; // 48 segundos máximo por loja (sempre salva parciais)
   const TARGET_NEW_DEALS_PER_STORE = 5; // Meta mínima de 4-6 ofertas novas por loja em cada ciclo
   const MAX_NEW_DEALS_PER_STORE = 6;
   const MAX_ANNOUNCED_DEALS_KEEP = 80;
@@ -361,12 +363,29 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
         const verifiedDeals: AnnouncedDeal[] = [];
         let modified = false;
 
+        let amazonVerifiedCount = 0;
+
         for (const deal of currentDeals) {
           if (Date.now() - startedAt > RADAR_CYCLE_TIMEOUT_MS - 10_000) {
             console.warn('[Radar Verify] Tempo limite próximo; encerrando verificação parcial.');
             verifiedDeals.push(deal);
             continue;
           }
+
+          const isAmazonDeal =
+            deal.storeId === 'amazon' || /amazon\./i.test(String(deal.rawUrl || ''));
+          if (isAmazonDeal) {
+            if (getAmazonCircuitBreakerStatus().open) {
+              // Preserve active Amazon deals when CircuitBreaker is open instead of hammering BuyBox
+              verifiedDeals.push(deal);
+              continue;
+            }
+            if (amazonVerifiedCount > 0) {
+              await new Promise((r) => setTimeout(r, 450));
+            }
+            amazonVerifiedCount++;
+          }
+
           const exists = await verifyDealProductExistsOnStore(deal);
           if (!exists) {
             modified = true;
@@ -665,107 +684,133 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
     return kept;
   }
 
+  function isTrustedFastCdnImage(url?: string): boolean {
+    const clean = String(url || '').trim();
+    if (!/^https:\/\//i.test(clean)) return false;
+    if (/61wP6R8e5UL|61\+1wW4yB4L|61I0sB7vHFL/i.test(clean)) return false;
+    return /^https:\/\/(?:http2\.mlstatic\.com|m\.media-amazon\.com|images-na\.ssl-images-amazon\.com|a-static\.mlcdn\.com\.br|images\.kabum\.com\.br|i\.promobit\.com\.br|cf\.shopee\.com\.br|down-[a-z0-9-]+\.img\.susercontent\.com)\//i.test(
+      clean,
+    );
+  }
+
+  async function withShortTimeout<T>(
+    promise: Promise<T>,
+    timeoutMs: number,
+    fallbackValue: T,
+  ): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<T>((resolve) => {
+          timer = setTimeout(() => resolve(fallbackValue), timeoutMs);
+          if (typeof (timer as {unref?: () => void}).unref === 'function') {
+            (timer as {unref: () => void}).unref();
+          }
+        }),
+      ]);
+    } catch {
+      return fallbackValue;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async function ensureDirectProductUrlsForDeals(
     candidates: AnnouncedDeal[],
     activeStores: StoreConfig[],
     maxWanted: number,
+    options?: {
+      concurrency?: number;
+      deadlineMs?: number;
+      onVerified?: (deal: AnnouncedDeal) => void;
+    },
   ): Promise<AnnouncedDeal[]> {
+    if (candidates.length === 0 || maxWanted <= 0) return [];
     const storeMap = new Map(activeStores.map((s) => [s.id, s]));
     const verified: AnnouncedDeal[] = [];
     let resolveAttempts = 0;
     const maxAttempts = Math.max(maxWanted * 2 + 4, 12);
+    const deadlineMs = options?.deadlineMs;
+    const concurrency = Math.max(1, Math.min(options?.concurrency ?? 5, candidates.length));
 
-    for (const deal of candidates) {
-      if (verified.length >= maxWanted) break;
+    const processSingleCandidate = async (deal: AnnouncedDeal): Promise<AnnouncedDeal | null> => {
+      if (verified.length >= maxWanted) return null;
+      if (deadlineMs && Date.now() >= deadlineMs) return null;
       const store = storeMap.get(deal.storeId);
-      if (!store) continue;
+      if (!store) return null;
 
       const isDirectLiveShopeeOrMagalu =
         deal.id.startsWith('deal-live-shopee-') || deal.id.startsWith('deal-live-magalu-');
       const immediate = canonicalizeDirectStoreProductUrl(deal.rawUrl, store, deal.productName);
+      let resolvedDirectUrl: string | null = null;
+      let skipExistenceCheck = false;
+
       if (immediate && !isFakeProductUrl(immediate)) {
-        if (!isDirectLiveShopeeOrMagalu) {
-          const exists = await verifyDealProductExistsOnStore({
-            rawUrl: immediate,
-            storeId: store.id,
-            productName: deal.productName,
-          });
-          if (!exists) continue;
+        resolvedDirectUrl = immediate;
+        skipExistenceCheck = isDirectLiveShopeeOrMagalu;
+      } else {
+        if (resolveAttempts >= maxAttempts) return null;
+        resolveAttempts++;
+        const directUrl = await withShortTimeout(
+          resolveDirectProductUrlForDeal({
+            store,
+            productTitle: deal.productName,
+            productId: deal.productId,
+            candidateUrl: deal.rawUrl,
+          }),
+          10_000,
+          null,
+        );
+        if (!directUrl || isStoreSearchUrl(directUrl) || isFakeProductUrl(directUrl)) {
+          return null;
         }
-
-        let effectiveImage = normalizeShopeeImageUrl(deal.imageUrl) || deal.imageUrl;
-        let affUrl =
-          store.id === 'shopee' && isOfficialShopeeAffiliateUrl(deal.affiliateUrl)
-            ? deal.affiliateUrl
-            : buildAffiliateUrl(immediate, store);
-
-        if (store.id === 'shopee') {
-          if (containsBlockedShopeeSearchUrl(immediate) || !isDirectShopeeProductUrl(immediate)) {
-            continue;
-          }
-          if (!isOfficialShopeeAffiliateUrl(affUrl) && isShopeeOpenApiConfigured()) {
-            const converted = await convertShopeeUrlViaOpenApi(immediate, store);
-            if (converted?.affiliateUrl && !containsBlockedShopeeSearchUrl(converted.affiliateUrl)) {
-              affUrl = converted.affiliateUrl;
-              if (!effectiveImage && converted.imageUrl) {
-                effectiveImage = converted.imageUrl;
-              }
-            }
-          }
-          if (containsBlockedShopeeSearchUrl(affUrl)) continue;
-        }
-
-        if (!effectiveImage || /61wP6R8e5UL|61\+1wW4yB4L|61I0sB7vHFL/i.test(effectiveImage)) {
-          const resolvedImg = await resolveVerifiedImageForDeal({
-            productName: deal.productName,
-            rawUrl: immediate,
-            imageUrl: effectiveImage,
-          });
-          if (resolvedImg) effectiveImage = resolvedImg.imageUrl;
-        }
-
-        if (store.id === 'mercadolivre' && isMlSessionConnected() && !isOfficialMlShortUrl(affUrl)) {
-          const mlGen = await generateMlAffiliateLinkWithSession(immediate);
-          if (mlGen.ok && mlGen.shortUrl) affUrl = mlGen.shortUrl;
-        }
-        verified.push({
-          ...deal,
-          imageUrl: effectiveImage,
-          rawUrl: immediate,
-          affiliateUrl: affUrl,
-        });
-        continue;
+        resolvedDirectUrl = directUrl;
       }
 
-      if (resolveAttempts >= maxAttempts) continue;
-      resolveAttempts++;
+      if (!resolvedDirectUrl) return null;
+      if (store.id === 'shopee' && containsBlockedShopeeSearchUrl(resolvedDirectUrl)) {
+        return null;
+      }
 
-      const directUrl = await resolveDirectProductUrlForDeal({
-        store,
-        productTitle: deal.productName,
-        productId: deal.productId,
-        candidateUrl: deal.rawUrl,
-      });
+      if (!skipExistenceCheck) {
+        if (deadlineMs && Date.now() >= deadlineMs) return null;
+        const exists = await withShortTimeout(
+          verifyDealProductExistsOnStore({
+            rawUrl: resolvedDirectUrl,
+            storeId: store.id,
+            productName: deal.productName,
+          }),
+          10_000,
+          // On temporary verification timeout for already-canonical direct URL, avoid discarding valid deal
+          true,
+        );
+        if (!exists) return null;
+      }
 
-      if (directUrl && !isStoreSearchUrl(directUrl) && !isFakeProductUrl(directUrl)) {
-        if (store.id === 'shopee' && containsBlockedShopeeSearchUrl(directUrl)) {
-          continue;
+      if (verified.length >= maxWanted) return null;
+
+      let effectiveImage = normalizeShopeeImageUrl(deal.imageUrl) || deal.imageUrl;
+      let affUrl =
+        store.id === 'shopee' && isOfficialShopeeAffiliateUrl(deal.affiliateUrl)
+          ? deal.affiliateUrl
+          : store.id === 'shopee' && isOfficialShopeeAffiliateUrl(resolvedDirectUrl)
+            ? resolvedDirectUrl
+            : buildAffiliateUrl(resolvedDirectUrl, store);
+
+      if (store.id === 'shopee') {
+        if (
+          containsBlockedShopeeSearchUrl(resolvedDirectUrl) ||
+          !isDirectShopeeProductUrl(resolvedDirectUrl)
+        ) {
+          return null;
         }
-        const exists = await verifyDealProductExistsOnStore({
-          rawUrl: directUrl,
-          storeId: store.id,
-          productName: deal.productName,
-        });
-        if (!exists) continue;
-
-        let effectiveImage = normalizeShopeeImageUrl(deal.imageUrl) || deal.imageUrl;
-        let affUrl =
-          store.id === 'shopee' && isOfficialShopeeAffiliateUrl(directUrl)
-            ? directUrl
-            : buildAffiliateUrl(directUrl, store);
-
-        if (store.id === 'shopee' && !isOfficialShopeeAffiliateUrl(affUrl) && isShopeeOpenApiConfigured()) {
-          const converted = await convertShopeeUrlViaOpenApi(directUrl, store);
+        if (!isOfficialShopeeAffiliateUrl(affUrl) && isShopeeOpenApiConfigured()) {
+          const converted = await withShortTimeout(
+            convertShopeeUrlViaOpenApi(resolvedDirectUrl, store),
+            8_000,
+            null,
+          );
           if (converted?.affiliateUrl && !containsBlockedShopeeSearchUrl(converted.affiliateUrl)) {
             affUrl = converted.affiliateUrl;
             if (!effectiveImage && converted.imageUrl) {
@@ -773,32 +818,66 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
             }
           }
         }
-        if (store.id === 'shopee' && containsBlockedShopeeSearchUrl(affUrl)) {
-          continue;
-        }
+        if (containsBlockedShopeeSearchUrl(affUrl)) return null;
+      }
 
+      if (!isTrustedFastCdnImage(effectiveImage)) {
         if (!effectiveImage || /61wP6R8e5UL|61\+1wW4yB4L|61I0sB7vHFL/i.test(effectiveImage)) {
-          const resolvedImg = await resolveVerifiedImageForDeal({
-            productName: deal.productName,
-            rawUrl: directUrl,
-            imageUrl: effectiveImage,
-          });
+          const resolvedImg = await withShortTimeout(
+            resolveVerifiedImageForDeal({
+              productName: deal.productName,
+              rawUrl: resolvedDirectUrl,
+              imageUrl: effectiveImage,
+            }),
+            6_000,
+            null,
+          );
           if (resolvedImg) effectiveImage = resolvedImg.imageUrl;
         }
-
-        if (store.id === 'mercadolivre' && isMlSessionConnected() && !isOfficialMlShortUrl(affUrl)) {
-          const mlGen = await generateMlAffiliateLinkWithSession(directUrl);
-          if (mlGen.ok && mlGen.shortUrl) affUrl = mlGen.shortUrl;
-        }
-        verified.push({
-          ...deal,
-          imageUrl: effectiveImage,
-          rawUrl: directUrl,
-          affiliateUrl: affUrl,
-        });
       }
-    }
 
+      if (
+        store.id === 'mercadolivre' &&
+        isMlSessionConnected() &&
+        !isOfficialMlShortUrl(affUrl) &&
+        (!deadlineMs || Date.now() < deadlineMs - 1_500)
+      ) {
+        const mlGen = await withShortTimeout<
+          Awaited<ReturnType<typeof generateMlAffiliateLinkWithSession>> | null
+        >(generateMlAffiliateLinkWithSession(resolvedDirectUrl), 8_000, null);
+        if (mlGen?.ok && mlGen.shortUrl) affUrl = mlGen.shortUrl;
+      }
+
+      return {
+        ...deal,
+        imageUrl: effectiveImage,
+        rawUrl: resolvedDirectUrl,
+        affiliateUrl: affUrl,
+      };
+    };
+
+    let nextIndex = 0;
+    const worker = async (): Promise<void> => {
+      while (true) {
+        if (verified.length >= maxWanted) break;
+        if (deadlineMs && Date.now() >= deadlineMs) break;
+        const idx = nextIndex++;
+        if (idx >= candidates.length) break;
+
+        const deal = candidates[idx];
+        const result = await processSingleCandidate(deal);
+        if (result && verified.length < maxWanted) {
+          verified.push(result);
+          try {
+            options?.onVerified?.(result);
+          } catch {
+            // Ignore streaming callback errors
+          }
+        }
+      }
+    };
+
+    await Promise.all(Array.from({length: concurrency}, () => worker()));
     return verified;
   }
 
@@ -1423,11 +1502,14 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
       hardTimeoutMs,
     } = opts;
     const storeStartMs = Date.now();
-    const softDeadlineMs = storeStartMs + Math.max(8_000, hardTimeoutMs - 2_000);
+    const softDeadlineMs = storeStartMs + Math.max(12_000, hardTimeoutMs - 2_500);
     const kind = classifyStoreKind(store);
     const ptr = getOrInitStorePointer(store.id, storeIndex);
+    const shopeeDiag = kind === 'shopee' ? getShopeeCredentialsDiagnostic() : null;
+    const amazonCbBefore = kind === 'amazon' ? getAmazonCircuitBreakerStatus() : null;
 
     const savedDeals: AnnouncedDeal[] = [];
+    const savedProductIds = new Set<string>();
     const seenProductIds = new Set<string>();
     const seenRedisKeys = new Set<string>();
     const existingStoreProductIds = new Set(
@@ -1478,6 +1560,7 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
 
       if (sanityValid.length === 0) return 0;
 
+      // Deduplicate against Upstash Redis BEFORE opening product pages or converting affiliate links
       const unposted = await filterDealsNotPostedInRedis(sanityValid);
       const redisDupCount = sanityValid.length - unposted.length;
       if (redisDupCount > 0) {
@@ -1488,8 +1571,23 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
       const needed = Math.max(0, MAX_NEW_DEALS_PER_STORE - savedDeals.length);
       if (needed === 0) return 0;
 
-      const verifyPool = unposted.slice(0, needed + 3);
-      const verified = await ensureDirectProductUrlsForDeals(verifyPool, [store], needed);
+      const verifyPool = unposted.slice(0, needed + 4);
+      let addedNow = 0;
+
+      // Parallel controlled-concurrency post-processing + streaming save so partial results are NEVER lost on timeout
+      const verified = await ensureDirectProductUrlsForDeals(verifyPool, [store], needed, {
+        concurrency: kind === 'amazon' ? 2 : 5,
+        deadlineMs: softDeadlineMs,
+        onVerified: (v) => {
+          if (savedDeals.length >= MAX_NEW_DEALS_PER_STORE) return;
+          if (savedProductIds.has(v.productId)) return;
+          savedProductIds.add(v.productId);
+          const enriched = attachEligibleLiveCouponToDeal(v, liveCoupons);
+          savedDeals.push(enriched);
+          addedNow++;
+        },
+      });
+
       const failedVerifyCount = Math.max(0, Math.min(verifyPool.length, needed) - verified.length);
       if (verified.length === 0 && verifyPool.length > 0) {
         descartadasPorFiltro += verifyPool.length;
@@ -1497,13 +1595,6 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
         descartadasPorFiltro += Math.min(verifyPool.length - verified.length, failedVerifyCount);
       }
 
-      let addedNow = 0;
-      for (const v of verified) {
-        if (savedDeals.length >= MAX_NEW_DEALS_PER_STORE) break;
-        const enriched = attachEligibleLiveCouponToDeal(v, liveCoupons);
-        savedDeals.push(enriched);
-        addedNow++;
-      }
       return addedNow;
     };
 
@@ -1834,13 +1925,31 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
       if (storeTimer) clearTimeout(storeTimer);
     }
 
-    const erro = timedOut
-      ? savedDeals.length > 0
-        ? `Timeout de ${Math.round(hardTimeoutMs / 1000)}s (${savedDeals.length} parcial(is) salva(s))`
-        : `Timeout de ${Math.round(hardTimeoutMs / 1000)}s atingido`
-      : errorsEncountered.length > 0 && savedDeals.length === 0
-        ? errorsEncountered[0].slice(0, 140)
-        : null;
+    const amazonCbAfter = kind === 'amazon' ? getAmazonCircuitBreakerStatus() : null;
+    const amazonCircuitActive =
+      kind === 'amazon' && Boolean(amazonCbBefore?.open || amazonCbAfter?.open);
+
+    let erro: string | null = null;
+    if (kind === 'shopee' && shopeeDiag && shopeeDiag.missing) {
+      erro =
+        savedDeals.length > 0
+          ? 'Credenciais Shopee ausentes (fallback aplicado)'
+          : 'Credenciais Shopee ausentes';
+    } else if (kind === 'shopee' && shopeeDiag && !shopeeDiag.configured && savedDeals.length === 0) {
+      erro = (shopeeDiag.reason || 'Credenciais Shopee inválidas').slice(0, 140);
+    } else if (amazonCircuitActive) {
+      erro =
+        savedDeals.length > 0
+          ? 'CircuitBreaker ativo (HTTP 503/botWall) · fallback aplicado'
+          : 'CircuitBreaker ativo (HTTP 503/botWall)';
+    } else if (timedOut) {
+      erro =
+        savedDeals.length > 0
+          ? `Timeout de ${Math.round(hardTimeoutMs / 1000)}s (${savedDeals.length} parcial(is) salva(s))`
+          : `Timeout de ${Math.round(hardTimeoutMs / 1000)}s atingido`;
+    } else if (errorsEncountered.length > 0 && savedDeals.length === 0) {
+      erro = errorsEncountered[0].slice(0, 140);
+    }
 
     return {
       savedDeals,
@@ -1936,7 +2045,7 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
         const nowIso = new Date(nowMs).toISOString();
         const expiresIso = new Date(nowMs + DEAL_TTL_MS).toISOString();
 
-        // Execute ALL active stores in parallel with individual 25s timeout via Promise.allSettled
+        // Execute ALL active stores in parallel with individual 48s timeout via Promise.allSettled
         const storeSettled = await Promise.allSettled(
           activeStores.map((store, idx) =>
             discoverDealsForSingleStore({
