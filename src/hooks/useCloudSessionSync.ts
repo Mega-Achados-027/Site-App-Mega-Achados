@@ -124,6 +124,7 @@ export function useCloudSessionSync() {
               groupJid?: string;
               groupName?: string;
               serverBootId?: string;
+              lastError?: string | null;
             };
             if (waStatus.serverBootId) {
               currentBootId = waStatus.serverBootId;
@@ -201,6 +202,13 @@ export function useCloudSessionSync() {
                 // Ignore storage error
               }
 
+              if (
+                waStatus.requiresQrPairing ||
+                /\b401\b|loggedOut/i.test(String(waStatus.lastError || ''))
+              ) {
+                noCloudBackupBootIdRef.current = currentBootId;
+              }
+
               const isIdleDisconnected =
                 !isManualDisconnect &&
                 !waStatus.requiresQrPairing &&
@@ -228,7 +236,10 @@ export function useCloudSessionSync() {
                       },
                       body: JSON.stringify({forceFresh: false}),
                     });
-                    if (connectRes.ok) {
+                    if (connectRes.status === 401) {
+                      noCloudBackupBootIdRef.current = currentBootId;
+                      healedViaLocal = true;
+                    } else if (connectRes.ok) {
                       const connectData = (await connectRes.json()) as {
                         connected?: boolean;
                         status?: string;
@@ -257,8 +268,12 @@ export function useCloudSessionSync() {
                       window.dispatchEvent(
                         new CustomEvent('megaachados:whatsapp-session-restored'),
                       );
-                    } else if (!restored.error && !waStatus.hasLocalSession) {
-                      // No cloud backup exists in Firestore yet
+                    } else if (
+                      restored.expired401 ||
+                      restored.noSession ||
+                      (!restored.error && !waStatus.hasLocalSession)
+                    ) {
+                      // No valid cloud backup exists (or expired with 401 and purged)
                       noCloudBackupBootIdRef.current = currentBootId;
                     }
                   }

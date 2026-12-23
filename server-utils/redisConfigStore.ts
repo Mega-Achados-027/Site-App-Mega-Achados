@@ -2,8 +2,17 @@ import type {AffiliateMode, BotConfig, StoreConfig} from '../src/types.ts';
 
 const STORES_REDIS_KEY = 'stores:config';
 const BOT_PANEL_CONFIG_REDIS_KEY = 'bot:panel:config';
+const TELEGRAM_CONFIG_REDIS_KEY = 'telegram:config';
 const RADAR_ROTATION_REDIS_KEY = 'radar:rotation:state';
 const UPSTASH_TIMEOUT_MS = 5_000;
+
+export interface PersistedTelegramConfig {
+  enabled: boolean;
+  botToken: string;
+  chatId: string;
+  chatName: string;
+  updatedAt: string;
+}
 
 export interface StoreRotationPointer {
   termIndex: number;
@@ -432,4 +441,140 @@ export async function saveRadarRotationStateToRedis(
   };
   const res = await runUpstashConfigCmd(['SET', RADAR_ROTATION_REDIS_KEY, JSON.stringify(payload)]);
   return res.ok;
+}
+
+function cleanTelegramConfigSecret(raw: unknown, maxLen: number): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/[\u200B-\u200D\uFEFF\r\n\t]/g, '')
+    .trim()
+    .slice(0, maxLen);
+}
+
+export async function loadTelegramConfigFromRedis(): Promise<PersistedTelegramConfig | null> {
+  if (!getUpstashConfigStoreCreds()) return null;
+  const res = await runUpstashConfigCmd(['GET', TELEGRAM_CONFIG_REDIS_KEY]);
+  if (!res.ok) {
+    console.warn(
+      `[RedisConfig] Falha ao ler ${TELEGRAM_CONFIG_REDIS_KEY} do Upstash Redis: ${res.error || 'erro'}`,
+    );
+    return null;
+  }
+  if (typeof res.result !== 'string' || !res.result.trim()) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(res.result) as Partial<PersistedTelegramConfig>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      enabled: Boolean(parsed.enabled),
+      botToken: cleanTelegramConfigSecret(parsed.botToken, 200),
+      chatId: cleanTelegramConfigSecret(parsed.chatId, 120),
+      chatName: typeof parsed.chatName === 'string' ? parsed.chatName.trim().slice(0, 100) : '',
+      updatedAt:
+        typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+    };
+  } catch (err) {
+    console.warn(
+      `[RedisConfig] JSON inválido em ${TELEGRAM_CONFIG_REDIS_KEY}:`,
+      err instanceof Error ? err.message : String(err),
+    );
+    return null;
+  }
+}
+
+export async function saveTelegramConfigToRedis(input: {
+  enabled: boolean;
+  botToken?: string;
+  chatId?: string;
+  chatName?: string;
+  clearBotToken?: boolean;
+}): Promise<{ok: boolean; config: PersistedTelegramConfig}> {
+  let effectiveBotToken = input.clearBotToken
+    ? ''
+    : cleanTelegramConfigSecret(input.botToken, 200);
+
+  // If saving only chatId/chatName with blank botToken, preserve botToken already saved in Redis
+  if (!input.clearBotToken && !effectiveBotToken) {
+    const existingRedis = await loadTelegramConfigFromRedis().catch(() => null);
+    if (existingRedis?.botToken) {
+      effectiveBotToken = existingRedis.botToken;
+    }
+  }
+
+  const payload: PersistedTelegramConfig = {
+    enabled: Boolean(input.enabled),
+    botToken: effectiveBotToken,
+    chatId: cleanTelegramConfigSecret(input.chatId, 120),
+    chatName: typeof input.chatName === 'string' ? input.chatName.trim().slice(0, 100) : '',
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (!getUpstashConfigStoreCreds()) {
+    return {ok: false, config: payload};
+  }
+
+  const res = await runUpstashConfigCmd([
+    'SET',
+    TELEGRAM_CONFIG_REDIS_KEY,
+    JSON.stringify(payload),
+  ]);
+  if (!res.ok) {
+    console.warn(
+      `[RedisConfig] Falha ao salvar ${TELEGRAM_CONFIG_REDIS_KEY} no Upstash Redis: ${res.error || 'erro'}`,
+    );
+    return {ok: false, config: payload};
+  }
+  return {ok: true, config: payload};
+}
+
+export function applyPersistedTelegramConfig(
+  current: BotConfig,
+  persisted: PersistedTelegramConfig | null,
+  envDefaults: {
+    telegramBotToken: string;
+    telegramChatId: string;
+    telegramGroupName: string;
+    telegramGroupEnabled: boolean;
+    hasEnvTelegramEnabled: boolean;
+  },
+): BotConfig {
+  if (persisted) {
+    const resolvedToken = persisted.botToken || envDefaults.telegramBotToken;
+    const resolvedChatId = persisted.chatId || envDefaults.telegramChatId;
+    const resolvedChatName = persisted.chatName || envDefaults.telegramGroupName;
+    return {
+      ...current,
+      telegramGroupEnabled: persisted.enabled,
+      telegramBotToken: resolvedToken,
+      telegramBotTokenConfigured: resolvedToken.length > 0,
+      telegramChatId: resolvedChatId,
+      telegramGroupName: resolvedChatName,
+    };
+  }
+
+  // Redis empty or unavailable: fall back to local value or TELEGRAM_* environment variables
+  const existingToken = cleanTelegramConfigSecret(current.telegramBotToken, 200);
+  const existingChatId = cleanTelegramConfigSecret(current.telegramChatId, 120);
+  const existingChatName = String(current.telegramGroupName || '').trim().slice(0, 100);
+
+  const resolvedToken = existingToken || envDefaults.telegramBotToken;
+  const resolvedChatId = existingChatId || envDefaults.telegramChatId;
+  const resolvedChatName = existingChatName || envDefaults.telegramGroupName;
+  const resolvedEnabled =
+    typeof current.telegramGroupEnabled === 'boolean' &&
+    (existingToken || existingChatId)
+      ? current.telegramGroupEnabled
+      : envDefaults.hasEnvTelegramEnabled
+        ? envDefaults.telegramGroupEnabled
+        : Boolean(resolvedToken && resolvedChatId) || Boolean(current.telegramGroupEnabled);
+
+  return {
+    ...current,
+    telegramGroupEnabled: resolvedEnabled,
+    telegramBotToken: resolvedToken,
+    telegramBotTokenConfigured: resolvedToken.length > 0,
+    telegramChatId: resolvedChatId,
+    telegramGroupName: resolvedChatName,
+  };
 }

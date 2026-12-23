@@ -157,6 +157,19 @@ export const WhatsAppConnectionHealthMonitor: React.FC = () => {
         },
         body: JSON.stringify({forceFresh: false}),
       });
+      if (connectRes.status === 401) {
+        const errData = (await connectRes.json().catch(() => ({}))) as WhatsappStatusWithHealth & {
+          error?: string;
+        };
+        if (errData && typeof errData.status === 'string') {
+          setPayload(errData);
+        }
+        setFeedback(
+          errData?.error ||
+            'Sessão expirada no WhatsApp (401). Gere um novo QR Code para reconectar.',
+        );
+        return;
+      }
       if (connectRes.ok) {
         const connectData = (await connectRes.json()) as WhatsappStatusWithHealth;
         setPayload(connectData);
@@ -167,16 +180,22 @@ export const WhatsAppConnectionHealthMonitor: React.FC = () => {
         }
       }
 
-      const cloudRestored = await restoreWhatsappSessionFromCloud(headers, {force: true});
+      const cloudRestored = await restoreWhatsappSessionFromCloud(headers, {
+        force: true,
+        allowRedisFallback: true,
+      });
       if (cloudRestored.restored) {
         await runHealthProbe('periodic');
         setFeedback('Última sincronização da nuvem restaurada com sucesso!');
         window.dispatchEvent(new CustomEvent('megaachados:whatsapp-session-restored'));
+      } else if (cloudRestored.expired401) {
+        await runHealthProbe('periodic');
+        setFeedback('Sessão expirada no WhatsApp (401). Gere um novo QR Code para reconectar.');
       } else {
         await runHealthProbe('periodic');
         setFeedback(
           cloudRestored.error ||
-            'Tentativa de reconexão disparada. Aguarde alguns segundos ou escaneie o QR Code se necessário.',
+            'Nenhuma sessão válida encontrada. Gere um novo QR Code para reconectar.',
         );
       }
     } catch {

@@ -287,7 +287,16 @@ const HEALTH_LOG_FILE = path.join(DATA_DIR, 'whatsapp-health-log.json');
 const MAX_HEALTH_LOG_ENTRIES = 24;
 const WA_REDIS_SESSION_KEY = 'wa:session:bundle:primary';
 const WA_REDIS_HEALTH_KEY = 'wa:health:meta:primary';
+const WA_REDIS_LOCK_KEY = 'wa:lock:instance:primary';
+const WA_REDIS_LOCK_TTL_SEC = 35;
+const WA_INSTANCE_ID = crypto.randomUUID();
+const WA_BOOT_CONNECT_DELAY_MS = Math.max(
+  0,
+  Math.min(30_000, Number(process.env.WA_BOOT_CONNECT_DELAY_MS) || 8_000),
+);
 const WA_REDIS_SESSION_TTL_SEC = 90 * 24 * 60 * 60; // 90 dias
+let lastDisconnectStatusCode: number | null = null;
+let redisLockRenewTimer: ReturnType<typeof setInterval> | null = null;
 let connectionHealthLogs: WhatsappConnectionHealthLogEntry[] = [];
 export const RECONNECT_BACKOFF_STEPS_MS = [5_000, 15_000, 30_000, 60_000] as const;
 const MAX_AUTO_RECONNECT_ATTEMPTS = 6;
@@ -304,7 +313,7 @@ const CONSECUTIVE_SEND_FAILURES_FOR_RECONNECT = 3;
 const CONSECUTIVE_SEND_FAILURES_FOR_FATAL_EXIT = 6;
 const CONSECUTIVE_RECOVERY_CYCLES_FOR_FATAL_EXIT = 6;
 const MIN_UNHEALTHY_DURATION_FOR_FATAL_EXIT_MS = 4 * 60_000;
-const MIN_WA_WEB_VERSION: [number, number, number] = [2, 3000, 1056670190];
+const FALLBACK_WA_WEB_VERSION: [number, number, number] = [2, 3000, 1023223821];
 const WA_VERSION_CACHE_TTL_MS = 30 * 60 * 1000;
 
 export function getReconnectBackoffMs(attemptNumber: number): number {
@@ -434,8 +443,140 @@ export async function loadWhatsappSessionFromRedis(): Promise<string | null> {
   return trimmed.length >= 20 ? trimmed : null;
 }
 
+async function acquireWhatsappInstanceLock(waitUpToMs = 0): Promise<boolean> {
+  if (!getUpstashWaConfig()) return true;
+  const deadline = Date.now() + Math.max(0, waitUpToMs);
+  while (true) {
+    const existing = await runUpstashWaCmd(['GET', WA_REDIS_LOCK_KEY]);
+    const holder = typeof existing.result === 'string' ? existing.result.trim() : '';
+    if (!holder || holder === WA_INSTANCE_ID) {
+      const setRes = await runUpstashWaCmd([
+        'SET',
+        WA_REDIS_LOCK_KEY,
+        WA_INSTANCE_ID,
+        'EX',
+        WA_REDIS_LOCK_TTL_SEC,
+      ]);
+      return setRes.ok;
+    }
+    if (Date.now() >= deadline) {
+      // Take over lock cleanly after grace wait so a crashed container never deadlocks boot
+      const takeoverRes = await runUpstashWaCmd([
+        'SET',
+        WA_REDIS_LOCK_KEY,
+        WA_INSTANCE_ID,
+        'EX',
+        WA_REDIS_LOCK_TTL_SEC,
+      ]);
+      return takeoverRes.ok;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+  }
+}
+
+function stopRedisLockRenewal(): void {
+  if (redisLockRenewTimer) {
+    clearInterval(redisLockRenewTimer);
+    redisLockRenewTimer = null;
+  }
+}
+
+function startRedisLockRenewal(): void {
+  stopRedisLockRenewal();
+  if (!getUpstashWaConfig()) return;
+  redisLockRenewTimer = setInterval(() => {
+    if (currentStatus === 'connected' && activeSock && !manualDisconnectFlag) {
+      void runUpstashWaCmd([
+        'SET',
+        WA_REDIS_LOCK_KEY,
+        WA_INSTANCE_ID,
+        'EX',
+        WA_REDIS_LOCK_TTL_SEC,
+      ]);
+    } else {
+      stopRedisLockRenewal();
+    }
+  }, 15_000);
+  if (typeof redisLockRenewTimer.unref === 'function') {
+    redisLockRenewTimer.unref();
+  }
+}
+
+async function releaseWhatsappInstanceLock(): Promise<void> {
+  stopRedisLockRenewal();
+  if (!getUpstashWaConfig()) return;
+  try {
+    const existing = await runUpstashWaCmd(['GET', WA_REDIS_LOCK_KEY]);
+    const holder = typeof existing.result === 'string' ? existing.result.trim() : '';
+    if (!holder || holder === WA_INSTANCE_ID) {
+      await runUpstashWaCmd(['DEL', WA_REDIS_LOCK_KEY]);
+    }
+  } catch {
+    // Non-fatal on shutdown
+  }
+}
+
+export async function purgeAllWhatsappSessionKeysFromRedis(): Promise<{
+  ok: boolean;
+  deletedCount: number;
+}> {
+  if (!getUpstashWaConfig()) return {ok: false, deletedCount: 0};
+  const keysToDelete = new Set<string>([WA_REDIS_SESSION_KEY, WA_REDIS_LOCK_KEY]);
+  const scanPatterns = [
+    'wa:session:*',
+    'wa:auth:*',
+    'wa:creds:*',
+    'wa:keys:*',
+    'whatsapp:session:*',
+    'whatsapp:auth:*',
+    'baileys:*',
+  ];
+
+  for (const pattern of scanPatterns) {
+    let cursor = '0';
+    for (let step = 0; step < 8; step++) {
+      const scanRes = await runUpstashWaCmd(['SCAN', cursor, 'MATCH', pattern, 'COUNT', 100]);
+      if (!scanRes.ok || !Array.isArray(scanRes.result) || scanRes.result.length < 2) {
+        break;
+      }
+      const nextCursor = String(scanRes.result[0] ?? '0');
+      const batch = scanRes.result[1];
+      if (Array.isArray(batch)) {
+        for (const key of batch) {
+          if (typeof key === 'string' && key.trim()) {
+            keysToDelete.add(key.trim());
+          }
+        }
+      }
+      cursor = nextCursor;
+      if (cursor === '0') break;
+    }
+  }
+
+  const allKeys = Array.from(keysToDelete);
+  let deletedCount = 0;
+  let allOk = true;
+  for (let i = 0; i < allKeys.length; i += 50) {
+    const chunk = allKeys.slice(i, i + 50);
+    if (chunk.length === 0) continue;
+    const delRes = await runUpstashWaCmd(['DEL', ...chunk]);
+    if (delRes.ok) {
+      deletedCount += Number(delRes.result) || 0;
+    } else {
+      allOk = false;
+    }
+  }
+
+  logWa(
+    'info',
+    'redis-session-purged',
+    `Limpeza de sessão WhatsApp no Upstash Redis concluída (${deletedCount} chave(s) removida(s) de ${allKeys.length} verificada(s)).`,
+  );
+  return {ok: allOk, deletedCount};
+}
+
 export async function deleteWhatsappSessionFromRedis(): Promise<boolean> {
-  const res = await runUpstashWaCmd(['DEL', WA_REDIS_SESSION_KEY]);
+  const res = await purgeAllWhatsappSessionKeysFromRedis();
   return res.ok;
 }
 
@@ -617,12 +758,46 @@ async function resolveLatestWhatsappWebVersion(
     return cachedWaWebVersion.version;
   }
 
-  const candidates: [number, number, number][] = [];
+  // 1) Primary: official fetchLatestBaileysVersion() so protocol version matches Baileys
+  try {
+    const baileysLatest = await withTimeout(
+      fetchLatestBaileysVersion({timeout: 5_000}),
+      5_500,
+      'Timeout fetching Baileys version',
+    );
+    if (
+      Array.isArray(baileysLatest?.version) &&
+      baileysLatest.version.length === 3 &&
+      baileysLatest.version.every((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0) &&
+      baileysLatest.version[0] >= 2
+    ) {
+      const tuple: [number, number, number] = [
+        baileysLatest.version[0],
+        baileysLatest.version[1],
+        baileysLatest.version[2],
+      ];
+      cachedWaWebVersion = {version: tuple, fetchedAt: Date.now()};
+      logWa(
+        'info',
+        'wa-version-resolved',
+        `Versão WhatsApp Web via fetchLatestBaileysVersion(): ${tuple.join('.')} (isLatest=${Boolean(baileysLatest.isLatest)}).`,
+      );
+      return tuple;
+    }
+  } catch (err) {
+    logWa(
+      'warn',
+      'wa-version-baileys-fallback',
+      `fetchLatestBaileysVersion() falhou (${err instanceof Error ? err.message : String(err)}); usando fallback seguro.`,
+    );
+  }
 
+  // 2) Secondary fallback: fetchLatestWaWebVersion() & wppconnect versions.json
+  const candidates: [number, number, number][] = [];
   const [waWebResult, wppResult] = await Promise.allSettled([
     withTimeout(
       fetchLatestWaWebVersion({timeout: 5_000}),
-      5_000,
+      5_500,
       'Timeout fetching live WA Web version',
     ),
     withTimeout(
@@ -646,49 +821,29 @@ async function resolveLatestWhatsappWebVersion(
             : null);
         return parseWaVersionTuple(latestStr);
       })(),
-      5_000,
+      5_500,
       'Timeout fetching wppconnect WA version list',
     ),
   ]);
 
   if (
     waWebResult.status === 'fulfilled' &&
-    waWebResult.value.isLatest &&
-    Array.isArray(waWebResult.value.version) &&
+    Array.isArray(waWebResult.value?.version) &&
     waWebResult.value.version.length === 3 &&
-    isNewerOrEqualWaVersion(waWebResult.value.version, MIN_WA_WEB_VERSION)
+    waWebResult.value.version[0] >= 2
   ) {
-    candidates.push(waWebResult.value.version);
+    candidates.push([
+      waWebResult.value.version[0],
+      waWebResult.value.version[1],
+      waWebResult.value.version[2],
+    ]);
   }
 
-  if (
-    wppResult.status === 'fulfilled' &&
-    wppResult.value &&
-    isNewerOrEqualWaVersion(wppResult.value, MIN_WA_WEB_VERSION)
-  ) {
+  if (wppResult.status === 'fulfilled' && wppResult.value && wppResult.value[0] >= 2) {
     candidates.push(wppResult.value);
   }
 
-  if (candidates.length === 0) {
-    try {
-      const latest = await withTimeout(
-        fetchLatestBaileysVersion({timeout: 4_000}),
-        4_000,
-        'Timeout fetching Baileys version',
-      );
-      if (
-        Array.isArray(latest.version) &&
-        latest.version.length === 3 &&
-        isNewerOrEqualWaVersion(latest.version, MIN_WA_WEB_VERSION)
-      ) {
-        candidates.push(latest.version);
-      }
-    } catch {
-      // Ignore fallback error and use verified minimum floor
-    }
-  }
-
-  let best: [number, number, number] = MIN_WA_WEB_VERSION;
+  let best: [number, number, number] = candidates[0] || FALLBACK_WA_WEB_VERSION;
   for (const candidate of candidates) {
     if (isNewerOrEqualWaVersion(candidate, best)) {
       best = candidate;
@@ -696,6 +851,11 @@ async function resolveLatestWhatsappWebVersion(
   }
 
   cachedWaWebVersion = {version: best, fetchedAt: Date.now()};
+  logWa(
+    'info',
+    'wa-version-resolved',
+    `Versão WhatsApp Web resolvida via fallback seguro: ${best.join('.')}.`,
+  );
   return best;
 }
 
@@ -1634,10 +1794,10 @@ function closeSocketSilently() {
 
 /**
  * Closes the active WhatsApp WebSocket cleanly on SIGTERM/SIGINT WITHOUT calling logout()
- * and WITHOUT wiping local credentials, so a rolling restart on Render releases the session
- * immediately for the new container.
+ * and WITHOUT wiping local or Redis credentials, so a rolling restart on Render releases
+ * the session and temporary Redis lock immediately for the new container.
  */
-export function gracefulShutdownWhatsappDirect(): void {
+export async function gracefulShutdownWhatsappDirect(): Promise<void> {
   manualDisconnectFlag = true;
   socketGeneration += 1;
   isStartingSocket = false;
@@ -1651,7 +1811,9 @@ export function gracefulShutdownWhatsappDirect(): void {
     clearTimeout(revisionBumpTimer);
     revisionBumpTimer = null;
   }
+  stopRedisLockRenewal();
   closeSocketSilently();
+  await releaseWhatsappInstanceLock();
 }
 
 function enterReconnectCooldownPause(reason: string): void {
@@ -2656,6 +2818,8 @@ export async function importWhatsappDirectSessionBundle(
   status: WhatsappDirectPublicStatus;
   alreadyActive?: boolean;
   incompatibleBundle?: boolean;
+  expired401?: boolean;
+  noSession?: boolean;
   restoredMeta?: WhatsappSessionBundleMeta;
   error?: string;
 }> {
@@ -2709,8 +2873,6 @@ export async function importWhatsappDirectSessionBundle(
     if (trimmed.startsWith('WAE1:')) {
       const decrypted = decryptWae1BundlePayload(trimmed.slice(5));
       if (!decrypted) {
-        // Legacy WAE1 bundle encrypted with an old WHATSAPP_SESSION_SECRET from another instance.
-        // 1. Check if we already have valid local auth files or a valid local snapshot on disk:
         if (hasSavedWhatsappAuthCreds() || restoreAuthFilesFromLastKnownGoodBundle()) {
           const status = await startWhatsappDirectConnection({forceFresh: false});
           return {
@@ -2718,8 +2880,8 @@ export async function importWhatsappDirectSessionBundle(
             status,
           };
         }
-        // 2. Otherwise clear any corrupt snapshot and automatically start a fresh QR code so the user can scan immediately!
         clearLastKnownGoodBundleSnapshot();
+        await purgeAllWhatsappSessionKeysFromRedis();
         const status = await startWhatsappDirectConnection({forceFresh: true});
         return {
           ok: false,
@@ -2789,13 +2951,42 @@ export async function importWhatsappDirectSessionBundle(
     manualDisconnectFlag = false;
     requiresQrPairing = false;
     consecutiveReconnectFailures = 0;
+    lastDisconnectStatusCode = null;
     groupMetadataCache.clear();
-    // Save snapshot in portable WAZ1 format (disk + Upstash Redis)
-    saveLastKnownGoodBundleSnapshot(undefined, {force: true, syncRedis: true});
+    // Do NOT re-upload to Redis before WhatsApp confirms connection === 'open' (avoids persisting dead 401 sessions)
     const status = await startWhatsappDirectConnection({
       forceFresh: false,
       requireExistingSession: true,
     });
+
+    const failedWith401 =
+      Boolean(status.requiresQrPairing) ||
+      lastDisconnectStatusCode === DisconnectReason.loggedOut ||
+      lastDisconnectStatusCode === 401 ||
+      /\b401\b|loggedOut|expirada no WhatsApp/i.test(String(status.lastError || ''));
+
+    if (failedWith401) {
+      clearAuthDir();
+      clearLastKnownGoodBundleSnapshot();
+      await purgeAllWhatsappSessionKeysFromRedis();
+      return {
+        ok: false,
+        expired401: true,
+        status: getWhatsappDirectStatus(),
+        error: 'Sessão expirada no WhatsApp (401). Gere um novo QR Code para reconectar.',
+      };
+    }
+
+    if (!status.connected && status.status !== 'connecting') {
+      return {
+        ok: false,
+        status,
+        error:
+          status.lastError ||
+          'Não foi possível reconectar com a sessão salva. Gere um novo QR Code para reconectar.',
+      };
+    }
+
     return {ok: true, status, restoredMeta};
   } catch (err) {
     return {
@@ -2808,6 +2999,37 @@ export async function importWhatsappDirectSessionBundle(
           : 'Não foi possível restaurar a sessão salva do WhatsApp.',
     };
   }
+}
+
+export async function restoreWhatsappDirectSessionFromRedis(options?: {
+  force?: boolean;
+}): Promise<{
+  ok: boolean;
+  status: WhatsappDirectPublicStatus;
+  alreadyActive?: boolean;
+  incompatibleBundle?: boolean;
+  expired401?: boolean;
+  noSession?: boolean;
+  restoredMeta?: WhatsappSessionBundleMeta;
+  error?: string;
+}> {
+  if (isWhatsappDirectConnected()) {
+    return {
+      ok: true,
+      alreadyActive: true,
+      status: getWhatsappDirectStatus(),
+    };
+  }
+  const redisBundle = await loadWhatsappSessionFromRedis();
+  if (!redisBundle) {
+    return {
+      ok: false,
+      noSession: true,
+      status: getWhatsappDirectStatus(),
+      error: 'Nenhuma sessão válida encontrada no Redis. Gere um novo QR Code para reconectar.',
+    };
+  }
+  return importWhatsappDirectSessionBundle(redisBundle, options);
 }
 
 export async function startWhatsappDirectConnection(options?: {
@@ -2871,6 +3093,7 @@ export async function startWhatsappDirectConnection(options?: {
   }
 
   manualDisconnectFlag = false;
+  lastDisconnectStatusCode = null;
   const myGeneration = ++socketGeneration;
   isStartingSocket = true;
   lastError = null;
@@ -3244,12 +3467,15 @@ export async function startWhatsappDirectConnection(options?: {
         isReconnecting = false;
         isFreshQrPairingInFlight = false;
         requiresQrPairing = false;
+        lastDisconnectStatusCode = null;
         reconnectPausedUntilMs = 0;
         consecutiveSendFailures = 0;
         connectingSinceMs = 0;
         lastInboundFrameAtMs = openNowMs;
         lastActivePingOkAtMs = openNowMs;
         consecutivePingFailures = 0;
+        void acquireWhatsappInstanceLock(0).catch(() => {});
+        startRedisLockRenewal();
         // Only reset reconnect/conflict failure counters once the socket stays stably open for 90s
         // (prevents infinite 440 connectionReplaced ping-pong loops where open briefly fires every 30s).
         stabilityResetTimer = setTimeout(() => {
@@ -3359,6 +3585,7 @@ export async function startWhatsappDirectConnection(options?: {
         }
 
         // Definitive logout ONLY on explicit 401 / DisconnectReason.loggedOut — NEVER wipe creds on temporary network/socket errors!
+        lastDisconnectStatusCode = typeof statusCode === 'number' ? statusCode : null;
         const isDefinitiveLogout =
           statusCode === DisconnectReason.loggedOut || statusCode === 401;
         const isBadSession = statusCode === DisconnectReason.badSession;
@@ -3368,8 +3595,17 @@ export async function startWhatsappDirectConnection(options?: {
           logWa(
             'error',
             'logged-out-401',
-            `Sessão do WhatsApp deslogada definitivamente (código ${reasonCode}${errMessage ? ` — ${errMessage}` : ''}). Apagando credenciais locais/Redis e liberando novo pareamento QR.`,
+            `Sessão do WhatsApp deslogada definitivamente (código ${reasonCode}${errMessage ? ` — ${errMessage}` : ''}). Apagando TODAS as chaves da sessão locais e no Upstash Redis e liberando novo pareamento QR.`,
           );
+          if (revisionBumpTimer) {
+            clearTimeout(revisionBumpTimer);
+            revisionBumpTimer = null;
+          }
+          if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+          }
+          stopRedisLockRenewal();
           isReconnecting = false;
           requiresQrPairing = true;
           reconnectPausedUntilMs = 0;
@@ -3380,7 +3616,7 @@ export async function startWhatsappDirectConnection(options?: {
           firstUnhealthyAtMs = 0;
           clearAuthDir();
           clearLastKnownGoodBundleSnapshot();
-          void deleteWhatsappSessionFromRedis();
+          await purgeAllWhatsappSessionKeysFromRedis().catch(() => {});
           currentStatus = 'disconnected';
           currentQrDataUrl = null;
           currentPairingCode = null;
@@ -3389,11 +3625,11 @@ export async function startWhatsappDirectConnection(options?: {
           connectedAt = null;
           clearGroupsCacheOnDisk();
           groupMetadataCache.clear();
-          lastError = `Sessão deslogada no celular (código ${reasonCode} — loggedOut). Escaneie um novo QR Code para reconectar o WhatsApp.`;
+          lastError = 'Sessão expirada no WhatsApp (401). Gere um novo QR Code para reconectar.';
           recordWhatsappHealthLog(
             'disconnected',
             `Logout definitivo detectado (código ${reasonCode} — loggedOut)`,
-            'Dispositivo desconectado pelo WhatsApp no aparelho. Credenciais limpas; escaneie um novo QR Code para reconectar.',
+            'Sessão expirada no WhatsApp (401). Todas as chaves locais e do Redis foram removidas; gere um novo QR Code para reconectar.',
           );
           notifyStatusChange();
           signalReady();
@@ -3744,9 +3980,18 @@ export async function autoRestoreWhatsappDirectSession(): Promise<{
     return {};
   }
 
-  // Small grace delay on cloud rolling deploys (e.g. Render) so the old instance finishes closing its socket
+  // Grace delay + temporary Redis instance lock on cloud rolling deploys (e.g. Render)
+  // so the previous container finishes SIGTERM sock.end() before the new container connects.
   if (process.env.RENDER || process.env.NODE_ENV === 'production') {
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    if (WA_BOOT_CONNECT_DELAY_MS > 0) {
+      logWa(
+        'info',
+        'boot-grace-delay',
+        `Aguardando ${Math.round(WA_BOOT_CONNECT_DELAY_MS / 1000)}s antes de conectar o WhatsApp no boot (proteção anti-conflito de redeploy no Render).`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, WA_BOOT_CONNECT_DELAY_MS));
+    }
+    await acquireWhatsappInstanceLock(8_000);
   }
 
   // Hydrate persisted health metadata & lastSuccessfulConnectionAt from Upstash Redis (survives Render restarts)
@@ -3759,7 +4004,6 @@ export async function autoRestoreWhatsappDirectSession(): Promise<{
       'Credenciais locais registradas encontradas em disco (AUTH_DIR) — iniciando sessão local sem sobrescrever com WHATSAPP_SESSION_BACKUP.',
     );
     try {
-      saveLastKnownGoodBundleSnapshot(undefined, {force: true, syncRedis: true});
       await startWhatsappDirectConnection({forceFresh: false, requireExistingSession: true});
     } catch {
       // Non-fatal startup restore

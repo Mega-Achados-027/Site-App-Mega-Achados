@@ -12,7 +12,7 @@ export interface TelegramSendResult {
 }
 
 const INVISIBLE_CHARS_RE = /[\u200B-\u200D\uFEFF\r\n\t]/g;
-const NUMERIC_CHAT_ID_RE = /^-?\d{5,20}$/;
+const NUMERIC_CHAT_ID_RE = /^-?\d{4,20}$/;
 const PUBLIC_USERNAME_CHAT_ID_RE = /^@[A-Za-z0-9_]{3,64}$/;
 
 /**
@@ -49,7 +49,13 @@ export function validateTelegramChatId(chatId: string): {valid: boolean; error?:
   if (!chatId) {
     return {
       valid: false,
-      error: 'ID do grupo/canal (chat_id) não informado. Informe ex: -1004466946331 ou @canal.',
+      error: 'ID do grupo/canal (chat_id) não informado. Informe um ID numérico (ex: -1004466946331) ou @usuario.',
+    };
+  }
+  if (/\s/.test(chatId)) {
+    return {
+      valid: false,
+      error: `ID do Grupo/Canal inválido ("${chatId}"): não pode conter espaços. Informe apenas um ID numérico (ex: -1004466946331) ou @usuario começando com @.`,
     };
   }
   if (NUMERIC_CHAT_ID_RE.test(chatId) || PUBLIC_USERNAME_CHAT_ID_RE.test(chatId)) {
@@ -57,7 +63,7 @@ export function validateTelegramChatId(chatId: string): {valid: boolean; error?:
   }
   return {
     valid: false,
-    error: `Formato de chat_id inválido ("${chatId}"). Use um ID numérico (ex: -1004466946331) ou @usuario de canal público.`,
+    error: `ID do Grupo/Canal inválido ("${chatId}"). Aceito apenas ID numérico (ex: -1004466946331) ou @usuario começando com @ sem espaços (verifique se o preenchimento automático do navegador não alterou o campo).`,
   };
 }
 

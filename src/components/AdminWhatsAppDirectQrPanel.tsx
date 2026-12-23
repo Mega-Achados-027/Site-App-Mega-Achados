@@ -155,6 +155,26 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
     }
   }, [status?.connected]);
 
+  // Immediately revoke stale green success banner & purge dead cloud backup whenever backend drops with 401
+  useEffect(() => {
+    if (!status || status.connected) return;
+    const is401Expired =
+      Boolean(status.requiresQrPairing) ||
+      /\b401\b|loggedOut|expirada no WhatsApp/i.test(String(status.lastError || ''));
+    if (!is401Expired) return;
+    setHasCloudBackup(false);
+    void clearWhatsappSessionFromCloud().catch(() => {});
+    setFeedback((prev) => {
+      if (prev?.type === 'success') {
+        return {
+          type: 'error',
+          text: 'Sessão expirada no WhatsApp (401). Gere um novo QR Code para reconectar.',
+        };
+      }
+      return prev;
+    });
+  }, [status?.connected, status?.requiresQrPairing, status?.lastError]);
+
   // Automatically trigger reconnection from local session or cloud backup if disconnected unexpectedly
   useEffect(() => {
     if (!isAdmin || !status) return;
@@ -214,11 +234,18 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
                   text: 'Sessão do WhatsApp restaurada automaticamente a partir da última sincronização na nuvem!',
                 });
                 await fetchStatus();
+              } else if (restored.expired401) {
+                setHasCloudBackup(false);
+                await fetchStatus();
+                setFeedback({
+                  type: 'error',
+                  text: 'Sessão expirada no WhatsApp (401). Gere um novo QR Code para reconectar.',
+                });
               } else if (restored.incompatiblePurged) {
                 setHasCloudBackup(false);
                 await fetchStatus();
                 setFeedback({
-                  type: 'success',
+                  type: 'error',
                   text: 'Um backup antigo com chave incompatível foi limpo automaticamente da nuvem. Escaneie o novo QR Code abaixo uma vez para sincronizar.',
                 });
               }
@@ -316,8 +343,24 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
           forceFresh,
         }),
       });
-      const {data} = await parseSafeJson<WhatsappDirectStatusPayload & {error?: string}>(res);
+      const {data} = await parseSafeJson<
+        WhatsappDirectStatusPayload & {error?: string; expired401?: boolean}
+      >(res);
       if (!res.ok || !data) {
+        if (data && typeof data.status === 'string') {
+          applyStatusUpdate(data);
+        }
+        if (res.status === 401 || data?.expired401) {
+          setHasCloudBackup(false);
+          void clearWhatsappSessionFromCloud().catch(() => {});
+          setFeedback({
+            type: 'error',
+            text:
+              data?.error ||
+              'Sessão expirada no WhatsApp (401). Gere um novo QR Code para reconectar.',
+          });
+          return;
+        }
         setFeedback({
           type: 'error',
           text:
@@ -390,29 +433,59 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
     }
     try {
       const headers = await getAdminAuthHeaders();
-      const result = await restoreWhatsappSessionFromCloud(headers, {force: true});
+      const result = await restoreWhatsappSessionFromCloud(headers, {
+        force: true,
+        allowRedisFallback: true,
+      });
       if (!result.restored) {
+        if (result.expired401) {
+          setHasCloudBackup(false);
+          await fetchStatus();
+          setFeedback({
+            type: 'error',
+            text: 'Sessão expirada no WhatsApp (401). Gere um novo QR Code para reconectar.',
+          });
+          return;
+        }
         if (result.incompatiblePurged) {
           setHasCloudBackup(false);
           await fetchStatus();
           setFeedback({
-            type: 'success',
-            text: 'O backup antigo na nuvem estava com criptografia incompatível e foi limpo automaticamente. Um novo QR Code já está sendo gerado ao lado!',
+            type: 'error',
+            text: 'O backup antigo na nuvem estava com criptografia incompatível e foi limpo automaticamente. Gere um novo QR Code para reconectar.',
           });
           return;
         }
+        if (result.noSession) {
+          setHasCloudBackup(false);
+        }
+        await fetchStatus();
         setFeedback({
           type: 'error',
           text:
             result.error ||
-            'Nenhuma sessão salva encontrada na nuvem. Gere um novo QR Code para conectar.',
+            'Nenhuma sessão válida encontrada no Redis ou na nuvem. Gere um novo QR Code para reconectar.',
         });
         return;
       }
       await fetchStatus();
+      if (
+        result.status?.requiresQrPairing ||
+        /\b401\b|loggedOut/i.test(String(result.status?.lastError || ''))
+      ) {
+        setHasCloudBackup(false);
+        void clearWhatsappSessionFromCloud().catch(() => {});
+        setFeedback({
+          type: 'error',
+          text: 'Sessão expirada no WhatsApp (401). Gere um novo QR Code para reconectar.',
+        });
+        return;
+      }
       setFeedback({
         type: 'success',
-        text: 'Sessão restaurada da nuvem! Reconectando seu WhatsApp automaticamente...',
+        text: result.status?.connected
+          ? 'Sessão restaurada com sucesso! WhatsApp conectado.'
+          : 'Sessão restaurada da nuvem! Validando conexão com o WhatsApp...',
       });
     } catch (err) {
       setFeedback({
@@ -1061,7 +1134,11 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
           </div>
         )}
 
-        {(feedback || (status?.lastError && !isConnected && !restoringFromCloud && !(hasCloudBackup && cloudHealAttemptsRef.current < 2))) && (
+        {(feedback ||
+          (status?.lastError &&
+            !isConnected &&
+            !restoringFromCloud &&
+            (Boolean(status.requiresQrPairing) || !(hasCloudBackup && cloudHealAttemptsRef.current < 2)))) && (
           <div
             className={`mt-4 p-3 rounded-xl border text-xs leading-relaxed flex items-start gap-2 ${
               feedback?.type === 'success'

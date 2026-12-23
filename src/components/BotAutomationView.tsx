@@ -226,21 +226,57 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
   // Telegram Group/Channel auto-dispatch config (receives same offers as WhatsApp)
   const [tgGroupEnabled, setTgGroupEnabled] = useState(Boolean(botConfig.telegramGroupEnabled));
   const [tgBotTokenInput, setTgBotTokenInput] = useState('');
+  const [tgTokenConfiguredLive, setTgTokenConfiguredLive] = useState(
+    Boolean(botConfig.telegramBotTokenConfigured),
+  );
   const [tgChatId, setTgChatId] = useState(botConfig.telegramChatId || '');
   const [tgGroupName, setTgGroupName] = useState(botConfig.telegramGroupName || '');
+  const [tgInputsUnlocked, setTgInputsUnlocked] = useState(false);
   const [savingTgGroup, setSavingTgGroup] = useState(false);
   const [testingTgGroup, setTestingTgGroup] = useState(false);
   const [tgGroupFeedback, setTgGroupFeedback] = useState<{ok: boolean; text: string} | null>(null);
 
   useEffect(() => {
     setTgGroupEnabled(Boolean(botConfig.telegramGroupEnabled));
+    setTgTokenConfiguredLive(Boolean(botConfig.telegramBotTokenConfigured));
     setTgChatId(botConfig.telegramChatId || '');
     setTgGroupName(botConfig.telegramGroupName || '');
   }, [
     botConfig.telegramGroupEnabled,
+    botConfig.telegramBotTokenConfigured,
     botConfig.telegramChatId,
     botConfig.telegramGroupName,
   ]);
+
+  // Load real persisted Telegram config directly from backend (Redis + env fallback) on panel mount
+  useEffect(() => {
+    if (!isAdmin) return;
+    let active = true;
+    void (async () => {
+      try {
+        const headers = await getAdminAuthHeaders();
+        const resp = await fetch('/api/admin/telegram-group/config', {headers});
+        if (!resp.ok || !active) return;
+        const data = (await resp.json()) as {
+          ok?: boolean;
+          enabled?: boolean;
+          botTokenConfigured?: boolean;
+          chatId?: string;
+          chatName?: string;
+        };
+        if (!active || !data?.ok) return;
+        setTgGroupEnabled(Boolean(data.enabled));
+        setTgTokenConfiguredLive(Boolean(data.botTokenConfigured));
+        setTgChatId(String(data.chatId || ''));
+        setTgGroupName(String(data.chatName || ''));
+      } catch {
+        // Non-fatal: fallback to botConfig props
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [isAdmin, getAdminAuthHeaders]);
 
   useEffect(() => {
     if (!waFieldsDirty) {
@@ -867,9 +903,15 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
         body: JSON.stringify(payload),
       });
       const rawText = await resp.text();
-      let data: {error?: string} = {};
+      let data: {
+        error?: string;
+        telegramBotTokenConfigured?: boolean;
+        telegramChatId?: string;
+        telegramGroupName?: string;
+        telegramGroupEnabled?: boolean;
+      } = {};
       try {
-        data = rawText ? (JSON.parse(rawText) as {error?: string}) : {};
+        data = rawText ? (JSON.parse(rawText) as typeof data) : {};
       } catch {
         data = {};
       }
@@ -882,8 +924,20 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
         });
         return;
       }
-      setTgChatId(cleanedChatId);
-      setTgGroupName(cleanedGroupName);
+      setTgChatId(typeof data.telegramChatId === 'string' ? data.telegramChatId : cleanedChatId);
+      setTgGroupName(
+        typeof data.telegramGroupName === 'string' ? data.telegramGroupName : cleanedGroupName,
+      );
+      if (typeof data.telegramGroupEnabled === 'boolean') {
+        setTgGroupEnabled(data.telegramGroupEnabled);
+      }
+      if (typeof data.telegramBotTokenConfigured === 'boolean') {
+        setTgTokenConfiguredLive(data.telegramBotTokenConfigured);
+      } else if (clearToken) {
+        setTgTokenConfiguredLive(false);
+      } else if (cleanedToken) {
+        setTgTokenConfiguredLive(true);
+      }
       setTgBotTokenInput('');
       if (isAdmin) {
         void saveBotIntegrationToCloud(headers).catch(() => {});
@@ -891,8 +945,8 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
       setTgGroupFeedback({
         ok: true,
         text: clearToken
-          ? 'Token do bot do Telegram removido com segurança e sincronizado na nuvem.'
-          : 'Configuração do grupo/canal do Telegram salva no servidor e sincronizada na nuvem!',
+          ? 'Token do bot do Telegram removido com segurança no Redis e na nuvem.'
+          : 'Configuração do grupo/canal do Telegram salva definitivamente no Upstash Redis!',
       });
     } catch (err) {
       setTgGroupFeedback({
@@ -912,7 +966,7 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
     const cleanedChatId = cleanTelegramInput(tgChatId);
     const cleanedGroupName = tgGroupName.trim();
 
-    if (!cleanedToken && !botConfig.telegramBotTokenConfigured) {
+    if (!cleanedToken && !tgTokenConfiguredLive) {
       setTgGroupFeedback({
         ok: false,
         text: 'Token não informado. Cole o token do @BotFather no campo acima ou salve um token primeiro.',
@@ -2642,13 +2696,13 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
             <div className="flex items-center justify-between gap-2 mb-1">
               <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-1.5">
                 <span>Token do Bot (@BotFather)</span>
-                {botConfig.telegramBotTokenConfigured && (
+                {tgTokenConfiguredLive && (
                   <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
-                    ✓ preenchido
+                    ✓ salvo no Redis
                   </span>
                 )}
               </label>
-              {botConfig.telegramBotTokenConfigured && (
+              {tgTokenConfiguredLive && (
                 <button
                   type="button"
                   disabled={savingTgGroup}
@@ -2660,9 +2714,15 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
               )}
             </div>
             <input
-              type="password"
-              name="telegram_bot_api_key_custom"
+              type="text"
+              name="tg_cfg_alpha_91"
               autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              readOnly={!tgInputsUnlocked}
+              onFocus={() => setTgInputsUnlocked(true)}
+              onPointerDown={() => setTgInputsUnlocked(true)}
               data-lpignore="true"
               data-1p-ignore="true"
               data-bwignore="true"
@@ -2670,15 +2730,17 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
               value={tgBotTokenInput}
               onChange={(e) => setTgBotTokenInput(e.target.value)}
               placeholder={
-                botConfig.telegramBotTokenConfigured
-                  ? '••••••• (preenchido — deixe em branco para manter)'
+                tgTokenConfiguredLive
+                  ? '••••••• (salvo — deixe em branco para manter)'
                   : '123456789:AAH...'
               }
-              className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs font-mono text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400"
+              className={`w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0C10] text-xs font-mono text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-600 dark:focus:ring-yellow-400 ${
+                tgBotTokenInput ? '[-webkit-text-security:disc]' : ''
+              }`}
             />
-            {botConfig.telegramBotTokenConfigured && (
+            {tgTokenConfiguredLive && (
               <p className="mt-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-                ✓ preenchido — deixe em branco para manter o token salvo no servidor.
+                ✓ preenchido — deixe em branco para manter o token salvo no Redis.
               </p>
             )}
           </div>
@@ -2689,8 +2751,14 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
             </label>
             <input
               type="text"
-              name="telegram_channel_id_custom"
+              name="tg_cfg_beta_42"
               autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              readOnly={!tgInputsUnlocked}
+              onFocus={() => setTgInputsUnlocked(true)}
+              onPointerDown={() => setTgInputsUnlocked(true)}
               data-lpignore="true"
               data-1p-ignore="true"
               data-bwignore="true"
@@ -2708,8 +2776,14 @@ export const BotAutomationView: React.FC<BotAutomationViewProps> = ({
             </label>
             <input
               type="text"
-              name="telegram_channel_label_custom"
+              name="tg_cfg_gamma_73"
               autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              readOnly={!tgInputsUnlocked}
+              onFocus={() => setTgInputsUnlocked(true)}
+              onPointerDown={() => setTgInputsUnlocked(true)}
               data-lpignore="true"
               data-1p-ignore="true"
               data-bwignore="true"

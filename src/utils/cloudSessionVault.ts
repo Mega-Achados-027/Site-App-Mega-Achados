@@ -196,10 +196,23 @@ export async function readWhatsappSessionFromCloud(): Promise<CloudWhatsappBacku
 
 export async function restoreWhatsappSessionFromCloud(
   authHeaders: Record<string, string>,
-  options?: {force?: boolean},
-): Promise<{restored: boolean; incompatiblePurged?: boolean; groupJid?: string; error?: string}> {
+  options?: {force?: boolean; allowRedisFallback?: boolean},
+): Promise<{
+  restored: boolean;
+  incompatiblePurged?: boolean;
+  expired401?: boolean;
+  noSession?: boolean;
+  groupJid?: string;
+  status?: {
+    status?: string;
+    connected?: boolean;
+    requiresQrPairing?: boolean;
+    lastError?: string | null;
+  };
+  error?: string;
+}> {
   const saved = await readWhatsappSessionFromCloud();
-  if (!saved) return {restored: false};
+  if (!saved && !options?.allowRedisFallback) return {restored: false, noSession: true};
 
   try {
     const res = await fetch('/api/admin/whatsapp-direct/restore-session', {
@@ -208,18 +221,52 @@ export async function restoreWhatsappSessionFromCloud(
         ...authHeaders,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({
-        bundle: saved.sessionBundle,
-        groupJid: saved.groupJid,
-        groupName: saved.groupName,
-        force: Boolean(options?.force),
-      }),
+      body: JSON.stringify(
+        saved
+          ? {
+              bundle: saved.sessionBundle,
+              groupJid: saved.groupJid,
+              groupName: saved.groupName,
+              force: Boolean(options?.force),
+            }
+          : {
+              fromRedis: true,
+              force: Boolean(options?.force),
+            },
+      ),
     });
-    const data = (await res.json()) as {
+    const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
       incompatibleBundle?: boolean;
+      expired401?: boolean;
+      noSession?: boolean;
       error?: string;
+      status?: {
+        status?: string;
+        connected?: boolean;
+        requiresQrPairing?: boolean;
+        lastError?: string | null;
+      };
     };
+
+    const statusLooks401 =
+      Boolean(data.expired401) ||
+      res.status === 401 ||
+      Boolean(data.status?.requiresQrPairing) ||
+      /\b401\b|loggedOut|expirada no WhatsApp/i.test(
+        `${data.error || ''} ${data.status?.lastError || ''}`,
+      );
+
+    if (statusLooks401) {
+      await clearWhatsappSessionFromCloud().catch(() => {});
+      return {
+        restored: false,
+        expired401: true,
+        status: data.status,
+        error: 'Sessão expirada no WhatsApp (401). Gere um novo QR Code para reconectar.',
+      };
+    }
+
     if (!res.ok || !data.ok) {
       const errMsg = String(data.error || `HTTP ${res.status}`);
       const isIncompatibleCipher =
@@ -232,13 +279,30 @@ export async function restoreWhatsappSessionFromCloud(
         return {
           restored: false,
           incompatiblePurged: true,
+          status: data.status,
           error:
             'O backup antigo na nuvem estava com criptografia incompatível e foi limpo automaticamente. Um novo QR Code já está sendo preparado.',
         };
       }
-      return {restored: false, error: errMsg};
+      return {
+        restored: false,
+        noSession: Boolean(data.noSession) || res.status === 404,
+        status: data.status,
+        error: errMsg,
+      };
     }
-    return {restored: true, groupJid: saved.groupJid};
+
+    if (data.status && !data.status.connected && data.status.status === 'disconnected') {
+      return {
+        restored: false,
+        status: data.status,
+        error:
+          data.status.lastError ||
+          'Não foi possível reconectar com a sessão salva. Gere um novo QR Code para reconectar.',
+      };
+    }
+
+    return {restored: true, groupJid: saved?.groupJid, status: data.status};
   } catch (err) {
     return {
       restored: false,

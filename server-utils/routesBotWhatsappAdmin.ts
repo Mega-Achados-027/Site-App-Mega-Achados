@@ -51,7 +51,9 @@ import {
 import {checkAndReserveProductForPost} from './postedProductDedupStore.ts';
 import {
   isBotPanelConfigHydratedFromRedis,
+  loadTelegramConfigFromRedis,
   saveBotPanelConfigToRedis,
+  saveTelegramConfigToRedis,
 } from './redisConfigStore.ts';
 import type {RadarDealsEngine} from './radarDealsEngine.ts';
 import {
@@ -106,6 +108,7 @@ import {
   pollWhatsappDirectChannels,
   pruneWhatsappHealthLogsByRetention,
   resolveWhatsappDirectChannel,
+  restoreWhatsappDirectSessionFromRedis,
   runWhatsappDirectHealthCheck,
   sendWhatsappDirectToGroup,
   sendWhatsappDirectToPhone,
@@ -173,6 +176,8 @@ export function registerBotWhatsappAdminRoutes(
     ok: boolean;
     alreadyActive?: boolean;
     incompatibleBundle?: boolean;
+    expired401?: boolean;
+    noSession?: boolean;
     status: ReturnType<typeof getWhatsappDirectStatus>;
     restoredMeta?: {groupJid?: string; groupName?: string};
     error?: string;
@@ -373,7 +378,13 @@ export function registerBotWhatsappAdminRoutes(
       return;
     }
 
-    const existingTelegramToken = sanitizeTelegramToken(state.botConfig.telegramBotToken);
+    let existingTelegramToken = sanitizeTelegramToken(state.botConfig.telegramBotToken);
+    if (touchesTelegramSettings && !existingTelegramToken && body.clearTelegramBotToken !== true) {
+      const redisTg = await loadTelegramConfigFromRedis().catch(() => null);
+      if (redisTg?.botToken) {
+        existingTelegramToken = sanitizeTelegramToken(redisTg.botToken);
+      }
+    }
     let nextTelegramBotToken = existingTelegramToken;
     if (body.clearTelegramBotToken === true) {
       nextTelegramBotToken = '';
@@ -382,7 +393,7 @@ export function registerBotWhatsappAdminRoutes(
       if (incomingToken.length > 0) {
         nextTelegramBotToken = incomingToken;
       }
-      // If incomingToken is empty, preserve existingTelegramToken instead of wiping it
+      // If incomingToken is empty, preserve existingTelegramToken (from memory or Redis) instead of wiping it
     }
 
     let nextTelegramChatId = sanitizeTelegramChatId(state.botConfig.telegramChatId);
@@ -713,6 +724,20 @@ export function registerBotWhatsappAdminRoutes(
       saveState(state);
       broadcast('bot:updated', state.botConfig);
     }
+    if (touchesTelegramSettings) {
+      const savedTg = await saveTelegramConfigToRedis({
+        enabled: nextTelegramGroupEnabled,
+        botToken: nextTelegramBotToken,
+        chatId: nextTelegramChatId,
+        chatName: nextTelegramGroupName,
+        clearBotToken: body.clearTelegramBotToken === true,
+      }).catch(() => null);
+      if (savedTg?.config?.botToken && !state.botConfig.telegramBotToken && body.clearTelegramBotToken !== true) {
+        state.botConfig.telegramBotToken = savedTg.config.botToken;
+        state.botConfig.telegramBotTokenConfigured = true;
+        saveState(state);
+      }
+    }
     if (
       touchesIntegrationSettings ||
       body.whatsappGroupJid !== undefined ||
@@ -813,6 +838,44 @@ export function registerBotWhatsappAdminRoutes(
         whatsappQueueStatus: whatsappEngine.getWhatsappQueueStatus(),
       });
     }
+  });
+
+  app.get('/api/admin/telegram-group/config', async (req, res) => {
+    if (!(await verifyAdminRequest(req))) {
+      res.status(401).json({
+        ok: false,
+        error: 'Acesso restrito ao administrador autenticado.',
+      });
+      return;
+    }
+
+    const state = getState();
+    const envDefaults = resolveBotIntegrationEnvDefaults();
+    let botToken = sanitizeTelegramToken(state.botConfig.telegramBotToken);
+    let chatId = sanitizeTelegramChatId(state.botConfig.telegramChatId);
+    let chatName = String(state.botConfig.telegramGroupName || '').trim().slice(0, 100);
+    let enabled = Boolean(state.botConfig.telegramGroupEnabled);
+
+    if (!botToken || !chatId) {
+      const redisTg = await loadTelegramConfigFromRedis().catch(() => null);
+      if (redisTg) {
+        if (!botToken && redisTg.botToken) botToken = redisTg.botToken;
+        if (!chatId && redisTg.chatId) chatId = redisTg.chatId;
+        if (!chatName && redisTg.chatName) chatName = redisTg.chatName;
+        if (!enabled && redisTg.enabled) enabled = redisTg.enabled;
+      }
+      if (!botToken && envDefaults.telegramBotToken) botToken = envDefaults.telegramBotToken;
+      if (!chatId && envDefaults.telegramChatId) chatId = envDefaults.telegramChatId;
+      if (!chatName && envDefaults.telegramGroupName) chatName = envDefaults.telegramGroupName;
+    }
+
+    res.json({
+      ok: true,
+      enabled,
+      botTokenConfigured: botToken.length > 0,
+      chatId,
+      chatName,
+    });
   });
 
   app.post('/api/admin/telegram-group/test', async (req, res) => {
@@ -2440,6 +2503,20 @@ export function registerBotWhatsappAdminRoutes(
           setTimeout(() => resolve(getWhatsappDirectStatus()), 12_000),
         ),
       ]);
+      const expired401 =
+        !forceFresh &&
+        !status.connected &&
+        (Boolean(status.requiresQrPairing) ||
+          /\b401\b|loggedOut|expirada no WhatsApp/i.test(String(status.lastError || '')));
+      if (expired401) {
+        res.status(401).json({
+          ...status,
+          ok: false,
+          expired401: true,
+          error: 'Sessão expirada no WhatsApp (401). Gere um novo QR Code para reconectar.',
+        });
+        return;
+      }
       res.json(status);
     } catch (err) {
       res.status(500).json({
@@ -2608,10 +2685,7 @@ export function registerBotWhatsappAdminRoutes(
     }
     const bundle = typeof req.body?.bundle === 'string' ? req.body.bundle.trim() : '';
     const force = Boolean(req.body?.force);
-    if (!bundle) {
-      res.status(400).json({ok: false, error: 'Backup de sessão não informado.'});
-      return;
-    }
+    const fromRedis = Boolean(req.body?.fromRedis) || !bundle;
     try {
       const state = getState();
       const restoredGroupJid =
@@ -2629,7 +2703,11 @@ export function registerBotWhatsappAdminRoutes(
       }
 
       if (!whatsappRestoreInFlight) {
-        whatsappRestoreInFlight = importWhatsappDirectSessionBundle(bundle, {force}).finally(() => {
+        whatsappRestoreInFlight = (
+          fromRedis && !bundle
+            ? restoreWhatsappDirectSessionFromRedis({force})
+            : importWhatsappDirectSessionBundle(bundle, {force})
+        ).finally(() => {
           whatsappRestoreInFlight = null;
         });
       }
@@ -2645,10 +2723,17 @@ export function registerBotWhatsappAdminRoutes(
         void whatsappEngine.runWhatsappGroupQueueWorker();
       }
       if (!imported.ok) {
-        res.status(400).json({
+        const httpCode = imported.expired401 ? 401 : imported.noSession ? 404 : 400;
+        res.status(httpCode).json({
           ok: false,
+          expired401: Boolean(imported.expired401),
+          noSession: Boolean(imported.noSession),
           incompatibleBundle: Boolean(imported.incompatibleBundle),
-          error: imported.error,
+          error:
+            imported.error ||
+            (imported.expired401
+              ? 'Sessão expirada no WhatsApp (401). Gere um novo QR Code para reconectar.'
+              : 'Não foi possível restaurar a sessão do WhatsApp.'),
           status: {...imported.status, serverBootId},
         });
         return;
@@ -3253,6 +3338,14 @@ export function registerBotWhatsappAdminRoutes(
 
     saveState(state);
     persistCurrentMirrorSnapshotToDisk();
+    if (nextTelegramBotToken || nextTelegramChatId || nextTelegramGroupName) {
+      void saveTelegramConfigToRedis({
+        enabled: nextTelegramGroupEnabled,
+        botToken: nextTelegramBotToken,
+        chatId: nextTelegramChatId,
+        chatName: nextTelegramGroupName,
+      }).catch(() => {});
+    }
     broadcast('bot:updated', state.botConfig);
 
     if (

@@ -27,14 +27,19 @@ import {
 } from './server-utils/radarStateUtils.ts';
 import {
   applyPersistedBotPanelConfig,
+  applyPersistedTelegramConfig,
   isBotPanelConfigHydratedFromRedis,
   loadBotPanelConfigFromRedis,
   loadStoresConfigFromRedis,
+  loadTelegramConfigFromRedis,
   mergeStoresWithRedisPriority,
 } from './server-utils/redisConfigStore.ts';
 import {registerBotWhatsappAdminRoutes} from './server-utils/routesBotWhatsappAdmin.ts';
 import {registerCatalogRadarRoutes} from './server-utils/routesCatalogRadar.ts';
-import {createStatePersistence} from './server-utils/statePersistence.ts';
+import {
+  createStatePersistence,
+  resolveBotIntegrationEnvDefaults,
+} from './server-utils/statePersistence.ts';
 import {isStoreSearchUrl} from './server-utils/storeCatalogData.ts';
 import {
   autoRestoreWhatsappDirectSession,
@@ -411,12 +416,14 @@ radarEngine.pruneExpiredAndInvalidDeals(false);
 // --- Express, WebSocket & Background Scheduler ---
 
 async function startServer() {
-  // Hydrate stores:config and bot:panel:config from Upstash Redis BEFORE serving requests or running Radar
+  // Hydrate stores:config, bot:panel:config and telegram:config from Upstash Redis BEFORE serving requests or running Radar
   try {
-    const [redisStores, redisBotPanel] = await Promise.all([
+    const [redisStores, redisBotPanel, redisTelegram] = await Promise.all([
       loadStoresConfigFromRedis(),
       loadBotPanelConfigFromRedis(),
+      loadTelegramConfigFromRedis(),
     ]);
+    const envBotDefaults = resolveBotIntegrationEnvDefaults();
     if (redisStores && redisStores.length > 0) {
       state.stores = mergeStoresWithRedisPriority(state.stores, redisStores);
       for (const store of state.stores) {
@@ -437,7 +444,15 @@ async function startServer() {
         `[RedisConfig] bot:panel:config carregado do Upstash Redis (webhook=${state.botConfig.whatsappWebhookUrl ? 'definido' : 'vazio'}, groupJid=${state.botConfig.whatsappGroupJid ? 'definido' : 'vazio'}).`,
       );
     }
-    if (redisStores || redisBotPanel) {
+    state.botConfig = applyPersistedTelegramConfig(
+      state.botConfig,
+      redisTelegram,
+      envBotDefaults,
+    );
+    console.log(
+      `[RedisConfig] telegram:config hidratado (origem=${redisTelegram ? 'Upstash Redis' : envBotDefaults.hasEnvTelegramBotToken || envBotDefaults.hasEnvTelegramChatId ? 'Env Fallback' : 'local/vazio'} | ativo=${state.botConfig.telegramGroupEnabled ? 'sim' : 'não'} | token=${state.botConfig.telegramBotTokenConfigured ? 'OK' : 'vazio'} | chatId=${state.botConfig.telegramChatId || 'vazio'}).`,
+    );
+    if (redisStores || redisBotPanel || redisTelegram) {
       saveState(state);
     }
   } catch (err) {
@@ -1289,14 +1304,16 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     if (isShuttingDown) return;
     isShuttingDown = true;
     console.log(
-      `[${formatBrasiliaTimestamp()}] [Server] Sinal ${signal} recebido — encerrando socket WhatsApp e salvando estado.`,
+      `[${formatBrasiliaTimestamp()}] [Server] Sinal ${signal} recebido — encerrando socket WhatsApp (sem logout/sem apagar Redis) e salvando estado.`,
     );
-    gracefulShutdownWhatsappDirect();
     flushStateSync();
     flushCustomerWatchesSync();
-    setTimeout(() => {
+    void Promise.race([
+      gracefulShutdownWhatsappDirect().catch(() => {}),
+      new Promise<void>((resolve) => setTimeout(resolve, 1_500)),
+    ]).finally(() => {
       process.exit(0);
-    }, 150).unref();
+    });
   });
 }
 
