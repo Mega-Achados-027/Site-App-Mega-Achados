@@ -13,7 +13,7 @@ export default defineConfig(() => {
       VitePWA({
         registerType: 'autoUpdate',
         injectRegister: false,
-        includeAssets: ['favicon.png', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
+        includeAssets: ['apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png', 'icon.svg'],
         manifest: {
           id: '/',
           name: 'Mega Achados 027 — Bot de Promoções',
@@ -50,9 +50,24 @@ export default defineConfig(() => {
           skipWaiting: true,
           clientsClaim: true,
           cleanupOutdatedCaches: true,
-          maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          navigateFallbackDenylist: [/^\/api\//, /^\/ws/, /^\/__\//],
+          maximumFileSizeToCacheInBytes: 512 * 1024,
+          globPatterns: [
+            'index.html',
+            'assets/*.css',
+            'manifest.webmanifest',
+            'pwa-*.png',
+            'apple-touch-icon.png',
+            'icon.svg',
+          ],
+          globIgnores: [
+            'assets/aistudio/**',
+            'downloads/**',
+            'favicon.png',
+            '**/vendor-charts*.js',
+            '**/app-bot-automation*.js',
+            '**/app-comparison-views*.js',
+          ],
+          navigateFallbackDenylist: [/^\/api\//, /^\/ws/, /^\/__\//, /^\/health$/],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

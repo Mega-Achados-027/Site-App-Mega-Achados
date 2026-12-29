@@ -568,11 +568,11 @@ export function useCloudSessionSync() {
     window.addEventListener('online', handleVisibilityOrOnline);
     document.addEventListener('visibilitychange', handleVisibilityOrOnline);
 
-    // Periodic sync every 90s ONLY while tab is visible to conserve Render bandwidth
+    // Periodic sync every 3 minutes ONLY while tab is visible to conserve Render bandwidth
     const interval = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void runSync(false);
-    }, 90_000);
+    }, 180_000);
 
     return () => {
       cancelled = true;

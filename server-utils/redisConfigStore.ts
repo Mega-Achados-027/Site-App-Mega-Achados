@@ -578,3 +578,36 @@ export function applyPersistedTelegramConfig(
     telegramGroupName: resolvedChatName,
   };
 }
+
+export async function getJsonCacheFromRedis<T>(key: string): Promise<T | null> {
+  const safeKey = String(key || '').trim();
+  if (!safeKey) return null;
+  const res = await runUpstashConfigCmd(['GET', safeKey]);
+  if (!res.ok || typeof res.result !== 'string' || !res.result.trim()) {
+    return null;
+  }
+  try {
+    return JSON.parse(res.result) as T;
+  } catch {
+    return null;
+  }
+}
+
+export async function setJsonCacheInRedis(
+  key: string,
+  value: unknown,
+  ttlSec: number,
+): Promise<boolean> {
+  const safeKey = String(key || '').trim();
+  const safeTtl = Math.max(10, Math.min(86_400, Math.round(ttlSec || 60)));
+  if (!safeKey) return false;
+  try {
+    const serialized = JSON.stringify(value);
+    if (serialized.length > 512_000) return false;
+    const res = await runUpstashConfigCmd(['SET', safeKey, serialized, 'EX', safeTtl]);
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+

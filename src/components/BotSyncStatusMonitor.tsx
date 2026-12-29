@@ -39,7 +39,7 @@ interface BotPingResponse {
   serverInternalMs: number;
 }
 
-const PING_INTERVAL_MS = 10000;
+const PING_INTERVAL_MS = 60_000;
 const MAX_SAMPLES = 16;
 
 interface BotSyncStatusMonitorProps {
@@ -124,6 +124,7 @@ export const BotSyncStatusMonitor: React.FC<BotSyncStatusMonitorProps> = ({
   useEffect(() => {
     void executePing();
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void executePing();
     }, PING_INTERVAL_MS);
     return () => window.clearInterval(timer);

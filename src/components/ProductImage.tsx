@@ -89,7 +89,6 @@ export function buildImageCandidateChain(rawSrc?: string | null): string[] {
     return [normalized];
   }
 
-  const proxyOf = (url: string) => `/api/image-proxy?url=${encodeURIComponent(url)}`;
   const candidates: string[] = [];
 
   if (/^https:\/\/i\.promobit\.com\.br\//i.test(normalized)) {
@@ -105,9 +104,9 @@ export function buildImageCandidateChain(rawSrc?: string | null): string[] {
       /^https:\/\/i\.promobit\.com\.br\/268\//i,
       'https://i.promobit.com.br/',
     );
-    candidates.push(url300, proxyOf(url300), proxyOf(url268), proxyOf(urlOrig));
+    candidates.push(url300, url268, urlOrig);
   } else {
-    candidates.push(normalized, proxyOf(normalized));
+    candidates.push(normalized);
   }
 
   return Array.from(new Set(candidates));

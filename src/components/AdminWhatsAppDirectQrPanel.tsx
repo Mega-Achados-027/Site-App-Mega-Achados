@@ -139,7 +139,7 @@ export const AdminWhatsAppDirectQrPanel: React.FC<AdminWhatsAppDirectQrPanelProp
     const isBusyConnecting = status.status === 'connecting' || status.status === 'qr_ready';
     const hasRecoverable = !status.connected && (status.hasLocalSession || hasCloudBackup);
     if (!isBusyConnecting && !hasRecoverable) return;
-    const intervalMs = isBusyConnecting ? 3500 : 12000;
+    const intervalMs = isBusyConnecting ? 6000 : 30000;
     const timer = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void fetchStatus();

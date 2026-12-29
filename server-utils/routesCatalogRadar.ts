@@ -50,8 +50,12 @@ import {
   syncDealsIntoRadarProducts,
 } from './radarStateUtils.ts';
 import {buildValidStoreSearchUrl, matchConfiguredStore} from './storeCatalogData.ts';
-import {saveStoresConfigToRedis} from './redisConfigStore.ts';
-import {canonicalizeDirectStoreProductUrl, isSafePublicRetailHost} from './storeScrapers.ts';
+import {
+  getJsonCacheFromRedis,
+  saveStoresConfigToRedis,
+  setJsonCacheInRedis,
+} from './redisConfigStore.ts';
+import {canonicalizeDirectStoreProductUrl} from './storeScrapers.ts';
 import {
   canAutoHealWhatsappDirect,
   ensureWhatsappDirectConnected,
@@ -65,7 +69,7 @@ export interface CatalogRadarRoutesContext {
   getState: () => AppStateSnapshot;
   saveState: (nextState: AppStateSnapshot) => void;
   broadcast: (type: string, payload: unknown) => void;
-  getPublicStatePayload: (options?: {dealsLimit?: number}) => AppStateSnapshot;
+  getPublicStatePayload: (options?: {dealsLimit?: number; dealsPage?: number}) => AppStateSnapshot;
   customerWatchesDb: CustomerWatchesDatabase;
   radarEngine: RadarDealsEngine;
   whatsappEngine: WhatsappDispatchEngine;
@@ -79,38 +83,6 @@ export interface CatalogRadarRoutesContext {
     opts?: {recipientOverride?: string; webhookOverride?: string},
   ) => Promise<{ok: boolean; detail: string}>;
 }
-
-const ALLOWED_IMAGE_PROXY_HOSTS = new Set([
-  'i.promobit.com.br',
-  'image.zst.com.br',
-  'i.zst.com.br',
-  's.zst.com.br',
-  'images.kabum.com.br',
-  'images0.kabum.com.br',
-  'images1.kabum.com.br',
-  'images2.kabum.com.br',
-  'images3.kabum.com.br',
-  'images4.kabum.com.br',
-  'images5.kabum.com.br',
-  'images6.kabum.com.br',
-  'images7.kabum.com.br',
-  'images8.kabum.com.br',
-  'images9.kabum.com.br',
-  'm.media-amazon.com',
-  'images-na.ssl-images-amazon.com',
-  'http2.mlstatic.com',
-  'a-static.mlcdn.com.br',
-  'cf.shopee.com.br',
-  'down-br.img.susercontent.com',
-  'imgs.casasbahia.com.br',
-  'imgs.extra.com.br',
-  'imgs.pontofrio.com.br',
-  'ae01.alicdn.com',
-  'static.netshoes.com.br',
-  'imgcentauro-a.akamaihd.net',
-  'images.tcdn.com.br',
-  'lh3.googleusercontent.com',
-]);
 
 const AFFILIATE_EXPAND_ALLOWED_HOSTS = new Set([
   'meli.la',
@@ -139,17 +111,9 @@ const AFFILIATE_EXPAND_ALLOWED_HOSTS = new Set([
   'www.awin1.com',
 ]);
 
-function isAllowedImageProxyUrl(rawUrl: string): URL | null {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
-    const host = parsed.hostname.toLowerCase();
-    if (!isSafePublicRetailHost(host)) return null;
-    if (!ALLOWED_IMAGE_PROXY_HOSTS.has(host)) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
+function buildWeakEtag(payloadJson: string): string {
+  const hash = crypto.createHash('sha1').update(payloadJson).digest('hex').slice(0, 16);
+  return `W/"${hash}"`;
 }
 
 export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRadarRoutesContext) {
@@ -167,32 +131,150 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
     dispatchTargetPriceEmailAlert,
   } = ctx;
 
-  // --- Direct Image Redirect (avoids proxying image binaries through Render bandwidth) ---
+  // --- Image Proxy Disabled (all images load directly from store CDNs, 0 bytes proxied by Render) ---
 
-  app.get('/api/image-proxy', (req, res) => {
-    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
-    const parsedUrl = isAllowedImageProxyUrl(rawUrl);
-    if (!parsedUrl) {
-      res.status(400).send('Invalid or unsupported image host');
-      return;
-    }
+  app.get('/api/image-proxy', (_req, res) => {
     res.setHeader('Cache-Control', 'public, max-age=86400');
-    res.redirect(302, parsedUrl.toString());
+    res.status(410).type('text/plain').send('Image proxy disabled; load store image URL directly.');
   });
 
-  // --- State, Radar, Deals & Coupons ---
+  // --- State, Paginated Deals & Meta (with in-memory + Upstash Redis TTL cache & ETag/304) ---
+
+  const STATE_CACHE_TTL_MS = 30_000;
+  const stateResponseCache = new Map<
+    string,
+    {fingerprint: string; expiresAt: number; json: string; etag: string}
+  >();
+
+  const DEALS_CACHE_TTL_MS = 30_000;
+  const DEALS_REDIS_TTL_SEC = 60;
+  const dealsPageMemoryCache = new Map<
+    string,
+    {fingerprint: string; expiresAt: number; json: string; etag: string}
+  >();
+
+  function getDealsStateFingerprint(): string {
+    const st = getState();
+    const firstDealId = st.announcedDeals[0]?.id || '';
+    return [
+      st.announcedDeals.length,
+      firstDealId,
+      st.products.length,
+      st.coupons.length,
+      st.dealFeedMeta?.lastPublishedAt || '',
+      st.dealFeedMeta?.lastScanCompletedAt || '',
+      st.botConfig.enabled ? '1' : '0',
+    ].join('|');
+  }
 
   app.get('/api/state', (req, res) => {
     radarEngine.pruneExpiredAndInvalidDeals(false);
     const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
-    res.setHeader('Cache-Control', 'public, max-age=60');
-    res.json(
-      getPublicStatePayload(
-        typeof rawLimit === 'number' && Number.isFinite(rawLimit)
-          ? {dealsLimit: rawLimit}
-          : undefined,
-      ),
-    );
+    const rawPage = typeof req.query.page === 'string' ? Number(req.query.page) : undefined;
+    const limit =
+      typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+        ? Math.max(1, Math.min(50, Math.round(rawLimit)))
+        : 30;
+    const page =
+      typeof rawPage === 'number' && Number.isFinite(rawPage)
+        ? Math.max(1, Math.round(rawPage))
+        : 1;
+
+    const cacheKey = `${page}:${limit}`;
+    const fingerprint = getDealsStateFingerprint();
+    const now = Date.now();
+    let cached = stateResponseCache.get(cacheKey);
+    if (!cached || cached.fingerprint !== fingerprint || cached.expiresAt <= now) {
+      const payload = getPublicStatePayload({dealsLimit: limit, dealsPage: page});
+      const json = JSON.stringify(payload);
+      const etag = buildWeakEtag(json);
+      cached = {fingerprint, expiresAt: now + STATE_CACHE_TTL_MS, json, etag};
+      if (stateResponseCache.size > 24) stateResponseCache.clear();
+      stateResponseCache.set(cacheKey, cached);
+    }
+
+    res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=120');
+    res.setHeader('ETag', cached.etag);
+    if (req.headers['if-none-match'] === cached.etag) {
+      res.status(304).end();
+      return;
+    }
+    res.type('application/json').send(cached.json);
+  });
+
+  app.get('/api/deals', async (req, res) => {
+    radarEngine.pruneExpiredAndInvalidDeals(false);
+    const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 30;
+    const rawPage = typeof req.query.page === 'string' ? Number(req.query.page) : 1;
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.round(rawLimit))) : 30;
+    const page = Number.isFinite(rawPage) ? Math.max(1, Math.round(rawPage)) : 1;
+    const storeFilter =
+      typeof req.query.store === 'string' ? req.query.store.trim().toLowerCase().slice(0, 60) : '';
+    const categoryFilter =
+      typeof req.query.category === 'string'
+        ? req.query.category.trim().toLowerCase().slice(0, 60)
+        : '';
+
+    const cacheKey = `p=${page}|l=${limit}|s=${storeFilter}|c=${categoryFilter}`;
+    const fingerprint = getDealsStateFingerprint();
+    const now = Date.now();
+
+    let cached = dealsPageMemoryCache.get(cacheKey);
+    if (!cached || cached.fingerprint !== fingerprint || cached.expiresAt <= now) {
+      const redisCacheKey = `api:deals:v1:${crypto.createHash('sha1').update(`${cacheKey}|${fingerprint}`).digest('hex').slice(0, 16)}`;
+      const fromRedis = await getJsonCacheFromRedis<{json: string; etag: string}>(redisCacheKey);
+      if (fromRedis?.json && fromRedis?.etag) {
+        cached = {
+          fingerprint,
+          expiresAt: now + DEALS_CACHE_TTL_MS,
+          json: fromRedis.json,
+          etag: fromRedis.etag,
+        };
+      } else {
+        const state = getState();
+        let filtered = state.announcedDeals;
+        if (storeFilter) {
+          filtered = filtered.filter(
+            (d) =>
+              d.storeId.toLowerCase() === storeFilter ||
+              d.storeName.toLowerCase().includes(storeFilter),
+          );
+        }
+        if (categoryFilter) {
+          filtered = filtered.filter((d) => d.category.toLowerCase().includes(categoryFilter));
+        }
+        const total = filtered.length;
+        const offset = (page - 1) * limit;
+        const items = filtered.slice(offset, offset + limit).map((d) => ({
+          ...d,
+          imageUrl:
+            typeof d.imageUrl === 'string' && /^https?:\/\//i.test(d.imageUrl) ? d.imageUrl : '',
+        }));
+        const totalPages = Math.max(1, Math.ceil(total / limit));
+        const json = JSON.stringify({
+          ok: true,
+          page,
+          limit,
+          total,
+          totalPages,
+          hasMore: offset + items.length < total,
+          deals: items,
+        });
+        const etag = buildWeakEtag(json);
+        cached = {fingerprint, expiresAt: now + DEALS_CACHE_TTL_MS, json, etag};
+        void setJsonCacheInRedis(redisCacheKey, {json, etag}, DEALS_REDIS_TTL_SEC);
+      }
+      if (dealsPageMemoryCache.size > 48) dealsPageMemoryCache.clear();
+      dealsPageMemoryCache.set(cacheKey, cached);
+    }
+
+    res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=120');
+    res.setHeader('ETag', cached.etag);
+    if (req.headers['if-none-match'] === cached.etag) {
+      res.status(304).end();
+      return;
+    }
+    res.type('application/json').send(cached.json);
   });
 
   app.post('/api/scan', async (req, res) => {
@@ -322,11 +404,10 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
     void handleCronScanRequest(req, res);
   });
 
-  app.get('/api/deals/meta', (_req, res) => {
+  app.get('/api/deals/meta', (req, res) => {
     const state = getState();
     const meta = state.dealFeedMeta;
-    res.setHeader('Cache-Control', 'public, max-age=60');
-    res.json({
+    const json = JSON.stringify({
       ok: true,
       dealsCount: state.announcedDeals.length,
       lastPublishedAt: meta?.lastPublishedAt || null,
@@ -336,8 +417,18 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
       scanStartedAt: meta?.scanStartedAt || null,
       lastScanTrigger: meta?.lastScanTrigger || null,
       lastCycleReport: meta?.lastCycleReport || null,
-      recentCycleReports: meta?.recentCycleReports || [],
+      recentCycleReports: Array.isArray(meta?.recentCycleReports)
+        ? meta.recentCycleReports.slice(0, 3)
+        : [],
     });
+    const etag = buildWeakEtag(json);
+    res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=60');
+    res.setHeader('ETag', etag);
+    if (req.headers['if-none-match'] === etag) {
+      res.status(304).end();
+      return;
+    }
+    res.type('application/json').send(json);
   });
 
   app.post('/api/deals/manual-search', async (req, res) => {

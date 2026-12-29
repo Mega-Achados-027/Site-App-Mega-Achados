@@ -1115,9 +1115,11 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
 
     const pollDealsMeta = async () => {
       if (disposed || isTabHidden() || metaPollInFlight) return;
+      // Skip redundant HTTP polling while WebSocket is healthy (real-time deltas handle updates)
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) return;
       metaPollInFlight = true;
       try {
-        const resp = await fetch('/api/deals/meta', {cache: 'no-store'});
+        const resp = await fetch('/api/deals/meta');
         if (!resp.ok || disposed) return;
         const meta = (await resp.json()) as {
           ok?: boolean;
@@ -1189,7 +1191,7 @@ export function useBotSocket(onNewAlert?: (alert: AlertNotification) => void) {
 
     const dealsMetaPollInterval = window.setInterval(() => {
       void pollDealsMeta();
-    }, 30_000);
+    }, 90_000);
 
     const handleVisibilityChange = () => {
       if (disposed) return;

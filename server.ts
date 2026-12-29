@@ -381,11 +381,12 @@ whatsappEngine = createWhatsappDispatchEngine({
   refreshStoreCoupons: async () => (await radarEngine.refreshStoreCoupons()).coupons,
 });
 
-const MAX_PUBLIC_ANNOUNCED_DEALS = 40;
-const MAX_PUBLIC_PRODUCTS = 50;
-const MAX_PUBLIC_PRODUCT_HISTORY = 12;
-const MAX_PUBLIC_ALERTS = 30;
-const MAX_PUBLIC_LOGS = 30;
+const MAX_PUBLIC_ANNOUNCED_DEALS = 30;
+const MAX_PUBLIC_ANNOUNCED_DEALS_HARD_CAP = 50;
+const MAX_PUBLIC_PRODUCTS = 40;
+const MAX_PUBLIC_PRODUCT_HISTORY = 10;
+const MAX_PUBLIC_ALERTS = 20;
+const MAX_PUBLIC_LOGS = 15;
 
 function resolveDirectPublicImageUrl(raw: unknown): string {
   const clean = sanitizeOfferImageUrl(raw);
@@ -404,12 +405,20 @@ function resolveDirectPublicImageUrl(raw: unknown): string {
   return clean;
 }
 
-function getPublicStatePayload(options?: {dealsLimit?: number}): AppStateSnapshot {
+function getPublicStatePayload(options?: {dealsLimit?: number; dealsPage?: number}): AppStateSnapshot {
   const requestedLimit =
     typeof options?.dealsLimit === 'number' && Number.isFinite(options.dealsLimit)
       ? Math.round(options.dealsLimit)
       : MAX_PUBLIC_ANNOUNCED_DEALS;
-  const effectiveDealsLimit = Math.max(1, Math.min(80, requestedLimit));
+  const effectiveDealsLimit = Math.max(
+    1,
+    Math.min(MAX_PUBLIC_ANNOUNCED_DEALS_HARD_CAP, requestedLimit),
+  );
+  const effectiveDealsPage =
+    typeof options?.dealsPage === 'number' && Number.isFinite(options.dealsPage)
+      ? Math.max(1, Math.round(options.dealsPage))
+      : 1;
+  const dealsOffset = (effectiveDealsPage - 1) * effectiveDealsLimit;
 
   const sanitizedProducts = state.products.slice(0, MAX_PUBLIC_PRODUCTS).map((p) => {
     const cleanImg = resolveDirectPublicImageUrl(p.imageUrl);
@@ -430,16 +439,26 @@ function getPublicStatePayload(options?: {dealsLimit?: number}): AppStateSnapsho
       seenDealIds.add(d.id);
       return true;
     })
-    .slice(0, effectiveDealsLimit)
+    .slice(dealsOffset, dealsOffset + effectiveDealsLimit)
     .map((d) => {
       const cleanImg = resolveDirectPublicImageUrl(d.imageUrl);
       return cleanImg === d.imageUrl ? d : {...d, imageUrl: cleanImg};
     });
 
+  const compactDealFeedMeta = state.dealFeedMeta
+    ? {
+        ...state.dealFeedMeta,
+        recentCycleReports: Array.isArray(state.dealFeedMeta.recentCycleReports)
+          ? state.dealFeedMeta.recentCycleReports.slice(0, 3)
+          : undefined,
+      }
+    : undefined;
+
   return stripBase64Images({
     ...state,
     products: sanitizedProducts,
     announcedDeals: sanitizedDeals,
+    dealFeedMeta: compactDealFeedMeta,
     alerts: (state.alerts || []).slice(0, MAX_PUBLIC_ALERTS),
     publishedProductHistory: [],
     groupForwardLog: (state.groupForwardLog || []).slice(0, MAX_PUBLIC_LOGS),
@@ -503,14 +522,15 @@ async function startServer() {
 
   const app = express();
   app.set('trust proxy', 1);
+  app.set('etag', 'weak');
 
-  // Enable Gzip compression before static assets and all routes to minimize outbound bandwidth
-  app.use(compression());
+  // Enable Brotli + Gzip compression (compression@1.8 supports both br & gzip) before static files and routes
+  app.use(compression({threshold: 512}));
 
   const isProduction = process.env.NODE_ENV === 'production';
   const distPath = path.resolve(__dirname, 'dist');
 
-  // Serve built Vite static files (JS, CSS, images, icons) with 7-day HTTP cache for browser/Cloudflare
+  // Serve built Vite static files with Cloudflare-compatible caching (immutable for hashed /assets/*, 7d default)
   if (isProduction) {
     app.use(
       express.static(distPath, {
@@ -520,13 +540,17 @@ async function startServer() {
         fallthrough: true,
         setHeaders: (res, filePath) => {
           const normalized = filePath.replace(/\\/g, '/');
-          if (
-            normalized.endsWith('/index.html') ||
+          if (normalized.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (
             normalized.endsWith('/sw.js') ||
             normalized.endsWith('/registerSW.js') ||
             normalized.endsWith('/dev-sw.js')
           ) {
-            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+            res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+          } else if (normalized.endsWith('/index.html')) {
+            // Allow ETag/304 conditional revalidation via browser & Cloudflare without trapping deploys
+            res.setHeader('Cache-Control', 'public, max-age=0, must-revalidate');
           }
         },
       }),
@@ -553,17 +577,13 @@ async function startServer() {
     },
   );
 
-  // Ensure Service Worker & entry HTML are never trapped in stale browser caches
+  // Conditional revalidation for HTML & Service Worker (avoids unnecessary no-store blocking Cloudflare ETag/304)
   app.use((req, res, next) => {
     const p = req.path || '';
-    if (
-      p === '/sw.js' ||
-      p === '/dev-sw.js' ||
-      p === '/registerSW.js' ||
-      p === '/index.html' ||
-      p === '/'
-    ) {
-      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    if (p === '/sw.js' || p === '/dev-sw.js' || p === '/registerSW.js') {
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+    } else if (p === '/index.html' || p === '/') {
+      res.setHeader('Cache-Control', 'public, max-age=0, must-revalidate');
     }
     next();
   });
@@ -1223,7 +1243,7 @@ async function startServer() {
   } else {
     app.get('/dev-sw.js', (_req, res) => {
       res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
       res.send(
         "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',()=>{self.registration.unregister().catch(()=>{});});",
       );
@@ -1236,7 +1256,7 @@ async function startServer() {
         res.status(404).type('text/plain').send('Not Found');
         return;
       }
-      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.setHeader('Cache-Control', 'public, max-age=0, must-revalidate');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

@@ -32,7 +32,18 @@ import {
   markGeminiKeyRejected,
   runGroundedJsonSearch,
 } from './geminiClient.ts';
+import {getJsonCacheFromRedis, setJsonCacheInRedis} from './redisConfigStore.ts';
 import {extractBalancedJson} from './textJsonUtils.ts';
+
+const MAX_FLIGHT_OFFERS_RESPONSE = 20;
+const MAX_FLIGHT_HISTORY_POINTS = 15;
+const FLIGHT_COMPARE_RESPONSE_TTL_MS = 15 * 60 * 1000;
+const FLIGHT_COMPARE_REDIS_TTL_SEC = 900;
+const FLIGHT_CALENDAR_REDIS_TTL_SEC = 1800;
+const flightCompareResponseCache = new Map<
+  string,
+  {expiresAt: number; data: FlightComparisonResult}
+>();
 
 interface AirlineMeta {
   code: string;
@@ -2232,6 +2243,38 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
       return;
     }
 
+    const compareCacheKey = [
+      scope,
+      origin.iata,
+      destination.iata,
+      rawHubInput || 'AUTO',
+      tripType,
+      departureDate,
+      effectiveReturnDate || 'OW',
+      passengers,
+      cabinClass,
+      avoidThirdParty ? '1' : '0',
+    ].join('|');
+    const compareRedisKey = `flights:compare:v1:${compareCacheKey}`;
+    if (!forceRefresh) {
+      const memCached = flightCompareResponseCache.get(compareCacheKey);
+      if (memCached && memCached.expiresAt > Date.now()) {
+        res.setHeader('Cache-Control', 'public, max-age=300');
+        res.json(memCached.data);
+        return;
+      }
+      const redisCached = await getJsonCacheFromRedis<FlightComparisonResult>(compareRedisKey);
+      if (redisCached && Array.isArray(redisCached.offers) && redisCached.offers.length > 0) {
+        flightCompareResponseCache.set(compareCacheKey, {
+          expiresAt: Date.now() + FLIGHT_COMPARE_RESPONSE_TTL_MS,
+          data: redisCached,
+        });
+        res.setHeader('Cache-Control', 'public, max-age=300');
+        res.json(redisCached);
+        return;
+      }
+    }
+
     const todayIso = getTodayBrasiliaIsoDate();
     if (departureDate < todayIso) {
       res.status(400).json({
@@ -2845,6 +2888,11 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
             ? 'Google Voos RPC (Tarifas Ao Vivo)'
             : 'Google Voos (Tarifas Ao Vivo)';
 
+    const cappedOffers = offers.slice(0, MAX_FLIGHT_OFFERS_RESPONSE);
+    const cappedHistory = Array.isArray(priceHistory)
+      ? priceHistory.slice(-MAX_FLIGHT_HISTORY_POINTS)
+      : [];
+
     const result: FlightComparisonResult = {
       scope,
       origin,
@@ -2864,9 +2912,9 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
       highestPrice,
       typicalPriceLow: primaryLiveData?.typicalPriceLow,
       typicalPriceHigh: primaryLiveData?.typicalPriceHigh,
-      bestAirlineName: offers[0]?.airlineName || '',
-      offers,
-      priceHistory,
+      bestAirlineName: cappedOffers[0]?.airlineName || '',
+      offers: cappedOffers,
+      priceHistory: cappedHistory,
       isLiveData: true,
       fetchedAt: oldestCachedAt || new Date().toISOString(),
       stale: isStaleResponse,
@@ -2884,10 +2932,23 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
       filteredOutByThirdPartyCount: 0,
     };
 
+    if (cappedOffers.length > 0 && !isStaleResponse) {
+      if (flightCompareResponseCache.size >= 120) {
+        const oldestKey = flightCompareResponseCache.keys().next().value;
+        if (oldestKey) flightCompareResponseCache.delete(oldestKey);
+      }
+      flightCompareResponseCache.set(compareCacheKey, {
+        expiresAt: Date.now() + FLIGHT_COMPARE_RESPONSE_TTL_MS,
+        data: result,
+      });
+      void setJsonCacheInRedis(compareRedisKey, result, FLIGHT_COMPARE_REDIS_TTL_SEC);
+    }
+
     console.log(
-      `[Flights Compare] Response OK route=${origin.iata}->${destination.iata} dep=${departureDate} ret=${effectiveReturnDate || 'OW'} offers=${offers.length} lowestPrice=${lowestPrice} source=${resolvedSource} stale=${isStaleResponse} avoidThirdParty=${avoidThirdParty}`,
+      `[Flights Compare] Response OK route=${origin.iata}->${destination.iata} dep=${departureDate} ret=${effectiveReturnDate || 'OW'} offers=${cappedOffers.length}/${offers.length} lowestPrice=${lowestPrice} source=${resolvedSource} stale=${isStaleResponse} avoidThirdParty=${avoidThirdParty}`,
     );
 
+    res.setHeader('Cache-Control', 'public, max-age=300');
     res.json(result);
   });
 
@@ -3159,10 +3220,24 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
     const isRT = tripType === 'roundtrip';
     const cacheKey = `${origin.iata}-${destination.iata}-${yearMonth}-${tripType}-${isRT ? stayDays : 0}-${passengers}-${cabinClass}`;
 
+    const calendarRedisKey = `flights:calendar:v1:${cacheKey}`;
     const cached = flightCalendarCache.get(cacheKey);
     if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
+      res.setHeader('Cache-Control', 'public, max-age=300');
       res.json(cached.data);
       return;
+    }
+    if (!forceRefresh) {
+      const redisCal = await getJsonCacheFromRedis<FlightMonthlyCalendarResult>(calendarRedisKey);
+      if (redisCal && Array.isArray(redisCal.days) && redisCal.days.length > 0) {
+        flightCalendarCache.set(cacheKey, {
+          expiresAt: Date.now() + CALENDAR_CACHE_TTL_MS,
+          data: redisCal,
+        });
+        res.setHeader('Cache-Control', 'public, max-age=300');
+        res.json(redisCal);
+        return;
+      }
     }
 
     const kiwiCabin =
@@ -3445,11 +3520,13 @@ export function registerFlightsRoutes(app: Express, deps: FlightsRouterDeps): vo
         expiresAt: Date.now() + CALENDAR_CACHE_TTL_MS,
         data: payload,
       });
+      void setJsonCacheInRedis(calendarRedisKey, payload, FLIGHT_CALENDAR_REDIS_TTL_SEC);
     }
 
     console.log(
       `[Flights Calendar] ${origin.iata}->${destination.iata} ym=${yearMonth} trip=${tripType} stay=${stayDays}d priced=${pricedValues.length}/${lastDayOfMonth} lowest=${lowestMonthPrice ?? 'none'}`,
     );
+    res.setHeader('Cache-Control', 'public, max-age=300');
     res.json(payload);
   });
 
