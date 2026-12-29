@@ -65,7 +65,7 @@ export interface CatalogRadarRoutesContext {
   getState: () => AppStateSnapshot;
   saveState: (nextState: AppStateSnapshot) => void;
   broadcast: (type: string, payload: unknown) => void;
-  getPublicStatePayload: () => AppStateSnapshot;
+  getPublicStatePayload: (options?: {dealsLimit?: number}) => AppStateSnapshot;
   customerWatchesDb: CustomerWatchesDatabase;
   radarEngine: RadarDealsEngine;
   whatsappEngine: WhatsappDispatchEngine;
@@ -167,90 +167,32 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
     dispatchTargetPriceEmailAlert,
   } = ctx;
 
-  // --- Image Proxy ---
+  // --- Direct Image Redirect (avoids proxying image binaries through Render bandwidth) ---
 
-  app.get('/api/image-proxy', async (req, res) => {
+  app.get('/api/image-proxy', (req, res) => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
     const parsedUrl = isAllowedImageProxyUrl(rawUrl);
     if (!parsedUrl) {
       res.status(400).send('Invalid or unsupported image host');
       return;
     }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 7000);
-    try {
-      let currentUrl = parsedUrl.toString();
-      let upstream: globalThis.Response | null = null;
-
-      for (let hop = 0; hop < 3; hop++) {
-        const resp = await fetch(currentUrl, {
-          redirect: 'manual',
-          headers: {
-            'User-Agent':
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-            Accept: 'image/avif,image/webp,image/apng,image/png,image/jpeg,image/*;q=0.8',
-            'Accept-Language': 'pt-BR,pt;q=0.9',
-          },
-          signal: controller.signal,
-        });
-
-        if (resp.status >= 300 && resp.status < 400) {
-          const loc = resp.headers.get('location');
-          if (!loc) {
-            res.status(502).send('Redirect missing location');
-            return;
-          }
-          const resolved = loc.startsWith('http') ? loc : new URL(loc, currentUrl).toString();
-          const checked = isAllowedImageProxyUrl(resolved);
-          if (!checked) {
-            res.status(403).send('Redirect host not allowed');
-            return;
-          }
-          currentUrl = checked.toString();
-          continue;
-        }
-
-        upstream = resp;
-        break;
-      }
-
-      if (!upstream || !upstream.ok) {
-        res.status(upstream?.status || 502).send('Image unavailable');
-        return;
-      }
-
-      const contentType = (upstream.headers.get('content-type') || '')
-        .toLowerCase()
-        .split(';')[0]
-        .trim();
-      if (!contentType.startsWith('image/') || contentType === 'image/svg+xml') {
-        res.status(415).send('Unsupported content type');
-        return;
-      }
-
-      const arrayBuf = await upstream.arrayBuffer();
-      if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > 5 * 1024 * 1024) {
-        res.status(413).send('Invalid image payload size');
-        return;
-      }
-
-      res.setHeader('Content-Type', contentType);
-      res.setHeader('Cache-Control', 'public, max-age=86400');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.send(Buffer.from(arrayBuf));
-    } catch {
-      res.status(504).send('Image fetch timeout');
-    } finally {
-      clearTimeout(timer);
-    }
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.redirect(302, parsedUrl.toString());
   });
 
   // --- State, Radar, Deals & Coupons ---
 
-  app.get('/api/state', (_req, res) => {
+  app.get('/api/state', (req, res) => {
     radarEngine.pruneExpiredAndInvalidDeals(false);
-    res.json(getPublicStatePayload());
+    const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+    res.setHeader('Cache-Control', 'public, max-age=60');
+    res.json(
+      getPublicStatePayload(
+        typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+          ? {dealsLimit: rawLimit}
+          : undefined,
+      ),
+    );
   });
 
   app.post('/api/scan', async (req, res) => {
@@ -383,7 +325,7 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
   app.get('/api/deals/meta', (_req, res) => {
     const state = getState();
     const meta = state.dealFeedMeta;
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', 'public, max-age=60');
     res.json({
       ok: true,
       dealsCount: state.announcedDeals.length,

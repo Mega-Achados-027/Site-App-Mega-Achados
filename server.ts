@@ -1,3 +1,4 @@
+import compression from 'compression';
 import crypto from 'crypto';
 import express from 'express';
 import http from 'http';
@@ -46,7 +47,6 @@ import {
   canAutoHealWhatsappDirect,
   formatBrasiliaTimestamp,
   getCachedWhatsappDirectGroups,
-  getWhatsappDirectStatus,
   gracefulShutdownWhatsappDirect,
   isWhatsappDirectConnected,
   listWhatsappDirectChannels,
@@ -77,7 +77,6 @@ import {
   sanitizeBotConfigForClient,
 } from './server-utils/telegramGroupSender.ts';
 import {
-  httpCompressionMiddleware,
   sanitizeOfferImageUrl,
   stripBase64Images,
 } from './server-utils/httpCompression.ts';
@@ -97,7 +96,6 @@ const {loadState, saveState, flushStateSync} = createStatePersistence(DATA_DIR);
 const state: AppStateSnapshot = loadState();
 const clients = new Set<WebSocket>();
 const WS_THROTTLE_MS = 2_000;
-const MAX_STATE_LOG_ITEMS = 50;
 
 const wsLastEmitAt = new Map<string, number>();
 const wsLastSentJson = new Map<string, string>();
@@ -383,11 +381,48 @@ whatsappEngine = createWhatsappDispatchEngine({
   refreshStoreCoupons: async () => (await radarEngine.refreshStoreCoupons()).coupons,
 });
 
-function getPublicStatePayload(): AppStateSnapshot {
-  const sanitizedProducts = state.products.map((p) => {
-    const cleanImg = sanitizeOfferImageUrl(p.imageUrl);
-    return cleanImg === p.imageUrl ? p : {...p, imageUrl: cleanImg};
+const MAX_PUBLIC_ANNOUNCED_DEALS = 40;
+const MAX_PUBLIC_PRODUCTS = 50;
+const MAX_PUBLIC_PRODUCT_HISTORY = 12;
+const MAX_PUBLIC_ALERTS = 30;
+const MAX_PUBLIC_LOGS = 30;
+
+function resolveDirectPublicImageUrl(raw: unknown): string {
+  const clean = sanitizeOfferImageUrl(raw);
+  if (!clean) return '';
+  if (clean.startsWith('/api/image-proxy?')) {
+    try {
+      const parsed = new URL(clean, 'http://localhost');
+      const original = parsed.searchParams.get('url');
+      if (original && /^https?:\/\//i.test(original)) {
+        return sanitizeOfferImageUrl(original);
+      }
+    } catch {
+      return '';
+    }
+  }
+  return clean;
+}
+
+function getPublicStatePayload(options?: {dealsLimit?: number}): AppStateSnapshot {
+  const requestedLimit =
+    typeof options?.dealsLimit === 'number' && Number.isFinite(options.dealsLimit)
+      ? Math.round(options.dealsLimit)
+      : MAX_PUBLIC_ANNOUNCED_DEALS;
+  const effectiveDealsLimit = Math.max(1, Math.min(80, requestedLimit));
+
+  const sanitizedProducts = state.products.slice(0, MAX_PUBLIC_PRODUCTS).map((p) => {
+    const cleanImg = resolveDirectPublicImageUrl(p.imageUrl);
+    const trimmedHistory = Array.isArray(p.history)
+      ? p.history.slice(-MAX_PUBLIC_PRODUCT_HISTORY)
+      : [];
+    return {
+      ...p,
+      imageUrl: cleanImg,
+      history: trimmedHistory,
+    };
   });
+
   const seenDealIds = new Set<string>();
   const sanitizedDeals = state.announcedDeals
     .filter((d) => {
@@ -395,16 +430,20 @@ function getPublicStatePayload(): AppStateSnapshot {
       seenDealIds.add(d.id);
       return true;
     })
+    .slice(0, effectiveDealsLimit)
     .map((d) => {
-      const cleanImg = sanitizeOfferImageUrl(d.imageUrl);
+      const cleanImg = resolveDirectPublicImageUrl(d.imageUrl);
       return cleanImg === d.imageUrl ? d : {...d, imageUrl: cleanImg};
     });
+
   return stripBase64Images({
     ...state,
     products: sanitizedProducts,
     announcedDeals: sanitizedDeals,
-    groupForwardLog: (state.groupForwardLog || []).slice(0, MAX_STATE_LOG_ITEMS),
-    whatsappMirrorLog: (state.whatsappMirrorLog || []).slice(0, MAX_STATE_LOG_ITEMS),
+    alerts: (state.alerts || []).slice(0, MAX_PUBLIC_ALERTS),
+    publishedProductHistory: [],
+    groupForwardLog: (state.groupForwardLog || []).slice(0, MAX_PUBLIC_LOGS),
+    whatsappMirrorLog: (state.whatsappMirrorLog || []).slice(0, MAX_PUBLIC_LOGS),
     botConfig: sanitizeBotConfigForClient(state.botConfig),
     whatsappQueueStatus: whatsappEngine.getWhatsappQueueStatus(),
   });
@@ -465,37 +504,35 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
 
+  // Enable Gzip compression before static assets and all routes to minimize outbound bandwidth
+  app.use(compression());
+
   const isProduction = process.env.NODE_ENV === 'production';
   const distPath = path.resolve(__dirname, 'dist');
 
-  // Serve built static files (/assets/*, JS, CSS, images, icons) FIRST before any compression,
-  // JSON parsing, auth, logging, or API middleware so asset streams never stall in pending state.
+  // Serve built Vite static files (JS, CSS, images, icons) with 7-day HTTP cache for browser/Cloudflare
   if (isProduction) {
     app.use(
       express.static(distPath, {
+        maxAge: '7d',
         etag: true,
         lastModified: true,
         fallthrough: true,
         setHeaders: (res, filePath) => {
           const normalized = filePath.replace(/\\/g, '/');
-          if (normalized.includes('/assets/')) {
-            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-          } else if (
+          if (
             normalized.endsWith('/index.html') ||
             normalized.endsWith('/sw.js') ||
             normalized.endsWith('/registerSW.js') ||
             normalized.endsWith('/dev-sw.js')
           ) {
             res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-          } else {
-            res.setHeader('Cache-Control', 'public, max-age=86400');
           }
         },
       }),
     );
   }
 
-  app.use(httpCompressionMiddleware());
   app.use(express.json({limit: '2mb'}));
   app.use(
     (
@@ -531,23 +568,10 @@ async function startServer() {
     next();
   });
 
-  // Lightweight non-blocking healthcheck for Render / UptimeRobot / Cron-job keep-alive pings
+  // Ultra-lightweight healthcheck for Render / uptime monitors (no Redis, no heavy logic)
   app.get('/health', (_req, res) => {
-    const queueMeta = whatsappEngine.getQueueRuntimeMeta();
-    const waStatus = getWhatsappDirectStatus();
-    const whatsappStatus = waStatus.connected
-      ? 'connected'
-      : waStatus.status === 'connecting' || waStatus.status === 'qr_ready'
-        ? waStatus.status
-        : 'disconnected';
     res.setHeader('Cache-Control', 'no-store');
-    res.status(200).json({
-      ok: true,
-      uptime: Math.floor(process.uptime()),
-      lastPostAt: queueMeta.lastSentAt || null,
-      queueSize: queueMeta.pendingCount,
-      whatsappStatus,
-    });
+    res.status(200).type('text/plain').send('ok');
   });
 
   // Register modular HTTP routes by domain
