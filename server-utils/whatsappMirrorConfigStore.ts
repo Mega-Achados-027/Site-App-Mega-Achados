@@ -319,7 +319,7 @@ export function sanitizeChannelMirrorSources(rawList: unknown): WhatsappChannelM
   return result;
 }
 
-function sanitizePersistentMirrorPayload(
+export function sanitizePersistentMirrorPayload(
   raw: unknown,
   fallbackTargetName = DEFAULT_MIRROR_TARGET_GROUP_NAME,
 ): PersistentWhatsappMirrorConfig | null {
@@ -658,11 +658,180 @@ export function findRealWhatsappTargetGroup(
   return {group: null, matchedBy: 'none'};
 }
 
+export function mergeMirrorConfigPreservingRealSources(
+  current: PersistentWhatsappMirrorConfig,
+  incoming: PersistentWhatsappMirrorConfig,
+): PersistentWhatsappMirrorConfig {
+  const mergeGroups = (
+    curList: WhatsappGroupMirrorSource[],
+    incList: WhatsappGroupMirrorSource[],
+  ): WhatsappGroupMirrorSource[] => {
+    const out: WhatsappGroupMirrorSource[] = [];
+    const seenJids = new Set<string>();
+    const seenNames = new Set<string>();
+
+    const addItem = (item: WhatsappGroupMirrorSource) => {
+      const jid = String(item?.jid || '').trim();
+      const subject = String(item?.subject || '').trim();
+      if (!jid || seenJids.has(jid)) return;
+      const normName = normalizeMirrorNameLoose(subject);
+      if (isRealWhatsappGroupJid(jid)) {
+        // Replace any pending entry with matching name
+        const pendingIdx = out.findIndex(
+          (existing) =>
+            isPendingMirrorJid(existing.jid) &&
+            (mirrorNamesMatch(existing.subject, subject) ||
+              (normName && normalizeMirrorNameLoose(existing.subject) === normName)),
+        );
+        if (pendingIdx >= 0) {
+          out[pendingIdx] = {jid, subject: subject || out[pendingIdx].subject};
+          seenJids.add(jid);
+          if (normName) seenNames.add(normName);
+          return;
+        }
+        seenJids.add(jid);
+        if (normName) seenNames.add(normName);
+        out.push({jid, subject: subject || jid});
+        return;
+      }
+      if (normName && seenNames.has(normName)) return;
+      seenJids.add(jid);
+      if (normName) seenNames.add(normName);
+      out.push({jid, subject: subject || jid});
+    };
+
+    // Prioritize real JIDs from incoming, then real JIDs from current, then pending entries
+    for (const g of incList) {
+      if (isRealWhatsappGroupJid(g?.jid)) addItem(g);
+    }
+    for (const g of curList) {
+      if (isRealWhatsappGroupJid(g?.jid)) addItem(g);
+    }
+    for (const g of incList) {
+      if (!isRealWhatsappGroupJid(g?.jid)) addItem(g);
+    }
+    for (const g of curList) {
+      if (!isRealWhatsappGroupJid(g?.jid)) addItem(g);
+    }
+    return out;
+  };
+
+  const mergeChannels = (
+    curList: WhatsappChannelMirrorSource[],
+    incList: WhatsappChannelMirrorSource[],
+  ): WhatsappChannelMirrorSource[] => {
+    const out: WhatsappChannelMirrorSource[] = [];
+    const seenJids = new Set<string>();
+    const seenNames = new Set<string>();
+
+    const addItem = (item: WhatsappChannelMirrorSource) => {
+      const jid = String(item?.jid || '').trim();
+      const name = String(item?.name || '').trim();
+      if (!jid || seenJids.has(jid)) return;
+      const normName = normalizeMirrorNameLoose(name);
+      if (isRealWhatsappChannelJid(jid)) {
+        const pendingIdx = out.findIndex(
+          (existing) =>
+            isPendingMirrorJid(existing.jid) &&
+            (mirrorNamesMatch(existing.name, name) ||
+              (normName && normalizeMirrorNameLoose(existing.name) === normName)),
+        );
+        const cleanItem: WhatsappChannelMirrorSource = {
+          jid,
+          name: name && name !== jid ? name : jid,
+          ...(item.inviteCode ? {inviteCode: item.inviteCode} : {}),
+          ...(item.subscribers !== undefined ? {subscribers: item.subscribers} : {}),
+          ...(typeof item.verified === 'boolean' ? {verified: item.verified} : {}),
+        };
+        if (pendingIdx >= 0) {
+          const prev = out[pendingIdx];
+          out[pendingIdx] = {
+            ...prev,
+            ...cleanItem,
+            name: cleanItem.name !== jid ? cleanItem.name : prev.name || jid,
+            ...(cleanItem.inviteCode || prev.inviteCode
+              ? {inviteCode: cleanItem.inviteCode || prev.inviteCode}
+              : {}),
+          };
+          seenJids.add(jid);
+          if (normName) seenNames.add(normName);
+          return;
+        }
+        seenJids.add(jid);
+        if (normName) seenNames.add(normName);
+        out.push(cleanItem);
+        return;
+      }
+      if (normName && seenNames.has(normName)) return;
+      seenJids.add(jid);
+      if (normName) seenNames.add(normName);
+      out.push({...item, jid, name: name || jid});
+    };
+
+    // Prioritize real @newsletter JIDs from incoming, then real @newsletter JIDs from current
+    for (const ch of incList) {
+      if (isRealWhatsappChannelJid(ch?.jid)) addItem(ch);
+    }
+    for (const ch of curList) {
+      if (isRealWhatsappChannelJid(ch?.jid)) addItem(ch);
+    }
+    for (const ch of incList) {
+      if (!isRealWhatsappChannelJid(ch?.jid)) addItem(ch);
+    }
+    for (const ch of curList) {
+      if (!isRealWhatsappChannelJid(ch?.jid)) addItem(ch);
+    }
+    return out;
+  };
+
+  const mergedTargetJid = isRealWhatsappGroupJid(incoming.targetGroupJid)
+    ? incoming.targetGroupJid
+    : isRealWhatsappGroupJid(current.targetGroupJid)
+      ? current.targetGroupJid
+      : incoming.targetGroupJid || current.targetGroupJid || '';
+
+  const mergedTargetName =
+    incoming.targetGroupName || current.targetGroupName || DEFAULT_MIRROR_TARGET_GROUP_NAME;
+
+  return {
+    targetGroupJid: mergedTargetJid,
+    targetGroupName: mergedTargetName,
+    ...(incoming.whatsappTemplate || current.whatsappTemplate
+      ? {whatsappTemplate: incoming.whatsappTemplate || current.whatsappTemplate}
+      : {}),
+    groupMirror: {
+      ...current.groupMirror,
+      ...incoming.groupMirror,
+      sourceGroups: sanitizeGroupMirrorSources(
+        mergeGroups(
+          current.groupMirror?.sourceGroups || [],
+          incoming.groupMirror?.sourceGroups || [],
+        ),
+        mergedTargetJid,
+        mergedTargetName,
+      ),
+    },
+    channelMirror: {
+      ...current.channelMirror,
+      ...incoming.channelMirror,
+      sourceChannels: sanitizeChannelMirrorSources(
+        mergeChannels(
+          current.channelMirror?.sourceChannels || [],
+          incoming.channelMirror?.sourceChannels || [],
+        ),
+      ),
+    },
+    updatedAt: incoming.updatedAt || current.updatedAt || new Date().toISOString(),
+  };
+}
+
 /**
  * Reconciles saved mirror target group, source groups, and source channels against
  * live WhatsApp groups/channels: matches by JID first, then falls back to exact
  * (and normalized) name matching and automatic fallback to "Mega Achados 📢"
  * so auto-monitoring and dispatching resume immediately after restart/deploy.
+ * Never wipes or downgrades saved real @newsletter or @g.us JIDs when live lists
+ * are empty or incomplete right after startup.
  */
 export function reconcileMirrorConfigWithWhatsapp(params: {
   targetGroupJid: string;
@@ -681,6 +850,10 @@ export function reconcileMirrorConfigWithWhatsapp(params: {
   fallbackToDefaultTarget: boolean;
   matchedGroupCount: number;
   matchedChannelCount: number;
+  linkedGroupCount: number;
+  linkedChannelCount: number;
+  pendingGroupCount: number;
+  pendingChannelCount: number;
 } {
   let changed = false;
   let targetGroupJid = String(params.targetGroupJid || '').trim();
@@ -718,37 +891,50 @@ export function reconcileMirrorConfigWithWhatsapp(params: {
     }
   }
 
-  // 2. Reconcile monitored source groups (JID first -> exact name fallback)
+  // 2. Reconcile monitored source groups (JID first -> exact/loose name fallback; preserve saved real JIDs)
   let nextSourceGroups = params.groupMirror.sourceGroups.map((src) => ({...src}));
   if (liveGroups.length > 0 && nextSourceGroups.length > 0) {
     const updatedGroups: WhatsappGroupMirrorSource[] = [];
     const seenRealJids = new Set<string>();
     for (const src of nextSourceGroups) {
-      const matchByJid = isRealWhatsappGroupJid(src.jid)
-        ? liveGroups.find((g) => g.id === src.jid)
-        : undefined;
-      if (matchByJid) {
-        if (targetGroupJid && matchByJid.id === targetGroupJid) {
+      if (isRealWhatsappGroupJid(src.jid)) {
+        if (targetGroupJid && src.jid === targetGroupJid) {
           changed = true;
           continue;
         }
-        if (seenRealJids.has(matchByJid.id)) {
+        if (seenRealJids.has(src.jid)) {
           changed = true;
           continue;
         }
-        seenRealJids.add(matchByJid.id);
-        const nextSubject = (matchByJid.subject || src.subject).slice(0, 120);
-        if (nextSubject !== src.subject) changed = true;
-        updatedGroups.push({jid: matchByJid.id, subject: nextSubject});
+        seenRealJids.add(src.jid);
+        const matchByJid = liveGroups.find((g) => g.id === src.jid);
+        if (matchByJid) {
+          const nextSubject = (matchByJid.subject || src.subject).slice(0, 120);
+          if (nextSubject !== src.subject) changed = true;
+          updatedGroups.push({jid: matchByJid.id, subject: nextSubject});
+        } else {
+          // Preserve real saved group JID even if not in current live snapshot
+          updatedGroups.push(src);
+        }
         continue;
       }
 
-      const matchByName = liveGroups.find(
-        (g) =>
-          isRealWhatsappGroupJid(g.id) &&
-          (!targetGroupJid || g.id !== targetGroupJid) &&
-          mirrorNamesMatch(g.subject, src.subject),
-      );
+      const srcLoose = normalizeMirrorNameLoose(src.subject);
+      const matchByName =
+        liveGroups.find(
+          (g) =>
+            isRealWhatsappGroupJid(g.id) &&
+            (!targetGroupJid || g.id !== targetGroupJid) &&
+            mirrorNamesMatch(g.subject, src.subject),
+        ) ||
+        (srcLoose
+          ? liveGroups.find(
+              (g) =>
+                isRealWhatsappGroupJid(g.id) &&
+                (!targetGroupJid || g.id !== targetGroupJid) &&
+                normalizeMirrorNameLoose(g.subject) === srcLoose,
+            )
+          : undefined);
       if (matchByName) {
         if (seenRealJids.has(matchByName.id)) {
           changed = true;
@@ -770,56 +956,70 @@ export function reconcileMirrorConfigWithWhatsapp(params: {
     nextSourceGroups = updatedGroups;
   }
 
-  // 3. Reconcile monitored source channels (JID first -> exact name fallback)
+  // 3. Reconcile monitored source channels (JID first -> exact/loose name fallback; NEVER wipe saved real @newsletter JIDs)
   let nextSourceChannels = params.channelMirror.sourceChannels.map((src) => ({...src}));
   if (liveChannels.length > 0 && nextSourceChannels.length > 0) {
     const updatedChannels: WhatsappChannelMirrorSource[] = [];
     const seenRealChannelJids = new Set<string>();
     for (const src of nextSourceChannels) {
-      const matchByJid = isRealWhatsappChannelJid(src.jid)
-        ? liveChannels.find((ch) => ch.id === src.jid)
-        : undefined;
-      if (matchByJid) {
-        if (seenRealChannelJids.has(matchByJid.id)) {
+      if (isRealWhatsappChannelJid(src.jid)) {
+        if (seenRealChannelJids.has(src.jid)) {
           changed = true;
           continue;
         }
-        seenRealChannelJids.add(matchByJid.id);
-        const resolvedName =
-          matchByJid.name && matchByJid.name !== matchByJid.id
-            ? matchByJid.name.slice(0, 120)
-            : src.name;
-        const merged: WhatsappChannelMirrorSource = {
-          jid: matchByJid.id,
-          name: resolvedName,
-          ...(matchByJid.inviteCode || src.inviteCode
-            ? {inviteCode: matchByJid.inviteCode || src.inviteCode}
-            : {}),
-          ...(matchByJid.subscribers !== undefined
-            ? {subscribers: matchByJid.subscribers}
-            : src.subscribers !== undefined
-              ? {subscribers: src.subscribers}
+        seenRealChannelJids.add(src.jid);
+        const matchByJid = liveChannels.find((ch) => ch.id === src.jid);
+        if (matchByJid) {
+          const resolvedName =
+            matchByJid.name && matchByJid.name !== matchByJid.id
+              ? matchByJid.name.slice(0, 120)
+              : src.name;
+          const merged: WhatsappChannelMirrorSource = {
+            jid: matchByJid.id,
+            name: resolvedName,
+            ...(matchByJid.inviteCode || src.inviteCode
+              ? {inviteCode: matchByJid.inviteCode || src.inviteCode}
               : {}),
-          ...(typeof matchByJid.verified === 'boolean'
-            ? {verified: matchByJid.verified}
-            : typeof src.verified === 'boolean'
-              ? {verified: src.verified}
-              : {}),
-        };
-        if (merged.name !== src.name || merged.inviteCode !== src.inviteCode) {
-          changed = true;
+            ...(matchByJid.subscribers !== undefined
+              ? {subscribers: matchByJid.subscribers}
+              : src.subscribers !== undefined
+                ? {subscribers: src.subscribers}
+                : {}),
+            ...(typeof matchByJid.verified === 'boolean'
+              ? {verified: matchByJid.verified}
+              : typeof src.verified === 'boolean'
+                ? {verified: src.verified}
+                : {}),
+          };
+          if (merged.name !== src.name || merged.inviteCode !== src.inviteCode) {
+            changed = true;
+          }
+          updatedChannels.push(merged);
+        } else {
+          // Preserve real saved @newsletter JID even if Baileys has not returned it yet
+          updatedChannels.push(src);
         }
-        updatedChannels.push(merged);
         continue;
       }
 
-      const matchByName = liveChannels.find(
-        (ch) =>
-          isRealWhatsappChannelJid(ch.id) &&
-          ch.name &&
-          ch.name !== ch.id &&
-          mirrorNamesMatch(ch.name, src.name),
-      );
+      const srcLoose = normalizeMirrorNameLoose(src.name);
+      const matchByName =
+        liveChannels.find(
+          (ch) =>
+            isRealWhatsappChannelJid(ch.id) &&
+            ch.name &&
+            ch.name !== ch.id &&
+            mirrorNamesMatch(ch.name, src.name),
+        ) ||
+        (srcLoose
+          ? liveChannels.find(
+              (ch) =>
+                isRealWhatsappChannelJid(ch.id) &&
+                ch.name &&
+                ch.name !== ch.id &&
+                normalizeMirrorNameLoose(ch.name) === srcLoose,
+            )
+          : undefined);
       if (matchByName) {
         if (seenRealChannelJids.has(matchByName.id)) {
           changed = true;
@@ -854,6 +1054,11 @@ export function reconcileMirrorConfigWithWhatsapp(params: {
     nextSourceChannels = updatedChannels;
   }
 
+  const linkedGroupCount = nextSourceGroups.filter((g) => isRealWhatsappGroupJid(g.jid)).length;
+  const linkedChannelCount = nextSourceChannels.filter((c) => isRealWhatsappChannelJid(c.jid)).length;
+  const pendingGroupCount = nextSourceGroups.length - linkedGroupCount;
+  const pendingChannelCount = nextSourceChannels.length - linkedChannelCount;
+
   return {
     changed,
     targetGroupJid,
@@ -870,5 +1075,9 @@ export function reconcileMirrorConfigWithWhatsapp(params: {
     fallbackToDefaultTarget,
     matchedGroupCount,
     matchedChannelCount,
+    linkedGroupCount,
+    linkedChannelCount,
+    pendingGroupCount,
+    pendingChannelCount,
   };
 }

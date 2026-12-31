@@ -1159,7 +1159,7 @@ export interface PreQueueDealValidationResult {
  */
 export async function verifyAndReconcileDealBeforeQueue(
   deal: AnnouncedDeal,
-  options?: {bypassCache?: boolean},
+  options?: {bypassCache?: boolean; store?: StoreConfig | null},
 ): Promise<PreQueueDealValidationResult> {
   const rawUrl = String(deal.rawUrl || '').trim();
   const affiliateUrl = String(deal.affiliateUrl || '').trim();
@@ -1201,6 +1201,61 @@ export async function verifyAndReconcileDealBeforeQueue(
     });
 
     if (!live.confirmedBuyBox || live.unavailable || live.price === null || live.price <= 0) {
+      const circuitState = isAmazonCircuitOpen();
+      const isCircuitOrRateLimited = !live.unavailable && (live.isBotWall || circuitState.open);
+
+      if (isCircuitOrRateLimited) {
+        const canonicalUrl = live.canonicalUrl || canonicalizeAmazonProductUrl(rawUrl);
+        const hasValidAmazonAsin =
+          /^https?:\/\/(?:www\.)?amazon\.com\.br\/dp\/[A-Z0-9]{10}(?:[/?#]|$)/i.test(canonicalUrl);
+        const cleanTitle = String(deal.productName || '').trim();
+        const announced = Math.round(Number(deal.announcedPrice || 0) * 100) / 100;
+        const hasValidImage = /^https?:\/\//i.test(String(deal.imageUrl || '').trim());
+
+        if (announced <= 0 || !hasValidAmazonAsin || cleanTitle.length < 3) {
+          const failOpenDiscardReason =
+            announced <= 0
+              ? 'Preço inválido (<= 0) durante Circuit-breaker da Amazon'
+              : !hasValidAmazonAsin
+                ? 'Link/ASIN da Amazon inválido durante Circuit-breaker'
+                : 'Título inválido durante Circuit-breaker da Amazon';
+          console.warn(
+            `[Amazon BuyBox Guard] Oferta descartada em fail-open (${cleanTitle || 'sem título'}): ${failOpenDiscardReason} | url=${canonicalUrl || rawUrl}`,
+          );
+          return {valid: false, reason: failOpenDiscardReason};
+        }
+
+        const fallbackRef =
+          Number(deal.referencePrice || 0) > announced * 1.02
+            ? Math.round(Number(deal.referencePrice) * 100) / 100
+            : announced;
+        const fallbackDiscountPct =
+          fallbackRef > announced
+            ? Number((((fallbackRef - announced) / fallbackRef) * 100).toFixed(1))
+            : 0;
+        const coherentInstallments = sanitizeCoherentInstallments(deal.installments, announced);
+        const resolvedAffiliateUrl = options?.store
+          ? buildAffiliateUrl(canonicalUrl, options.store)
+          : deal.affiliateUrl || canonicalUrl;
+
+        console.log(
+          `[Amazon BuyBox Guard] Circuit-breaker ativo — aprovando oferta do fallback com dados já coletados (${cleanTitle} | R$ ${announced.toFixed(2).replace('.', ',')} | ${canonicalUrl} | imagem=${hasValidImage ? 'OK' : 'ausente'})`,
+        );
+
+        const reconciledFallbackDeal: AnnouncedDeal = {
+          ...deal,
+          rawUrl: canonicalUrl,
+          affiliateUrl: resolvedAffiliateUrl,
+          announcedPrice: announced,
+          referencePrice: fallbackRef,
+          announcedDiscountPercent: fallbackDiscountPct,
+          installments: coherentInstallments,
+          lastVerifiedAt: new Date().toISOString(),
+        };
+
+        return {valid: true, deal: reconciledFallbackDeal};
+      }
+
       console.warn(
         `[Amazon BuyBox Guard] Oferta descartada (${deal.productName}): ${live.reason || 'BuyBox de Compra única não confirmada'}`,
       );
@@ -1236,10 +1291,15 @@ export async function verifyAndReconcileDealBeforeQueue(
     }
 
     const coherentInstallments = sanitizeCoherentInstallments(live.installments, livePrice);
+    const finalCanonicalUrl = live.canonicalUrl || deal.rawUrl;
+    const resolvedAffiliateUrl = options?.store
+      ? buildAffiliateUrl(finalCanonicalUrl, options.store)
+      : deal.affiliateUrl;
 
     const reconciledDeal: AnnouncedDeal = {
       ...deal,
-      rawUrl: live.canonicalUrl || deal.rawUrl,
+      rawUrl: finalCanonicalUrl,
+      affiliateUrl: resolvedAffiliateUrl,
       announcedPrice: livePrice,
       // Never keep an invented/stale "De:" reference price when Amazon BuyBox does not show one
       referencePrice: liveRef ?? livePrice,

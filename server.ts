@@ -33,7 +33,9 @@ import {
   loadBotPanelConfigFromRedis,
   loadStoresConfigFromRedis,
   loadTelegramConfigFromRedis,
+  loadWhatsappMirrorConfigFromRedis,
   mergeStoresWithRedisPriority,
+  saveWhatsappMirrorConfigToRedis,
 } from './server-utils/redisConfigStore.ts';
 import {registerBotWhatsappAdminRoutes} from './server-utils/routesBotWhatsappAdmin.ts';
 import {registerCatalogRadarRoutes} from './server-utils/routesCatalogRadar.ts';
@@ -53,6 +55,7 @@ import {
   listWhatsappDirectGroups,
   pollWhatsappDirectChannels,
   recoverWhatsappDirectAfterSocketError,
+  resolveWhatsappDirectChannel,
   setWhatsappDirectChannelDiscoveredListener,
   setWhatsappDirectIncomingChannelMessageListener,
   setWhatsappDirectIncomingGroupMessageListener,
@@ -66,7 +69,10 @@ import {
 } from './server-utils/whatsappDispatchEngine.ts';
 import {
   DEFAULT_MIRROR_TARGET_GROUP_NAME,
+  isPendingMirrorJid,
   isRealWhatsappChannelJid,
+  isRealWhatsappGroupJid,
+  mergeMirrorConfigPreservingRealSources,
   reconcileMirrorConfigWithWhatsapp,
   saveMirrorConfigToDisk,
   type WhatsappDiscoveredChannelLike,
@@ -474,12 +480,13 @@ radarEngine.pruneExpiredAndInvalidDeals(false);
 // --- Express, WebSocket & Background Scheduler ---
 
 async function startServer() {
-  // Hydrate stores:config, bot:panel:config and telegram:config from Upstash Redis BEFORE serving requests or running Radar
+  // Hydrate stores:config, bot:panel:config, telegram:config and whatsapp:mirror:config from Upstash Redis BEFORE serving requests or running Radar
   try {
-    const [redisStores, redisBotPanel, redisTelegram] = await Promise.all([
+    const [redisStores, redisBotPanel, redisTelegram, redisMirrorConfig] = await Promise.all([
       loadStoresConfigFromRedis(),
       loadBotPanelConfigFromRedis(),
       loadTelegramConfigFromRedis(),
+      loadWhatsappMirrorConfigFromRedis(),
     ]);
     const envBotDefaults = resolveBotIntegrationEnvDefaults();
     if (redisStores && redisStores.length > 0) {
@@ -502,6 +509,37 @@ async function startServer() {
         `[RedisConfig] bot:panel:config carregado do Upstash Redis (webhook=${state.botConfig.whatsappWebhookUrl ? 'definido' : 'vazio'}, groupJid=${state.botConfig.whatsappGroupJid ? 'definido' : 'vazio'}).`,
       );
     }
+    if (redisMirrorConfig) {
+      const mergedMirror = mergeMirrorConfigPreservingRealSources(
+        {
+          targetGroupJid: state.botConfig.whatsappGroupJid || '',
+          targetGroupName: state.botConfig.whatsappGroupName || DEFAULT_MIRROR_TARGET_GROUP_NAME,
+          whatsappTemplate: state.botConfig.whatsappTemplate,
+          groupMirror: state.botConfig.whatsappGroupMirror || DEFAULT_WHATSAPP_GROUP_MIRROR_CONFIG,
+          channelMirror:
+            state.botConfig.whatsappChannelMirror || DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG,
+          updatedAt: new Date().toISOString(),
+        },
+        redisMirrorConfig,
+      );
+      state.botConfig = {
+        ...state.botConfig,
+        ...(mergedMirror.targetGroupJid ? {whatsappGroupJid: mergedMirror.targetGroupJid} : {}),
+        ...(mergedMirror.targetGroupName ? {whatsappGroupName: mergedMirror.targetGroupName} : {}),
+        whatsappGroupMirror: mergedMirror.groupMirror,
+        whatsappChannelMirror: mergedMirror.channelMirror,
+      };
+      saveMirrorConfigToDisk(DATA_DIR, mergedMirror);
+      const realGroupsCount = mergedMirror.groupMirror.sourceGroups.filter((g) =>
+        isRealWhatsappGroupJid(g.jid),
+      ).length;
+      const realChannelsCount = mergedMirror.channelMirror.sourceChannels.filter((c) =>
+        isRealWhatsappChannelJid(c.jid),
+      ).length;
+      console.log(
+        `[RedisConfig] whatsapp:mirror:config carregado do Upstash Redis (grupos reais=${realGroupsCount}/${mergedMirror.groupMirror.sourceGroups.length} · canais @newsletter reais=${realChannelsCount}/${mergedMirror.channelMirror.sourceChannels.length} · destino="${mergedMirror.targetGroupName}").`,
+      );
+    }
     state.botConfig = applyPersistedTelegramConfig(
       state.botConfig,
       redisTelegram,
@@ -510,7 +548,7 @@ async function startServer() {
     console.log(
       `[RedisConfig] telegram:config hidratado (origem=${redisTelegram ? 'Upstash Redis' : envBotDefaults.hasEnvTelegramBotToken || envBotDefaults.hasEnvTelegramChatId ? 'Env Fallback' : 'local/vazio'} | ativo=${state.botConfig.telegramGroupEnabled ? 'sim' : 'não'} | token=${state.botConfig.telegramBotTokenConfigured ? 'OK' : 'vazio'} | chatId=${state.botConfig.telegramChatId || 'vazio'}).`,
     );
-    if (redisStores || redisBotPanel || redisTelegram) {
+    if (redisStores || redisBotPanel || redisTelegram || redisMirrorConfig) {
       saveState(state);
     }
   } catch (err) {
@@ -668,18 +706,40 @@ async function startServer() {
       const currentChannelMirror =
         state.botConfig.whatsappChannelMirror || DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG;
 
+      // Attempt to resolve any pending channel that already has an inviteCode saved
+      const resolvedByInvite: WhatsappDiscoveredChannelLike[] = [];
+      if (isWhatsappDirectConnected()) {
+        for (const ch of currentChannelMirror.sourceChannels) {
+          if (isPendingMirrorJid(ch.jid) && ch.inviteCode) {
+            try {
+              const res = await resolveWhatsappDirectChannel(ch.inviteCode, true);
+              if (res.ok && res.channel) {
+                resolvedByInvite.push(res.channel);
+              }
+            } catch {
+              // Non-fatal: keep saved pending entry
+            }
+          }
+        }
+      }
+
       const liveGroups =
         opts?.liveGroups !== undefined
           ? opts.liveGroups
           : isWhatsappDirectConnected()
             ? await listWhatsappDirectGroups({forceRefresh: false}).catch(() => [])
             : [];
-      const liveChannels =
+      const fetchedChannels =
         opts?.liveChannels !== undefined
           ? opts.liveChannels
           : isWhatsappDirectConnected()
             ? await listWhatsappDirectChannels(currentChannelMirror.sourceChannels).catch(() => [])
             : [];
+      const liveChannelsMap = new Map<string, WhatsappDiscoveredChannelLike>();
+      for (const ch of [...fetchedChannels, ...resolvedByInvite]) {
+        if (ch?.id) liveChannelsMap.set(ch.id, ch);
+      }
+      const liveChannels = Array.from(liveChannelsMap.values());
 
       const result = reconcileMirrorConfigWithWhatsapp({
         targetGroupJid: state.botConfig.whatsappGroupJid || '',
@@ -699,24 +759,54 @@ async function startServer() {
           whatsappChannelMirror: result.channelMirror,
         };
         saveState(state);
-        saveMirrorConfigToDisk(DATA_DIR, {
+        const mirrorPayload = {
           targetGroupJid: result.targetGroupJid,
           targetGroupName: result.targetGroupName,
           whatsappTemplate: state.botConfig.whatsappTemplate,
           groupMirror: result.groupMirror,
           channelMirror: result.channelMirror,
-        });
+          updatedAt: new Date().toISOString(),
+        };
+        saveMirrorConfigToDisk(DATA_DIR, mirrorPayload);
+        void saveWhatsappMirrorConfigToRedis(mirrorPayload, {explicitUserEdit: false}).catch(
+          () => {},
+        );
         broadcast('bot:updated', state.botConfig);
         if (result.fallbackToDefaultTarget) {
           console.warn(
             `[${formatBrasiliaTimestamp()}] [WhatsApp Bootstrap] Grupo salvo estava vazio ou inválido; fallback automático ativado para "${result.targetGroupName}" (${result.targetGroupJid}).`,
           );
         }
-        console.log(
-          `[${formatBrasiliaTimestamp()}] [MirrorSync] Auto-reconciliação concluída: destino="${result.targetGroupName}" (${result.targetGroupJid ? 'OK' : 'aguardando'}) · grupos vinculados=+${result.matchedGroupCount} · canais vinculados=+${result.matchedChannelCount}`,
-        );
         if (result.matchedTarget && result.targetGroupJid) {
           kickstartWhatsappQueueIfReady();
+        }
+      }
+
+      if (result.changed || shouldFetchMissing) {
+        const linkedGroupNames = result.groupMirror.sourceGroups
+          .filter((g) => isRealWhatsappGroupJid(g.jid))
+          .map((g) => `${g.subject} (${g.jid})`)
+          .join(', ');
+        const linkedChannelNames = result.channelMirror.sourceChannels
+          .filter((c) => isRealWhatsappChannelJid(c.jid))
+          .map((c) => `${c.name} (${c.jid})`)
+          .join(', ');
+        console.log(
+          `[${formatBrasiliaTimestamp()}] [MirrorSync] Auto-reconciliação concluída: destino="${result.targetGroupName}" (${result.targetGroupJid ? 'OK' : 'aguardando'}) · grupos vinculados=${result.linkedGroupCount}/${result.groupMirror.sourceGroups.length} (+${result.matchedGroupCount}) · canais vinculados=${result.linkedChannelCount}/${result.channelMirror.sourceChannels.length} (+${result.matchedChannelCount})`,
+        );
+        if (linkedGroupNames) {
+          console.log(`[MirrorSync] Grupos ativos: ${linkedGroupNames}`);
+        }
+        if (linkedChannelNames) {
+          console.log(`[MirrorSync] Canais @newsletter ativos: ${linkedChannelNames}`);
+        } else if (result.pendingChannelCount > 0) {
+          const pendingNames = result.channelMirror.sourceChannels
+            .filter((c) => isPendingMirrorJid(c.jid))
+            .map((c) => c.name)
+            .join(', ');
+          console.log(
+            `[MirrorSync] Canais aguardando JID @newsletter (${result.pendingChannelCount} pendentes — adicione o link do canal no painel para vincular definitivamente no Redis): ${pendingNames}`,
+          );
         }
       }
 
@@ -911,7 +1001,13 @@ async function startServer() {
           const hasValidTarget =
             Boolean(state.botConfig.whatsappGroupJid) &&
             cached.some((g) => g.id === state.botConfig.whatsappGroupJid);
-          if (cached.length === 0 || !hasValidTarget) {
+          const hasPendingGroups = (
+            state.botConfig.whatsappGroupMirror?.sourceGroups || []
+          ).some((g) => isPendingMirrorJid(g.jid));
+          const hasPendingChannels = (
+            state.botConfig.whatsappChannelMirror?.sourceChannels || []
+          ).some((c) => isPendingMirrorJid(c.jid));
+          if (cached.length === 0 || !hasValidTarget || hasPendingGroups || hasPendingChannels) {
             void runBackendWhatsappBootstrapOnConnect(`retry+${delayMs / 1000}s`);
           }
         }, delayMs);

@@ -19,6 +19,7 @@ import {
   buildSafeStoreInstallments,
   DEFAULT_WHATSAPP_TEMPLATE,
   formatWhatsAppPromoMessage,
+  isAmazonShortUrl,
 } from '../src/utils/affiliate.ts';
 import {
   evaluateExactProductMatch,
@@ -33,6 +34,7 @@ import {
   markGeminiKeyRejected,
   runGroundedJsonSearch,
 } from './geminiClient.ts';
+import {unwrapPromoShortlinkUrl} from './mirrorUrlUtils.ts';
 import {
   generateMlAffiliateLinkWithSession,
   getCachedMlShortUrl,
@@ -769,6 +771,16 @@ export function createRadarDealsEngine(deps: RadarDealsEngineDeps) {
       }
 
       if (!resolvedDirectUrl) return null;
+      if (store.id === 'amazon' && isAmazonShortUrl(resolvedDirectUrl)) {
+        const unwrappedAmazon = await withShortTimeout(
+          unwrapPromoShortlinkUrl(resolvedDirectUrl, deal.productName),
+          7_000,
+          resolvedDirectUrl,
+        );
+        if (unwrappedAmazon && !isAmazonShortUrl(unwrappedAmazon)) {
+          resolvedDirectUrl = unwrappedAmazon;
+        }
+      }
       if (store.id === 'shopee' && containsBlockedShopeeSearchUrl(resolvedDirectUrl)) {
         return null;
       }

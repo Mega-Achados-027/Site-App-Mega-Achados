@@ -1,8 +1,15 @@
 import type {AffiliateMode, BotConfig, StoreConfig} from '../src/types.ts';
+import {
+  isRealWhatsappChannelJid,
+  mergeMirrorConfigPreservingRealSources,
+  sanitizePersistentMirrorPayload,
+  type PersistentWhatsappMirrorConfig,
+} from './whatsappMirrorConfigStore.ts';
 
 const STORES_REDIS_KEY = 'stores:config';
 const BOT_PANEL_CONFIG_REDIS_KEY = 'bot:panel:config';
 const TELEGRAM_CONFIG_REDIS_KEY = 'telegram:config';
+const WHATSAPP_MIRROR_CONFIG_REDIS_KEY = 'whatsapp:mirror:config';
 const RADAR_ROTATION_REDIS_KEY = 'radar:rotation:state';
 const UPSTASH_TIMEOUT_MS = 5_000;
 
@@ -48,6 +55,7 @@ export interface PersistedBotPanelConfig {
 
 let storesHydratedFromRedis = false;
 let botPanelConfigHydratedFromRedis = false;
+let mirrorConfigHydratedFromRedis = false;
 
 function cleanEnvValue(raw: string | undefined): string {
   let v = String(raw || '').trim();
@@ -136,6 +144,10 @@ export function isStoresConfigHydratedFromRedis(): boolean {
 
 export function isBotPanelConfigHydratedFromRedis(): boolean {
   return botPanelConfigHydratedFromRedis;
+}
+
+export function isMirrorConfigHydratedFromRedis(): boolean {
+  return mirrorConfigHydratedFromRedis;
 }
 
 export async function saveStoresConfigToRedis(stores: StoreConfig[]): Promise<boolean> {
@@ -610,4 +622,80 @@ export async function setJsonCacheInRedis(
     return false;
   }
 }
+
+export async function loadWhatsappMirrorConfigFromRedis(): Promise<PersistentWhatsappMirrorConfig | null> {
+  if (!getUpstashConfigStoreCreds()) return null;
+  const res = await runUpstashConfigCmd(['GET', WHATSAPP_MIRROR_CONFIG_REDIS_KEY]);
+  if (!res.ok) {
+    console.warn(
+      `[RedisConfig] Falha ao ler ${WHATSAPP_MIRROR_CONFIG_REDIS_KEY} do Upstash Redis: ${res.error || 'erro'}`,
+    );
+    return null;
+  }
+  if (typeof res.result !== 'string' || !res.result.trim()) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(res.result) as unknown;
+    const sanitized = sanitizePersistentMirrorPayload(parsed);
+    if (!sanitized) return null;
+    mirrorConfigHydratedFromRedis = true;
+    return sanitized;
+  } catch (err) {
+    console.warn(
+      `[RedisConfig] JSON inválido em ${WHATSAPP_MIRROR_CONFIG_REDIS_KEY}:`,
+      err instanceof Error ? err.message : String(err),
+    );
+    return null;
+  }
+}
+
+export async function saveWhatsappMirrorConfigToRedis(
+  config: PersistentWhatsappMirrorConfig,
+  options?: {explicitUserEdit?: boolean},
+): Promise<boolean> {
+  if (!getUpstashConfigStoreCreds()) return false;
+  const sanitizedIncoming = sanitizePersistentMirrorPayload(config);
+  if (!sanitizedIncoming) return false;
+
+  let payloadToSave = sanitizedIncoming;
+
+  // Safeguard: automatic startup/reconciliation saves must NEVER wipe real @newsletter channels already saved in Redis
+  if (!options?.explicitUserEdit) {
+    const incomingRealChannels = sanitizedIncoming.channelMirror.sourceChannels.filter((c) =>
+      isRealWhatsappChannelJid(c.jid),
+    );
+    if (incomingRealChannels.length === 0) {
+      const existingRedis = await loadWhatsappMirrorConfigFromRedis().catch(() => null);
+      if (existingRedis) {
+        const existingRealChannels = existingRedis.channelMirror.sourceChannels.filter((c) =>
+          isRealWhatsappChannelJid(c.jid),
+        );
+        if (existingRealChannels.length > 0) {
+          payloadToSave = mergeMirrorConfigPreservingRealSources(existingRedis, sanitizedIncoming);
+        }
+      }
+    }
+  }
+
+  payloadToSave = {
+    ...payloadToSave,
+    updatedAt: new Date().toISOString(),
+  };
+
+  const res = await runUpstashConfigCmd([
+    'SET',
+    WHATSAPP_MIRROR_CONFIG_REDIS_KEY,
+    JSON.stringify(payloadToSave),
+  ]);
+  if (!res.ok) {
+    console.warn(
+      `[RedisConfig] Falha ao salvar ${WHATSAPP_MIRROR_CONFIG_REDIS_KEY} no Upstash Redis: ${res.error || 'erro'}`,
+    );
+    return false;
+  }
+  mirrorConfigHydratedFromRedis = true;
+  return true;
+}
+
 

@@ -94,9 +94,17 @@ const AFFILIATE_EXPAND_ALLOWED_HOSTS = new Set([
   'mercadolibre.com.br',
   'www.mercadolibre.com.br',
   'amzn.to',
+  'www.amzn.to',
   'a.co',
+  'www.a.co',
+  'amzn.eu',
+  'amzn.asia',
   'amazon.com.br',
   'www.amazon.com.br',
+  'm.amazon.com.br',
+  'smile.amazon.com.br',
+  'amazon.com',
+  'www.amazon.com',
   'shp.ee',
   's.shopee.com.br',
   'shopee.com.br',
@@ -866,7 +874,8 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
 
     try {
       let resolved = currentUrl.toString();
-      for (let hop = 0; hop < 5; hop++) {
+      const amazonShortHosts = new Set(['amzn.to', 'a.co', 'amzn.eu', 'amzn.asia']);
+      for (let hop = 0; hop < 8; hop++) {
         const parsedHop = new URL(resolved);
         if (!isAllowedExpandUrl(parsedHop)) break;
 
@@ -885,6 +894,38 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
           });
           const location = response.headers.get('location');
           if (!location || response.status < 300 || response.status >= 400) {
+            // If an Amazon shortlink returned a 200 HTML page, extract meta-refresh / canonical / embedded URL
+            const bareHopHost = parsedHop.hostname.toLowerCase().replace(/^www\./, '');
+            if (amazonShortHosts.has(bareHopHost) && response.ok) {
+              const html = (await response.text().catch(() => '')).slice(0, 64_000);
+              const metaRefresh = html.match(
+                /<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^"']*url=([^"'\s>]+)/i,
+              );
+              const canonical = html.match(
+                /<link[^>]+rel=["']canonical["'][^>]+href=["'](https?:\/\/[^"']+)["']/i,
+              );
+              const embeddedAmazon = html.match(
+                /https?:\/\/(?:www\.|m\.)?amazon\.com(?:\.br)?\/(?:[^"'\s<>\\]*\/)?(?:dp|gp\/product)\/[A-Z0-9]{10}/i,
+              );
+              const fallbackTarget = (
+                metaRefresh?.[1] ||
+                canonical?.[1] ||
+                embeddedAmazon?.[0] ||
+                ''
+              )
+                .replace(/&amp;/g, '&')
+                .trim();
+              if (fallbackTarget) {
+                try {
+                  const candidate = new URL(fallbackTarget, resolved);
+                  if (isAllowedExpandUrl(candidate)) {
+                    resolved = candidate.toString();
+                  }
+                } catch {
+                  // Ignore invalid fallback URL
+                }
+              }
+            }
             break;
           }
           const nextUrl = new URL(location, resolved);
@@ -892,12 +933,16 @@ export function registerCatalogRadarRoutes(app: express.Express, ctx: CatalogRad
             break;
           }
           resolved = nextUrl.toString();
+          const nextBareHost = nextUrl.hostname.toLowerCase().replace(/^www\./, '');
+          const isStillAmazonShort = amazonShortHosts.has(nextBareHost);
           if (
-            nextUrl.searchParams.has('matt_tool') ||
-            nextUrl.searchParams.has('matt_word') ||
-            nextUrl.searchParams.has('tag') ||
-            nextUrl.searchParams.has('awinaffid') ||
-            nextUrl.searchParams.has('af_siteid')
+            !isStillAmazonShort &&
+            (nextUrl.searchParams.has('matt_tool') ||
+              nextUrl.searchParams.has('matt_word') ||
+              nextUrl.searchParams.has('awinaffid') ||
+              nextUrl.searchParams.has('af_siteid') ||
+              (nextBareHost.includes('amazon.') &&
+                /\/(?:dp|gp\/product)\/[A-Z0-9]{10}/i.test(nextUrl.pathname)))
           ) {
             break;
           }

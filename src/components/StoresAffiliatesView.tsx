@@ -1,4 +1,4 @@
-import React, {useState} from 'react';
+import React, {useEffect, useState} from 'react';
 import {
   Check,
   Copy,
@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import type {AffiliateMode, StoreConfig} from '../types.ts';
-import {buildAffiliateUrl} from '../utils/affiliate.ts';
+import {buildAffiliateUrl, isAmazonShortUrl} from '../utils/affiliate.ts';
 import {AffiliateTutorialPanel} from './AffiliateTutorialPanel.tsx';
 import {AdminMercadoLivreConnector} from './AdminMercadoLivreConnector.tsx';
 
@@ -33,6 +33,8 @@ export const StoresAffiliatesView: React.FC<StoresAffiliatesViewProps> = ({
   const [savedId, setSavedId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [testUrlInput, setTestUrlInput] = useState<Record<string, string>>({});
+  const [expandedAmazonPreview, setExpandedAmazonPreview] = useState<Record<string, string>>({});
+  const [expandingAmazonId, setExpandingAmazonId] = useState<string | null>(null);
   const [showAddModal, setShowAddModal] = useState(false);
 
   const [newName, setNewName] = useState('');
@@ -101,6 +103,50 @@ export const StoresAffiliatesView: React.FC<StoresAffiliatesViewProps> = ({
       // Clipboard blocked
     }
   };
+
+  // Automatically follow HTTP redirects for shortened Amazon links (amzn.to / a.co) in the preview tester
+  const amazonPreviewRaw = (testUrlInput['amazon'] || '').trim();
+  useEffect(() => {
+    if (!amazonPreviewRaw || !isAmazonShortUrl(amazonPreviewRaw)) {
+      setExpandedAmazonPreview((prev) => {
+        if (!prev['amazon']) return prev;
+        const next = {...prev};
+        delete next['amazon'];
+        return next;
+      });
+      setExpandingAmazonId((curr) => (curr === 'amazon' ? null : curr));
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      setExpandingAmazonId('amazon');
+      try {
+        const res = await fetch('/api/affiliate/expand-url', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({url: amazonPreviewRaw}),
+          signal: controller.signal,
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as {expandedUrl?: string};
+        if (data?.expandedUrl && !controller.signal.aborted) {
+          setExpandedAmazonPreview((prev) => ({...prev, amazon: data.expandedUrl!}));
+        }
+      } catch {
+        // Ignore abort / transient expand errors
+      } finally {
+        if (!controller.signal.aborted) {
+          setExpandingAmazonId((curr) => (curr === 'amazon' ? null : curr));
+        }
+      }
+    }, 250);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [amazonPreviewRaw]);
 
   const handleAddStoreSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -192,13 +238,19 @@ export const StoresAffiliatesView: React.FC<StoresAffiliatesViewProps> = ({
             store.id === 'mercadolivre'
               ? 'https://www.mercadolivre.com.br/p/MLB18917848'
               : store.id === 'amazon'
-                ? 'https://www.amazon.com.br/dp/B0CS12345'
+                ? 'https://www.amazon.com.br/dp/B0CS12345X'
                 : store.id === 'kabum'
                   ? 'https://www.kabum.com.br/produto/520369'
                   : store.id === 'magalu'
                     ? 'https://www.magazineluiza.com.br/produto-oferta/p/234567800/'
                     : `https://www.${val.domain}/produto/oferta-destaque-2026`;
-          const sampleRawUrl = testUrlInput[store.id] || defaultSampleUrl;
+          const rawPreviewInput = testUrlInput[store.id] || defaultSampleUrl;
+          const sampleRawUrl =
+            store.id === 'amazon' &&
+            isAmazonShortUrl(rawPreviewInput) &&
+            expandedAmazonPreview[store.id]
+              ? expandedAmazonPreview[store.id]
+              : rawPreviewInput;
           const generatedAffiliateUrl = buildAffiliateUrl(sampleRawUrl, val);
 
           return (
@@ -424,7 +476,9 @@ export const StoresAffiliatesView: React.FC<StoresAffiliatesViewProps> = ({
                     className="w-full min-h-[34px] px-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#0B0C10] text-[11px] text-zinc-700 dark:text-zinc-300 placeholder:text-zinc-400 focus:outline-none focus:ring-1 focus:ring-red-600 dark:focus:ring-yellow-400"
                   />
                   <div className="px-3 py-2 rounded-lg bg-zinc-50 dark:bg-[#0B0C10] border border-zinc-200/80 dark:border-zinc-800 text-[11px] font-mono text-amber-700 dark:text-yellow-400 break-all">
-                    {generatedAffiliateUrl}
+                    {expandingAmazonId === store.id
+                      ? 'Expandindo link encurtado da Amazon...'
+                      : generatedAffiliateUrl}
                   </div>
                 </div>
               </div>

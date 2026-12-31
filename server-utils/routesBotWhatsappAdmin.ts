@@ -51,9 +51,11 @@ import {
 import {checkAndReserveProductForPost} from './postedProductDedupStore.ts';
 import {
   isBotPanelConfigHydratedFromRedis,
+  isMirrorConfigHydratedFromRedis,
   loadTelegramConfigFromRedis,
   saveBotPanelConfigToRedis,
   saveTelegramConfigToRedis,
+  saveWhatsappMirrorConfigToRedis,
 } from './redisConfigStore.ts';
 import type {RadarDealsEngine} from './radarDealsEngine.ts';
 import {
@@ -122,6 +124,7 @@ import {
   isPendingMirrorJid,
   isRealWhatsappChannelJid,
   isRealWhatsappGroupJid,
+  mergeMirrorConfigPreservingRealSources,
   mirrorNamesMatch,
   saveMirrorConfigToDisk,
   type WhatsappDiscoveredChannelLike,
@@ -248,7 +251,10 @@ export function registerBotWhatsappAdminRoutes(
     );
     return {
       serverBootId,
-      mirrorUpdatedOnServer: mirrorConfigTouchedOnServer || isBotPanelConfigHydratedFromRedis(),
+      mirrorUpdatedOnServer:
+        mirrorConfigTouchedOnServer ||
+        isBotPanelConfigHydratedFromRedis() ||
+        isMirrorConfigHydratedFromRedis(),
       groupMirror,
       channelMirror,
       targetGroupJid: String(state.botConfig.whatsappGroupJid || '').trim(),
@@ -262,9 +268,9 @@ export function registerBotWhatsappAdminRoutes(
     };
   }
 
-  function persistCurrentMirrorSnapshotToDisk() {
+  function persistCurrentMirrorSnapshotToDisk(explicitUserEdit = false) {
     const snap = buildMirrorCloudSnapshot();
-    saveMirrorConfigToDisk(dataDir, {
+    const payload = {
       targetGroupJid: snap.targetGroupJid,
       targetGroupName: snap.targetGroupName,
       whatsappTemplate: resolveSafeWhatsAppTemplate(
@@ -273,7 +279,10 @@ export function registerBotWhatsappAdminRoutes(
       ),
       groupMirror: snap.groupMirror,
       channelMirror: snap.channelMirror,
-    });
+      updatedAt: new Date().toISOString(),
+    };
+    saveMirrorConfigToDisk(dataDir, payload);
+    void saveWhatsappMirrorConfigToRedis(payload, {explicitUserEdit}).catch(() => {});
   }
 
   function runAutomaticDiagnosticLogCleanup(forceRecord = false): {
@@ -764,7 +773,9 @@ export function registerBotWhatsappAdminRoutes(
       ) {
         mirrorConfigTouchedOnServer = true;
       }
-      persistCurrentMirrorSnapshotToDisk();
+      persistCurrentMirrorSnapshotToDisk(
+        body.whatsappGroupMirror !== undefined || body.whatsappChannelMirror !== undefined,
+      );
     }
     if (templateOrGroupChanged) {
       whatsappEngine.refreshPendingQueueWithCurrentTemplate();
@@ -2814,7 +2825,7 @@ export function registerBotWhatsappAdminRoutes(
       whatsappGroupMirror: sanitized,
     };
     saveState(state);
-    persistCurrentMirrorSnapshotToDisk();
+    persistCurrentMirrorSnapshotToDisk(true);
     broadcast('bot:updated', state.botConfig);
     res.json({ok: true, config: sanitized, cloudSnapshot: buildMirrorCloudSnapshot()});
   });
@@ -2961,7 +2972,7 @@ export function registerBotWhatsappAdminRoutes(
       whatsappChannelMirror: sanitized,
     };
     saveState(state);
-    persistCurrentMirrorSnapshotToDisk();
+    persistCurrentMirrorSnapshotToDisk(true);
     broadcast('bot:updated', state.botConfig);
 
     const realJids = sanitized.sourceChannels
@@ -3159,16 +3170,41 @@ export function registerBotWhatsappAdminRoutes(
     );
     const sanitizedChannelMirror = sanitizeWhatsappChannelMirrorConfig(body.channelMirror);
 
+    const currentGroupMirror = sanitizeWhatsappGroupMirrorConfig(
+      state.botConfig.whatsappGroupMirror,
+      resolvedTargetJid,
+      resolvedTargetName,
+    );
+    const currentChannelMirror = sanitizeWhatsappChannelMirrorConfig(
+      state.botConfig.whatsappChannelMirror,
+    );
+    const mergedRestore = mergeMirrorConfigPreservingRealSources(
+      {
+        targetGroupJid: resolvedTargetJid,
+        targetGroupName: resolvedTargetName,
+        groupMirror: currentGroupMirror,
+        channelMirror: currentChannelMirror,
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        targetGroupJid: resolvedTargetJid,
+        targetGroupName: resolvedTargetName,
+        groupMirror: sanitizedGroupMirror,
+        channelMirror: sanitizedChannelMirror,
+        updatedAt: new Date().toISOString(),
+      },
+    );
+
     mirrorConfigTouchedOnServer = true;
     state.botConfig = {
       ...state.botConfig,
-      whatsappGroupJid: resolvedTargetJid,
-      whatsappGroupName: resolvedTargetName,
-      whatsappGroupMirror: sanitizedGroupMirror,
-      whatsappChannelMirror: sanitizedChannelMirror,
+      whatsappGroupJid: mergedRestore.targetGroupJid,
+      whatsappGroupName: mergedRestore.targetGroupName,
+      whatsappGroupMirror: mergedRestore.groupMirror,
+      whatsappChannelMirror: mergedRestore.channelMirror,
     };
     saveState(state);
-    persistCurrentMirrorSnapshotToDisk();
+    persistCurrentMirrorSnapshotToDisk(false);
     broadcast('bot:updated', state.botConfig);
 
     if (isWhatsappDirectConnected()) {

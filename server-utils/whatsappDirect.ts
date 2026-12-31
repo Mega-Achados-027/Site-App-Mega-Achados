@@ -122,7 +122,11 @@ export interface IncomingWhatsappMediaBuffer {
 export interface IncomingWhatsappGroupMessage {
   messageId: string;
   groupJid: string;
+  remoteJidAlt?: string;
   senderJid?: string;
+  fromMe?: boolean;
+  upsertType?: string;
+  staleAgeSec?: number;
   text: string;
   timestampMs: number;
   hasImage: boolean;
@@ -132,7 +136,11 @@ export interface IncomingWhatsappGroupMessage {
 export interface IncomingWhatsappChannelMessage {
   messageId: string;
   channelJid: string;
+  remoteJidAlt?: string;
   channelName?: string;
+  fromMe?: boolean;
+  upsertType?: string;
+  staleAgeSec?: number;
   text: string;
   timestampMs: number;
   hasImage: boolean;
@@ -1130,7 +1138,7 @@ function unwrapIncomingMessageContent(
   raw: proto.IMessage | null | undefined,
 ): proto.IMessage | null {
   let current = raw || null;
-  for (let depth = 0; depth < 4 && current; depth++) {
+  for (let depth = 0; depth < 6 && current; depth++) {
     if (current.ephemeralMessage?.message) {
       current = current.ephemeralMessage.message;
       continue;
@@ -1145,6 +1153,20 @@ function unwrapIncomingMessageContent(
     }
     if (current.viewOnceMessageV2Extension?.message) {
       current = current.viewOnceMessageV2Extension.message;
+      continue;
+    }
+    if (current.documentWithCaptionMessage?.message) {
+      current = current.documentWithCaptionMessage.message;
+      continue;
+    }
+    if (current.editedMessage?.message) {
+      current = current.editedMessage.message;
+      continue;
+    }
+    const associatedChild = (current as Record<string, {message?: proto.IMessage | null}>)
+      .associatedChildMessage?.message;
+    if (associatedChild) {
+      current = associatedChild;
       continue;
     }
     break;
@@ -3311,29 +3333,40 @@ export async function startWhatsappDirectConnection(options?: {
 
       for (const webMsg of messages) {
         try {
-          const remoteJid = String(webMsg.key?.remoteJid || '').trim();
+          const rawRemoteJid = String(webMsg.key?.remoteJid || '').trim();
+          const remoteJidAlt = String(
+            (webMsg.key as {remoteJidAlt?: string} | undefined)?.remoteJidAlt || '',
+          ).trim();
           const messageId = String(webMsg.key?.id || '').trim();
-          if (!remoteJid || !messageId) continue;
+          if ((!rawRemoteJid && !remoteJidAlt) || !messageId) continue;
 
-          const isGroupMsg = remoteJid.endsWith('@g.us');
-          const isChannelMsg = remoteJid.endsWith('@newsletter');
+          const effectiveRemoteJid =
+            rawRemoteJid.endsWith('@g.us') || rawRemoteJid.endsWith('@newsletter')
+              ? rawRemoteJid
+              : remoteJidAlt.endsWith('@g.us') || remoteJidAlt.endsWith('@newsletter')
+                ? remoteJidAlt
+                : rawRemoteJid;
+
+          const isGroupMsg = effectiveRemoteJid.endsWith('@g.us');
+          const isChannelMsg = effectiveRemoteJid.endsWith('@newsletter');
           if (!isGroupMsg && !isChannelMsg) continue;
-          // Groups only process live 'notify' events; channels emit plaintext updates via 'append' in Baileys
-          if (isGroupMsg && type !== 'notify') continue;
-          if (isGroupMsg && webMsg.key?.fromMe) continue;
 
           if (isChannelMsg) {
-            recordDiscoveredChannel({id: remoteJid});
+            recordDiscoveredChannel({id: effectiveRemoteJid});
           }
 
           const rawTs = Number(webMsg.messageTimestamp || 0);
           const timestampMs = rawTs > 0 ? (rawTs > 1e12 ? rawTs : rawTs * 1000) : Date.now();
-          // Ignore stale history messages older than 5 minutes
-          if (Date.now() - timestampMs > 5 * 60 * 1000) continue;
+          const staleAgeSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
+          const isFromMe = Boolean(webMsg.key?.fromMe);
+
+          // Avoid log storms from old history-sync dumps during reconnect ('append' older than 5 min)
+          if (type === 'append' && staleAgeSec > 5 * 60) {
+            continue;
+          }
 
           const unwrapped = unwrapIncomingMessageContent(webMsg.message);
           const text = extractTextFromIncomingMessage(unwrapped);
-          if (!text) continue;
 
           const capturedMessageId = messageId;
           const capturedWebMsg = webMsg;
@@ -3362,27 +3395,36 @@ export async function startWhatsappDirectConnection(options?: {
             if (!listener) continue;
             const payload: IncomingWhatsappGroupMessage = {
               messageId,
-              groupJid: remoteJid,
+              groupJid: effectiveRemoteJid,
+              ...(remoteJidAlt && remoteJidAlt !== effectiveRemoteJid ? {remoteJidAlt} : {}),
               senderJid: webMsg.key?.participant || undefined,
+              fromMe: isFromMe,
+              upsertType: type,
+              staleAgeSec,
               text,
               timestampMs,
               hasImage,
               downloadImage,
             };
-            void Promise.resolve(listener(payload)).catch(() => {});
+            void Promise.resolve(listener(payload)).catch((err) => {
+              console.error(
+                `[${formatBrasiliaTimestamp()}] [Mirror] Erro não tratado no listener de grupo (${effectiveRemoteJid}, msg=${messageId}):`,
+                err instanceof Error ? err.message : String(err),
+              );
+            });
           } else if (isChannelMsg) {
             const channelListener = onIncomingChannelMessageCallback;
             if (!channelListener) continue;
             const emitChannelMessage = async () => {
-              let knownChannel = discoveredChannelsMap.get(remoteJid);
-              if (!knownChannel || !knownChannel.name || knownChannel.name === remoteJid) {
+              let knownChannel = discoveredChannelsMap.get(effectiveRemoteJid);
+              if (!knownChannel || !knownChannel.name || knownChannel.name === effectiveRemoteJid) {
                 try {
                   const meta = await withTimeout(
-                    sock.newsletterMetadata('jid', remoteJid),
+                    sock.newsletterMetadata('jid', effectiveRemoteJid),
                     3_500,
                     'Channel metadata timeout',
                   );
-                  const normalized = normalizeNewsletterMetadata(meta, remoteJid);
+                  const normalized = normalizeNewsletterMetadata(meta, effectiveRemoteJid);
                   if (normalized) knownChannel = normalized;
                 } catch {
                   // Keep fallback
@@ -3390,8 +3432,12 @@ export async function startWhatsappDirectConnection(options?: {
               }
               const payload: IncomingWhatsappChannelMessage = {
                 messageId,
-                channelJid: remoteJid,
+                channelJid: effectiveRemoteJid,
+                ...(remoteJidAlt && remoteJidAlt !== effectiveRemoteJid ? {remoteJidAlt} : {}),
                 channelName: knownChannel?.name,
+                fromMe: isFromMe,
+                upsertType: type,
+                staleAgeSec,
                 text,
                 timestampMs,
                 hasImage,
@@ -3399,10 +3445,18 @@ export async function startWhatsappDirectConnection(options?: {
               };
               await Promise.resolve(channelListener(payload));
             };
-            void emitChannelMessage().catch(() => {});
+            void emitChannelMessage().catch((err) => {
+              console.error(
+                `[${formatBrasiliaTimestamp()}] [Mirror] Erro não tratado no listener de canal @newsletter (${effectiveRemoteJid}, msg=${messageId}):`,
+                err instanceof Error ? err.message : String(err),
+              );
+            });
           }
-        } catch {
-          // Ignore malformed individual incoming message
+        } catch (err) {
+          console.warn(
+            `[${formatBrasiliaTimestamp()}] [Mirror] Erro ao decodificar mensagem recebida em messages.upsert:`,
+            err instanceof Error ? err.message : String(err),
+          );
         }
       }
     });
@@ -4380,13 +4434,25 @@ export async function pollWhatsappDirectChannels(
 
           emitted += 1;
           await Promise.resolve(listener(payload));
-        } catch {
-          // Ignore individual undecodable newsletter item
+        } catch (decodeErr) {
+          console.warn(
+            `[${formatBrasiliaTimestamp()}] [Mirror] Falha ao decodificar post do canal ${jid}:`,
+            decodeErr instanceof Error ? decodeErr.message : String(decodeErr),
+          );
         }
       }
-    } catch {
-      // Non-fatal: continue polling remaining channels
+    } catch (pollErr) {
+      console.warn(
+        `[${formatBrasiliaTimestamp()}] [Mirror] Erro no polling do canal @newsletter (${jid}):`,
+        pollErr instanceof Error ? pollErr.message : String(pollErr),
+      );
     }
+  }
+
+  if (emitted > 0) {
+    console.log(
+      `[${formatBrasiliaTimestamp()}] [Mirror] Polling de canais @newsletter: ${emitted} post(s) enviado(s) ao pipeline (canais verificados=${checked}).`,
+    );
   }
 
   return {checked, emitted};

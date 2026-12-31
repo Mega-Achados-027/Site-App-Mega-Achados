@@ -75,7 +75,15 @@ import {
   initPostedProductDedupStore,
   isProductPostedInRedis,
 } from './postedProductDedupStore.ts';
-import {isPendingMirrorJid, mirrorNamesMatch} from './whatsappMirrorConfigStore.ts';
+import {saveWhatsappMirrorConfigToRedis} from './redisConfigStore.ts';
+import {
+  DEFAULT_MIRROR_TARGET_GROUP_NAME,
+  isPendingMirrorJid,
+  isRealWhatsappChannelJid,
+  isRealWhatsappGroupJid,
+  mirrorNamesMatch,
+  normalizeMirrorNameLoose,
+} from './whatsappMirrorConfigStore.ts';
 
 export interface WhatsappDispatchEngineDeps {
   getState: () => AppStateSnapshot;
@@ -374,8 +382,13 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
 
     // 1. Confirm live BuyBox price (for Amazon BR), product existence, and coherent installments before sending
     try {
+      const matchedStoreForVerify =
+        state.stores.find((s) => s.id === effectiveDeal.storeId) || null;
       const verification = await raceWithSendTimeout(
-        verifyAndReconcileDealBeforeQueue(effectiveDeal, {bypassCache: true}),
+        verifyAndReconcileDealBeforeQueue(effectiveDeal, {
+          bypassCache: true,
+          store: matchedStoreForVerify,
+        }),
         18_000,
         'verificação pré-envio da oferta',
       );
@@ -397,6 +410,16 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       }
 
       effectiveDeal = verification.deal;
+      if (matchedStoreForVerify && effectiveDeal.rawUrl) {
+        const isAmazonDeal =
+          effectiveDeal.storeId === 'amazon' || /amazon\.com\.br/i.test(effectiveDeal.rawUrl);
+        if (isAmazonDeal) {
+          effectiveDeal = {
+            ...effectiveDeal,
+            affiliateUrl: buildAffiliateUrl(effectiveDeal.rawUrl, matchedStoreForVerify),
+          };
+        }
+      }
       const verifiedDealIdx = state.announcedDeals.findIndex((item) => item.id === effectiveDeal.id);
       if (verifiedDealIdx !== -1) {
         state.announcedDeals[verifiedDealIdx] = {
@@ -1578,13 +1601,27 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       }
 
       // Mandatory pre-queue sanity check (confirms real One-Time BuyBox price on Amazon & coherent installments)
-      const preCheck = await verifyAndReconcileDealBeforeQueue(rawDeal);
+      const matchedStoreForPreCheck =
+        state.stores.find((s) => s.id === rawDeal.storeId) || null;
+      const preCheck = await verifyAndReconcileDealBeforeQueue(rawDeal, {
+        store: matchedStoreForPreCheck,
+      });
       if (!preCheck.valid || !preCheck.deal) {
         discardedDealIds.add(rawDeal.id);
         continue;
       }
 
-      const deal = preCheck.deal;
+      let deal = preCheck.deal;
+      if (matchedStoreForPreCheck && deal.rawUrl) {
+        const isAmazonDeal =
+          deal.storeId === 'amazon' || /amazon\.com\.br/i.test(deal.rawUrl);
+        if (isAmazonDeal) {
+          deal = {
+            ...deal,
+            affiliateUrl: buildAffiliateUrl(deal.rawUrl, matchedStoreForPreCheck),
+          };
+        }
+      }
       const dealIdx = state.announcedDeals.findIndex((item) => item.id === deal.id);
       if (dealIdx !== -1) {
         state.announcedDeals[dealIdx] = {
@@ -1695,31 +1732,95 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     return createdEntries;
   }
 
-  async function convertSinglePromoUrlToUserAffiliate(
+  type MirrorLinkRejection = {
+    kind: 'unsupported_store' | 'blocked_filter' | 'conversion_error';
+    url: string;
+    domain: string;
+    reason: string;
+  };
+
+  async function convertSinglePromoUrlDetailed(
     rawUrl: string,
     hintTitle?: string,
-  ): Promise<WhatsappMirrorConvertedLink | null> {
+  ): Promise<
+    | {ok: true; link: WhatsappMirrorConvertedLink}
+    | {ok: false; rejection: MirrorLinkRejection}
+  > {
     const activeStores = getState().stores.filter((s) => s.active);
-    const resolvedUrl = await unwrapPromoShortlinkUrl(rawUrl, hintTitle);
-    const normalizedResolved = normalizeKnownAffiliatePath(resolvedUrl);
-
-    if (isBlockedOrUnwrappedCompetitorUrl(normalizedResolved)) {
-      return null;
+    let resolvedUrl = rawUrl;
+    try {
+      resolvedUrl = await unwrapPromoShortlinkUrl(rawUrl, hintTitle);
+    } catch (unwrapErr) {
+      const errMsg = unwrapErr instanceof Error ? unwrapErr.message : String(unwrapErr);
+      return {
+        ok: false,
+        rejection: {
+          kind: 'conversion_error',
+          url: rawUrl,
+          domain: (() => {
+            try {
+              return new URL(rawUrl).hostname;
+            } catch {
+              return 'url-invalida';
+            }
+          })(),
+          reason: `falha ao expandir link encurtado: ${errMsg}`,
+        },
+      };
     }
 
+    const normalizedResolved = normalizeKnownAffiliatePath(resolvedUrl);
     let resolvedHostname = '';
     try {
       resolvedHostname = new URL(normalizedResolved).hostname;
     } catch {
-      return null;
+      return {
+        ok: false,
+        rejection: {
+          kind: 'conversion_error',
+          url: rawUrl,
+          domain: 'url-invalida',
+          reason: `URL resolvida inválida (${normalizedResolved.slice(0, 120)})`,
+        },
+      };
+    }
+
+    if (isBlockedOrUnwrappedCompetitorUrl(normalizedResolved)) {
+      return {
+        ok: false,
+        rejection: {
+          kind: 'blocked_filter',
+          url: normalizedResolved,
+          domain: resolvedHostname,
+          reason: `URL bloqueada/concorrente não expandida (${resolvedHostname})`,
+        },
+      };
     }
 
     const matchedStore = matchConfiguredStore(activeStores, resolvedHostname);
-    if (!matchedStore) return null;
+    if (!matchedStore) {
+      return {
+        ok: false,
+        rejection: {
+          kind: 'unsupported_store',
+          url: normalizedResolved,
+          domain: resolvedHostname,
+          reason: `domínio não pertence a nenhuma loja ativa configurada (${resolvedHostname})`,
+        },
+      };
+    }
 
     const cleanProductUrl = stripCompetitorAffiliateParams(normalizedResolved, matchedStore);
     if (isBlockedOrUnwrappedCompetitorUrl(cleanProductUrl)) {
-      return null;
+      return {
+        ok: false,
+        rejection: {
+          kind: 'blocked_filter',
+          url: cleanProductUrl,
+          domain: resolvedHostname,
+          reason: `URL bloqueada após limpeza de parâmetros (${resolvedHostname})`,
+        },
+      };
     }
 
     const cleanDomain = matchedStore.domain.toLowerCase().replace(/^www\./, '');
@@ -1745,22 +1846,36 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         console.warn(
           `[${formatBrasiliaTimestamp()}] [Shopee Mirror Guard] Link descartado (não resolveu para página direta de produto): ${rawUrl} -> ${canonicalShopee}`,
         );
-        return null;
+        return {
+          ok: false,
+          rejection: {
+            kind: 'blocked_filter',
+            url: canonicalShopee || rawUrl,
+            domain: resolvedHostname,
+            reason: 'link da Shopee não resolveu para página direta de produto (/search ou inválido)',
+          },
+        };
       }
 
       finalProductUrl = canonicalShopee;
       let shopeeAffiliateUrl = '';
 
       if (isShopeeOpenApiConfigured()) {
-        const converted = await convertShopeeUrlViaOpenApi(canonicalShopee, matchedStore);
-        if (
-          converted?.affiliateUrl &&
-          !containsBlockedShopeeSearchUrl(converted.affiliateUrl)
-        ) {
-          shopeeAffiliateUrl = converted.affiliateUrl;
-          if (converted.rawUrl && isDirectShopeeProductUrl(converted.rawUrl)) {
-            finalProductUrl = converted.rawUrl;
+        try {
+          const converted = await convertShopeeUrlViaOpenApi(canonicalShopee, matchedStore);
+          if (
+            converted?.affiliateUrl &&
+            !containsBlockedShopeeSearchUrl(converted.affiliateUrl)
+          ) {
+            shopeeAffiliateUrl = converted.affiliateUrl;
+            if (converted.rawUrl && isDirectShopeeProductUrl(converted.rawUrl)) {
+              finalProductUrl = converted.rawUrl;
+            }
           }
+        } catch (spErr) {
+          console.warn(
+            `[${formatBrasiliaTimestamp()}] [Mirror] erro na conversão de link/tag Shopee OpenAPI (${canonicalShopee}): ${spErr instanceof Error ? spErr.message : String(spErr)}`,
+          );
         }
       }
 
@@ -1780,13 +1895,22 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         console.warn(
           `[${formatBrasiliaTimestamp()}] [Shopee Mirror Guard] Não foi possível gerar link de afiliado direto da Shopee para ${finalProductUrl} — oferta descartada.`,
         );
-        return null;
+        return {
+          ok: false,
+          rejection: {
+            kind: 'conversion_error',
+            url: finalProductUrl,
+            domain: resolvedHostname,
+            reason: 'não foi possível gerar link de afiliado direto da Shopee (OpenAPI/tag)',
+          },
+        };
       }
 
       convertedUrl = shopeeAffiliateUrl;
     }
 
     if (isMlStore && !usedMlLinkBuilder) {
+      let mlErrorDetail = '';
       const cachedShort = getCachedMlShortUrl(cleanProductUrl);
       if (cachedShort) {
         convertedUrl = cachedShort;
@@ -1800,14 +1924,26 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
           if (gen.ok && gen.shortUrl) {
             convertedUrl = gen.shortUrl;
             usedMlLinkBuilder = true;
+          } else {
+            mlErrorDetail = gen.error || 'Gerador Oficial ML não retornou shortlink meli.la';
           }
-        } catch {
-          // Handled below by official shortlink check
+        } catch (mlErr) {
+          mlErrorDetail = mlErr instanceof Error ? mlErr.message : String(mlErr);
         }
+      } else {
+        mlErrorDetail = 'Sessão do Gerador Oficial Mercado Livre não conectada (sem meli.la)';
       }
 
       if (!isOfficialMlShortUrl(convertedUrl)) {
-        return null;
+        return {
+          ok: false,
+          rejection: {
+            kind: 'conversion_error',
+            url: cleanProductUrl,
+            domain: resolvedHostname,
+            reason: mlErrorDetail || 'link do Mercado Livre sem shortlink oficial meli.la',
+          },
+        };
       }
     }
 
@@ -1815,17 +1951,36 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       console.warn(
         `[${formatBrasiliaTimestamp()}] [Shopee Mirror Guard] URL de pesquisa bloqueada na conversão: ${convertedUrl}`,
       );
-      return null;
+      return {
+        ok: false,
+        rejection: {
+          kind: 'blocked_filter',
+          url: convertedUrl,
+          domain: resolvedHostname,
+          reason: 'URL de pesquisa da Shopee (/search) bloqueada na conversão',
+        },
+      };
     }
 
     return {
-      storeId: matchedStore.id,
-      storeName: matchedStore.name,
-      originalUrl: rawUrl,
-      resolvedUrl: finalProductUrl,
-      convertedUrl,
-      usedMlLinkBuilder,
+      ok: true,
+      link: {
+        storeId: matchedStore.id,
+        storeName: matchedStore.name,
+        originalUrl: rawUrl,
+        resolvedUrl: finalProductUrl,
+        convertedUrl,
+        usedMlLinkBuilder,
+      },
     };
+  }
+
+  async function convertSinglePromoUrlToUserAffiliate(
+    rawUrl: string,
+    hintTitle?: string,
+  ): Promise<WhatsappMirrorConvertedLink | null> {
+    const detailed = await convertSinglePromoUrlDetailed(rawUrl, hintTitle);
+    return detailed.ok ? detailed.link : null;
   }
 
   async function convertGroupPromoMessageWithAffiliates(
@@ -1840,6 +1995,7 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     baseMessageWithoutFooter: string;
     convertedLinks: WhatsappMirrorConvertedLink[];
     unmatchedUrls: string[];
+    rejectedLinks: MirrorLinkRejection[];
   }> {
     const state = getState();
     const replaceCompetitorInvites = options?.replaceCompetitorInvites !== false;
@@ -1861,6 +2017,7 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     const replacements = new Map<string, string>();
     const convertedLinks: WhatsappMirrorConvertedLink[] = [];
     const unmatchedUrls: string[] = [];
+    const rejectedLinks: MirrorLinkRejection[] = [];
     const ownInviteUrl = String(state.botConfig.whatsappGroupInviteUrl || '').trim();
 
     await Promise.all(
@@ -1872,12 +2029,13 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
           return;
         }
 
-        const converted = await convertSinglePromoUrlToUserAffiliate(urlStr, hintTitle);
-        if (converted) {
-          replacements.set(urlStr, converted.convertedUrl);
-          convertedLinks.push(converted);
+        const detailed = await convertSinglePromoUrlDetailed(urlStr, hintTitle);
+        if (detailed.ok) {
+          replacements.set(urlStr, detailed.link.convertedUrl);
+          convertedLinks.push(detailed.link);
         } else {
           unmatchedUrls.push(urlStr);
+          rejectedLinks.push(detailed.rejection);
           if (replaceCompetitorInvites && isBlockedOrUnwrappedCompetitorUrl(urlStr)) {
             replacements.set(urlStr, '');
           }
@@ -1906,6 +2064,7 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       baseMessageWithoutFooter,
       convertedLinks,
       unmatchedUrls,
+      rejectedLinks,
     };
   }
 
@@ -2120,6 +2279,9 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       upgraded = {text: effectiveMessage, hasUnconvertedMlUrl: /mercadolivre\.com\.br/i.test(effectiveMessage)};
     }
     if (upgraded.hasUnconvertedMlUrl) {
+      console.warn(
+        `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: bloqueada por filtro/BuyBox (link do Mercado Livre sem prefixo oficial meli.la) | msg=${opts.sourceMessageId}`,
+      );
       updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
         status: 'failed',
         detail:
@@ -2145,6 +2307,9 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         textFallback: upgraded.text,
       });
       if (!atomicLock.allowed) {
+        console.log(
+          `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: duplicada no Redis (chave=${atomicLock.redisKey || 'n/a'}) | msg=${opts.sourceMessageId}`,
+        );
         updateWhatsappMirrorLogEntry(opts.mirrorEntryId, {
           status: 'failed',
           detail: `BLOQUEADA (duplicada no Redis: ${atomicLock.redisKey || 'n/a'})`,
@@ -2170,6 +2335,9 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
 
     if (canAutoHealWhatsappDirect() && groupJid) {
       try {
+        console.log(
+          `[${formatBrasiliaTimestamp()}] [Mirror] Enviando para destino "${groupName}" (${groupJid}) | msg=${opts.sourceMessageId} | tentativa=${attemptNumber}/${MAX_CONSECUTIVE_ITEM_FAILURES} | imagem=${verifiedImageBuffer ? 'sim' : 'não'}`,
+        );
         const directRes = await raceWithSendTimeout(
           sendWhatsappDirectToGroup(groupJid, messageToSend, {
             imageBuffer: verifiedImageBuffer,
@@ -2188,17 +2356,23 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         waIsCryptoGroupError =
           !directRes.ok &&
           (Boolean(directRes.isCryptoGroupError) || isSignalOrSenderKeyError(waDetail));
-        if (!directRes.ok) {
+        if (directRes.ok) {
+          console.log(
+            `[${formatBrasiliaTimestamp()}] [Mirror] Enviada com sucesso para destino "${groupName}" (${groupJid}) | msg=${opts.sourceMessageId} | ${waDetail}`,
+          );
+        } else {
           console.error(
-            `[${formatBrasiliaTimestamp()}] [Mirror Queue] Falha no envio WhatsApp (tentativa ${attemptNumber}/${MAX_CONSECUTIVE_ITEM_FAILURES}, cryptoSignal=${waIsCryptoGroupError}, msg=${opts.sourceMessageId}): ${waDetail}`,
+            `[${formatBrasiliaTimestamp()}] [Mirror] Falha no envio para destino "${groupName}" (${groupJid}) | tentativa=${attemptNumber}/${MAX_CONSECUTIVE_ITEM_FAILURES} | code=${waErrorCode ?? 'n/a'} | cryptoSignal=${waIsCryptoGroupError} | msg=${opts.sourceMessageId} | erro=${waDetail}`,
           );
         }
       } catch (waErr) {
         waDetail =
-          waErr instanceof Error ? waErr.message : String(waErr || 'Timeout 25s no envio WhatsApp');
+          waErr instanceof Error
+            ? `${waErr.message}${waErr.stack ? ` | ${waErr.stack.split('\n')[0]}` : ''}`
+            : String(waErr || 'Timeout 25s no envio WhatsApp');
         waIsCryptoGroupError = isSignalOrSenderKeyError(waDetail);
         console.error(
-          `[${formatBrasiliaTimestamp()}] [Mirror Queue] Erro/Timeout no envio WhatsApp (tentativa ${attemptNumber}/${MAX_CONSECUTIVE_ITEM_FAILURES}, cryptoSignal=${waIsCryptoGroupError}, msg=${opts.sourceMessageId}): ${waDetail}`,
+          `[${formatBrasiliaTimestamp()}] [Mirror] Exceção/Timeout no envio para destino "${groupName}" (${groupJid}) | tentativa=${attemptNumber}/${MAX_CONSECUTIVE_ITEM_FAILURES} | cryptoSignal=${waIsCryptoGroupError} | msg=${opts.sourceMessageId} | erro=${waDetail}`,
         );
         if (!waIsCryptoGroupError) {
           recoverWhatsappDirectAfterSocketError(`mirror-send-timeout:${waDetail.slice(0, 60)}`, {
@@ -2226,12 +2400,25 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         waDetail = resp.ok
           ? `Enviado via Webhook (HTTP ${resp.status})`
           : `Webhook retornou HTTP ${resp.status}`;
+        if (waSentOk) {
+          console.log(
+            `[${formatBrasiliaTimestamp()}] [Mirror] Enviada via Webhook para "${groupName}" | msg=${opts.sourceMessageId}`,
+          );
+        } else {
+          console.error(
+            `[${formatBrasiliaTimestamp()}] [Mirror] Falha no Webhook WhatsApp para "${groupName}" | msg=${opts.sourceMessageId} | ${waDetail}`,
+          );
+        }
       } catch (err) {
         waDetail = err instanceof Error ? err.message : 'Erro ao enviar via Webhook';
         console.error(
-          `[${formatBrasiliaTimestamp()}] [Mirror Queue] Erro no Webhook WhatsApp (msg=${opts.sourceMessageId}): ${waDetail}`,
+          `[${formatBrasiliaTimestamp()}] [Mirror] Erro no Webhook WhatsApp (msg=${opts.sourceMessageId}): ${waDetail}`,
         );
       }
+    } else {
+      console.warn(
+        `[${formatBrasiliaTimestamp()}] [Mirror] Não enviada ao WhatsApp: destino não vinculado ou WhatsApp desconectado (groupJid="${groupJid || 'vazio'}") | msg=${opts.sourceMessageId}`,
+      );
     }
 
     let telegramSent = Boolean(opts.skipTelegram);
@@ -2415,6 +2602,9 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         ...whatsappQueueStatus,
         pendingCount: whatsappGroupQueue.length,
       };
+      console.log(
+        `[${formatBrasiliaTimestamp()}] [Mirror] Enfileirada para envio ao destino "${targetGroupName}" (${String(getState().botConfig.whatsappGroupJid || '').trim() || 'sem JID'}) | origem="${opts.sourceGroupName}" (${opts.sourceGroupJid}) | msg=${effectiveSourceMsgId} | links=${opts.convertedLinks.length} | imagem=${isolatedImageBuffer ? 'sim' : 'não'} | fila=${whatsappGroupQueue.length}`,
+      );
       broadcastWhatsappQueueStatus();
       void runWhatsappGroupQueueWorker();
     }
@@ -2556,14 +2746,27 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
 
   async function processIncomingMirrorSource(opts: IncomingMirrorJob): Promise<void> {
     const rawIncomingText = String(opts.text || '').trim();
-    if (!rawIncomingText) return;
+    if (!rawIncomingText) {
+      console.log(
+        `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: sem texto ou sem URL | origem="${opts.sourceName}" (${opts.sourceJid}) | msg=${opts.messageId}`,
+      );
+      return;
+    }
     if (opts.onlyWithConvertedAffiliateLink && !/https?:\/\//i.test(rawIncomingText)) {
+      console.log(
+        `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: sem texto ou sem URL (nenhum link http/https encontrado) | origem="${opts.sourceName}" (${opts.sourceJid}) | msg=${opts.messageId}`,
+      );
       return;
     }
 
     // Split multi-offer digest messages into isolated single-offer blocks before processing
     const {blocks: offerBlocks, wasSplit} = splitMultiOfferPromoMessage(rawIncomingText);
-    if (offerBlocks.length === 0) return;
+    if (offerBlocks.length === 0) {
+      console.log(
+        `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: sem texto ou sem URL (nenhum bloco de oferta extraído) | origem="${opts.sourceName}" | msg=${opts.messageId}`,
+      );
+      return;
+    }
 
     // Download the incoming WhatsApp media immediately (strictly in-memory Buffer bound to opts.messageId)
     // ONLY when the message represents a single offer — if the source message bundled multiple offers,
@@ -2617,6 +2820,9 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       const isolatedOfferId = wasSplit ? `${opts.messageId}#offer-${blockIdx + 1}` : opts.messageId;
 
       if (opts.onlyWithConvertedAffiliateLink && !/https?:\/\//i.test(isolatedBlockText)) {
+        console.log(
+          `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: sem texto ou sem URL | origem="${opts.sourceName}" | msg=${isolatedOfferId}`,
+        );
         continue;
       }
 
@@ -2633,19 +2839,40 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         );
       } catch (convErr) {
         console.warn(
-          `[${formatBrasiliaTimestamp()}] [Mirror] Timeout/erro ao converter links de ${isolatedOfferId} — pulando oferta: ${convErr instanceof Error ? convErr.message : String(convErr)}`,
+          `[${formatBrasiliaTimestamp()}] [Mirror] erro na conversão de link/tag | origem="${opts.sourceName}" | msg=${isolatedOfferId} | erro=${convErr instanceof Error ? convErr.message : String(convErr)}`,
         );
         continue;
       }
 
       if (opts.onlyWithConvertedAffiliateLink && conversion.convertedLinks.length === 0) {
+        if (conversion.rejectedLinks.length > 0) {
+          for (const rej of conversion.rejectedLinks) {
+            if (rej.kind === 'unsupported_store') {
+              console.log(
+                `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: loja não suportada (domínio=${rej.domain} | url=${rej.url}) | origem="${opts.sourceName}" | msg=${isolatedOfferId}`,
+              );
+            } else if (rej.kind === 'blocked_filter') {
+              console.log(
+                `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: bloqueada por filtro/BuyBox (${rej.reason} | url=${rej.url}) | origem="${opts.sourceName}" | msg=${isolatedOfferId}`,
+              );
+            } else {
+              console.warn(
+                `[${formatBrasiliaTimestamp()}] [Mirror] erro na conversão de link/tag (url=${rej.url} | erro=${rej.reason}) | origem="${opts.sourceName}" | msg=${isolatedOfferId}`,
+              );
+            }
+          }
+        } else {
+          console.log(
+            `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: sem texto ou sem URL de loja suportada (apenas links de convite/descartados) | origem="${opts.sourceName}" | msg=${isolatedOfferId}`,
+          );
+        }
         continue;
       }
 
       const validation = validateSingleOfferMirroredMessage(conversion.convertedMessage);
       if (!validation.valid) {
         console.warn(
-          `[${formatBrasiliaTimestamp()}] [Mirror] Bloco ${isolatedOfferId} descartado na validação: ${validation.reason}`,
+          `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: bloqueada por filtro/BuyBox (${validation.reason}) | origem="${opts.sourceName}" | msg=${isolatedOfferId}`,
         );
         continue;
       }
@@ -2667,7 +2894,7 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
       });
       if (preCheck.posted) {
         console.log(
-          `[DEDUP] Chave=${preCheck.redisKey} | BLOQUEADA (duplicada — filtro pré-fila Espelho) | Oferta="${firstLine.slice(0, 60)}"`,
+          `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: duplicada no Redis (chave=${preCheck.redisKey}) | origem="${opts.sourceName}" | msg=${isolatedOfferId} | oferta="${firstLine.slice(0, 60)}"`,
         );
         continue;
       }
@@ -2783,36 +3010,54 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     msg: IncomingWhatsappGroupMessage,
   ): Promise<void> {
     const state = getState();
-    if (!state.botConfig.enabled || !isWithinBotSchedule(state.botConfig)) {
-      return;
-    }
     const cfg = state.botConfig.whatsappGroupMirror || DEFAULT_WHATSAPP_GROUP_MIRROR_CONFIG;
-    if (!cfg.enabled || !Array.isArray(cfg.sourceGroups) || cfg.sourceGroups.length === 0) {
+    const targetGroupJid = String(state.botConfig.whatsappGroupJid || '').trim();
+
+    // Never mirror messages sent inside our own destination group
+    if (targetGroupJid && (msg.groupJid === targetGroupJid || msg.remoteJidAlt === targetGroupJid)) {
       return;
     }
 
-    const targetGroupJid = String(state.botConfig.whatsappGroupJid || '').trim();
-    if (targetGroupJid && msg.groupJid === targetGroupJid) return;
-
-    let sourceMatch = cfg.sourceGroups.find((g) => g.jid === msg.groupJid);
-    if (!sourceMatch && cfg.sourceGroups.some((g) => isPendingMirrorJid(g.jid))) {
+    const sourceGroups = Array.isArray(cfg.sourceGroups) ? cfg.sourceGroups : [];
+    let sourceMatch = sourceGroups.find(
+      (g) => g.jid === msg.groupJid || (msg.remoteJidAlt && g.jid === msg.remoteJidAlt),
+    );
+    if (!sourceMatch && sourceGroups.some((g) => isPendingMirrorJid(g.jid))) {
       const incomingSubject = getWhatsappGroupSubjectFromCache(msg.groupJid);
       if (incomingSubject) {
-        const pendingIdx = cfg.sourceGroups.findIndex(
-          (g) => isPendingMirrorJid(g.jid) && mirrorNamesMatch(g.subject, incomingSubject),
+        const incomingLoose = normalizeMirrorNameLoose(incomingSubject);
+        const pendingIdx = sourceGroups.findIndex(
+          (g) =>
+            isPendingMirrorJid(g.jid) &&
+            (mirrorNamesMatch(g.subject, incomingSubject) ||
+              (incomingLoose && normalizeMirrorNameLoose(g.subject) === incomingLoose)),
         );
         if (pendingIdx >= 0) {
-          const updatedSourceGroups = cfg.sourceGroups.map((g, idx) =>
+          const updatedSourceGroups = sourceGroups.map((g, idx) =>
             idx === pendingIdx ? {jid: msg.groupJid, subject: incomingSubject.slice(0, 120)} : g,
           );
+          const nextGroupMirror = {
+            ...cfg,
+            sourceGroups: updatedSourceGroups,
+          };
           state.botConfig = {
             ...state.botConfig,
-            whatsappGroupMirror: {
-              ...cfg,
-              sourceGroups: updatedSourceGroups,
-            },
+            whatsappGroupMirror: nextGroupMirror,
           };
           saveState(state);
+          void saveWhatsappMirrorConfigToRedis(
+            {
+              targetGroupJid: state.botConfig.whatsappGroupJid || '',
+              targetGroupName:
+                state.botConfig.whatsappGroupName || DEFAULT_MIRROR_TARGET_GROUP_NAME,
+              whatsappTemplate: state.botConfig.whatsappTemplate,
+              groupMirror: nextGroupMirror,
+              channelMirror:
+                state.botConfig.whatsappChannelMirror || DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG,
+              updatedAt: new Date().toISOString(),
+            },
+            {explicitUserEdit: false},
+          ).catch(() => {});
           broadcast('bot:updated', state.botConfig);
           sourceMatch = updatedSourceGroups[pendingIdx];
           console.log(
@@ -2821,7 +3066,58 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         }
       }
     }
-    if (!sourceMatch) return;
+
+    if (!sourceMatch) {
+      if (!msg.fromMe && msg.upsertType === 'notify') {
+        const linkedCount = sourceGroups.filter((g) => isRealWhatsappGroupJid(g.jid)).length;
+        const knownSubject = getWhatsappGroupSubjectFromCache(msg.groupJid) || 'desconhecido';
+        console.log(
+          `[${formatBrasiliaTimestamp()}] [Mirror] Mensagem de grupo @g.us NÃO vinculado: jid=${msg.groupJid}${msg.remoteJidAlt ? ` (alt=${msg.remoteJidAlt})` : ''} | nome="${knownSubject}" | match=NÃO (vinculados=${linkedCount}/${sourceGroups.length})`,
+        );
+      }
+      return;
+    }
+
+    console.log(
+      `[${formatBrasiliaTimestamp()}] [Mirror] Mensagem recebida de grupo @g.us vinculado: "${sourceMatch.subject}" (${msg.groupJid}) | match=SIM | msg=${msg.messageId} | fromMe=${Boolean(msg.fromMe)} | type=${msg.upsertType || 'notify'} | chars=${(msg.text || '').length}`,
+    );
+
+    if (msg.fromMe) {
+      console.log(
+        `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: fromMe | origem="${sourceMatch.subject}" (${msg.groupJid}) | msg=${msg.messageId}`,
+      );
+      return;
+    }
+    if (msg.upsertType && msg.upsertType !== 'notify') {
+      console.log(
+        `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: evento de histórico (type=${msg.upsertType}) | origem="${sourceMatch.subject}" | msg=${msg.messageId}`,
+      );
+      return;
+    }
+    if (typeof msg.staleAgeSec === 'number' && msg.staleAgeSec > 5 * 60) {
+      console.log(
+        `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: mensagem antiga (${msg.staleAgeSec}s > 300s) | origem="${sourceMatch.subject}" | msg=${msg.messageId}`,
+      );
+      return;
+    }
+    if (!state.botConfig.enabled || !isWithinBotSchedule(state.botConfig)) {
+      console.log(
+        `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: bloqueada por filtro/BuyBox (bot desativado ou fora do horário configurado) | origem="${sourceMatch.subject}" | msg=${msg.messageId}`,
+      );
+      return;
+    }
+    if (!cfg.enabled) {
+      console.log(
+        `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: bloqueada por filtro/BuyBox (espelho de grupos desativado) | origem="${sourceMatch.subject}" | msg=${msg.messageId}`,
+      );
+      return;
+    }
+    if (!msg.text || !msg.text.trim()) {
+      console.log(
+        `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: sem texto ou sem URL | origem="${sourceMatch.subject}" | msg=${msg.messageId}`,
+      );
+      return;
+    }
 
     enqueueMirrorIngressJob({
       sourceType: 'group',
@@ -2842,38 +3138,53 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
     msg: IncomingWhatsappChannelMessage,
   ): Promise<void> {
     const state = getState();
-    if (!state.botConfig.enabled || !isWithinBotSchedule(state.botConfig)) {
-      return;
-    }
     const cfg = state.botConfig.whatsappChannelMirror || DEFAULT_WHATSAPP_CHANNEL_MIRROR_CONFIG;
-    if (!cfg.enabled || !Array.isArray(cfg.sourceChannels) || cfg.sourceChannels.length === 0) {
-      return;
-    }
+    const sourceChannels = Array.isArray(cfg.sourceChannels) ? cfg.sourceChannels : [];
 
-    let sourceMatch = cfg.sourceChannels.find((ch) => ch.jid === msg.channelJid);
+    let sourceMatch = sourceChannels.find(
+      (ch) => ch.jid === msg.channelJid || (msg.remoteJidAlt && ch.jid === msg.remoteJidAlt),
+    );
     if (
       !sourceMatch &&
       msg.channelName &&
       msg.channelName !== msg.channelJid &&
-      cfg.sourceChannels.some((ch) => isPendingMirrorJid(ch.jid))
+      sourceChannels.some((ch) => isPendingMirrorJid(ch.jid))
     ) {
-      const pendingIdx = cfg.sourceChannels.findIndex(
-        (ch) => isPendingMirrorJid(ch.jid) && mirrorNamesMatch(ch.name, msg.channelName),
+      const incomingLoose = normalizeMirrorNameLoose(msg.channelName);
+      const pendingIdx = sourceChannels.findIndex(
+        (ch) =>
+          isPendingMirrorJid(ch.jid) &&
+          (mirrorNamesMatch(ch.name, msg.channelName) ||
+            (incomingLoose && normalizeMirrorNameLoose(ch.name) === incomingLoose)),
       );
       if (pendingIdx >= 0) {
-        const updatedSourceChannels = cfg.sourceChannels.map((ch, idx) =>
+        const updatedSourceChannels = sourceChannels.map((ch, idx) =>
           idx === pendingIdx
             ? {...ch, jid: msg.channelJid, name: msg.channelName!.slice(0, 120)}
             : ch,
         );
+        const nextChannelMirror = {
+          ...cfg,
+          sourceChannels: updatedSourceChannels,
+        };
         state.botConfig = {
           ...state.botConfig,
-          whatsappChannelMirror: {
-            ...cfg,
-            sourceChannels: updatedSourceChannels,
-          },
+          whatsappChannelMirror: nextChannelMirror,
         };
         saveState(state);
+        void saveWhatsappMirrorConfigToRedis(
+          {
+            targetGroupJid: state.botConfig.whatsappGroupJid || '',
+            targetGroupName:
+              state.botConfig.whatsappGroupName || DEFAULT_MIRROR_TARGET_GROUP_NAME,
+            whatsappTemplate: state.botConfig.whatsappTemplate,
+            groupMirror:
+              state.botConfig.whatsappGroupMirror || DEFAULT_WHATSAPP_GROUP_MIRROR_CONFIG,
+            channelMirror: nextChannelMirror,
+            updatedAt: new Date().toISOString(),
+          },
+          {explicitUserEdit: false},
+        ).catch(() => {});
         broadcast('bot:updated', state.botConfig);
         sourceMatch = updatedSourceChannels[pendingIdx];
         console.log(
@@ -2881,7 +3192,43 @@ export function createWhatsappDispatchEngine(deps: WhatsappDispatchEngineDeps) {
         );
       }
     }
-    if (!sourceMatch) return;
+
+    if (!sourceMatch) {
+      const linkedCount = sourceChannels.filter((ch) => isRealWhatsappChannelJid(ch.jid)).length;
+      console.log(
+        `[${formatBrasiliaTimestamp()}] [Mirror] Post de canal @newsletter NÃO vinculado: jid=${msg.channelJid}${msg.remoteJidAlt ? ` (alt=${msg.remoteJidAlt})` : ''} | nome="${msg.channelName || 'desconhecido'}" | match=NÃO (vinculados=${linkedCount}/${sourceChannels.length})`,
+      );
+      return;
+    }
+
+    console.log(
+      `[${formatBrasiliaTimestamp()}] [Mirror] Post recebido de canal @newsletter vinculado: "${sourceMatch.name}" (${msg.channelJid}) | match=SIM | msg=${msg.messageId} | type=${msg.upsertType || 'poll/notify'} | chars=${(msg.text || '').length}`,
+    );
+
+    if (typeof msg.staleAgeSec === 'number' && msg.staleAgeSec > 5 * 60) {
+      console.log(
+        `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: mensagem antiga (${msg.staleAgeSec}s > 300s) | origem="${sourceMatch.name}" | msg=${msg.messageId}`,
+      );
+      return;
+    }
+    if (!state.botConfig.enabled || !isWithinBotSchedule(state.botConfig)) {
+      console.log(
+        `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: bloqueada por filtro/BuyBox (bot desativado ou fora do horário configurado) | origem="${sourceMatch.name}" | msg=${msg.messageId}`,
+      );
+      return;
+    }
+    if (!cfg.enabled) {
+      console.log(
+        `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: bloqueada por filtro/BuyBox (espelho de canais desativado) | origem="${sourceMatch.name}" | msg=${msg.messageId}`,
+      );
+      return;
+    }
+    if (!msg.text || !msg.text.trim()) {
+      console.log(
+        `[${formatBrasiliaTimestamp()}] [Mirror] ignorada: sem texto ou sem URL | origem="${sourceMatch.name}" | msg=${msg.messageId}`,
+      );
+      return;
+    }
 
     enqueueMirrorIngressJob({
       sourceType: 'channel',

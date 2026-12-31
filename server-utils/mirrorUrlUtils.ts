@@ -1058,7 +1058,7 @@ export async function unwrapPromoShortlinkUrl(rawUrl: string, hintTitle?: string
         let amazonEmbeddedProduct: string | null = null;
         if (!mlEmbeddedProduct && (host.includes('amazon.') || host === 'amzn.to' || host === 'a.co')) {
           const amzMatch = html.match(
-            /https?:\/\/(?:www\.)?amazon\.com(?:\.br)?\/[^"'\s<>\\]*\/(?:dp|gp\/product)\/[A-Z0-9]{10}/i,
+            /https?:\/\/(?:www\.|m\.)?amazon\.com(?:\.br)?\/(?:[^"'\s<>\\]*\/)?(?:dp|gp\/product)\/[A-Z0-9]{10}/i,
           );
           if (amzMatch?.[0]) amazonEmbeddedProduct = amzMatch[0];
         }

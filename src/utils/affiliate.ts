@@ -95,6 +95,120 @@ function isAlreadyOfficialMlAffiliateUrl(parsed: URL): boolean {
   return false;
 }
 
+const AMAZON_SHORT_HOSTS = new Set(['amzn.to', 'a.co', 'amzn.eu', 'amzn.asia']);
+
+const AMAZON_TRACKING_PARAM_RE =
+  /^(tag|ascsubtag|asc_contentid|asc_campaign|asc_refurl|asc_source|linkCode|linkId|camp|creative|creativeASIN|ref|ref_|pf_rd_.*|pd_rd_.*|spLa|dib|dib_tag|qid|sr|sprefix|crid|social_share|starsLeft|skipTwisterOG|utm_.*|fbclid|gclid)$/i;
+
+export function isAmazonShortUrl(inputUrl: string): boolean {
+  const trimmed = String(inputUrl || '').trim();
+  if (!trimmed) return false;
+  const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(normalized);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    return AMAZON_SHORT_HOSTS.has(host);
+  } catch {
+    return false;
+  }
+}
+
+export function extractCleanAmazonTag(rawTag: string): string {
+  let cleanTag = String(rawTag || '').trim();
+  if (!cleanTag) return '';
+
+  if (/^https?:\/\//i.test(cleanTag)) {
+    try {
+      const tagUrl = new URL(cleanTag);
+      cleanTag =
+        tagUrl.searchParams.get('tag') ||
+        tagUrl.searchParams.get('ascsubtag') ||
+        '';
+    } catch {
+      return '';
+    }
+  } else if (cleanTag.includes('=')) {
+    const cleanedParams = new URLSearchParams(cleanTag.replace(/^[?&]+/, ''));
+    cleanTag = cleanedParams.get('tag') || '';
+  }
+
+  return cleanTag.replace(/^[?&]+/, '').trim();
+}
+
+/**
+ * Normalizes and converts any Amazon BR (amazon.com.br) URL using the native URL API:
+ * - Removes any pre-existing `tag` (case-insensitive) and affiliate/tracking parameters
+ *   (`linkCode`, `ref`, `ascsubtag`, `camp`, `creative`, `creativeASIN`, `pf_rd_*`, etc.).
+ * - When a 10-char ASIN is found in `/dp/ASIN` or `/gp/product/ASIN` (etc.), builds the
+ *   clean canonical URL `https://www.amazon.com.br/dp/{ASIN}`.
+ * - Sets the configured `tag` via `url.searchParams.set('tag', cleanTag)` so `?tag=` is never duplicated.
+ * - Never appends `?tag=` onto an unexpanded shortlink (`amzn.to` / `a.co`); expand redirects first.
+ */
+export function convertAmazonAffiliateUrl(rawUrl: string, rawAffiliateTag: string): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+
+  const normalizedInput = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(normalizedInput);
+  } catch {
+    return trimmed;
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const bareHost = host.replace(/^www\./, '');
+
+  // Never corrupt unexpanded shortlinks (amzn.to / a.co) with query params; caller expands redirects first
+  if (AMAZON_SHORT_HOSTS.has(bareHost)) {
+    parsed.protocol = 'https:';
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString();
+  }
+
+  const cleanTag = extractCleanAmazonTag(rawAffiliateTag);
+  const isAmazonBr = bareHost === 'amazon.com.br' || bareHost.endsWith('.amazon.com.br');
+  const canonicalHost = isAmazonBr ? 'www.amazon.com.br' : parsed.hostname;
+
+  const asinMatch = parsed.pathname.match(
+    /\/(?:dp|gp\/product|gp\/aw\/d|gp\/offer-listing|product|exec\/obidos\/ASIN|d)\/([A-Z0-9]{10})(?:[/?#]|$)/i,
+  );
+  const creativeAsin =
+    !asinMatch && /\/(?:dp|gp)\//i.test(parsed.pathname)
+      ? (parsed.searchParams.get('creativeASIN') || '').trim()
+      : '';
+  const detectedAsin =
+    asinMatch?.[1] || (/^[A-Z0-9]{10}$/i.test(creativeAsin) ? creativeAsin : '');
+
+  let cleanUrl: URL;
+  if (detectedAsin) {
+    cleanUrl = new URL(`https://${canonicalHost}/dp/${detectedAsin.toUpperCase()}`);
+  } else {
+    cleanUrl = new URL(parsed.toString());
+    cleanUrl.protocol = 'https:';
+    cleanUrl.hostname = canonicalHost;
+    cleanUrl.pathname = cleanUrl.pathname.replace(/\/ref=[^/?#]+/gi, '') || '/';
+    cleanUrl.hash = '';
+
+    const keysToDelete: string[] = [];
+    cleanUrl.searchParams.forEach((_value, key) => {
+      if (AMAZON_TRACKING_PARAM_RE.test(key)) {
+        keysToDelete.push(key);
+      }
+    });
+    for (const key of keysToDelete) {
+      cleanUrl.searchParams.delete(key);
+    }
+  }
+
+  if (cleanTag) {
+    cleanUrl.searchParams.set('tag', cleanTag);
+  }
+
+  return cleanUrl.toString();
+}
+
 /**
  * Generates an affiliate-tagged URL for a given raw product URL and store configuration.
  * Ensures every link dispatched via WhatsApp, Push, Social Share, or direct clicks
@@ -108,9 +222,17 @@ export function buildAffiliateUrl(rawUrl: string, store?: StoreConfig | null): s
 
   const tag = store.affiliateTag.trim();
   const param = (store.affiliateParam || 'ref').trim();
+  const trimmedRaw = rawUrl.trim();
+  const normalizedForParse = /^https?:\/\//i.test(trimmedRaw)
+    ? trimmedRaw
+    : /^(?:www\.|m\.|smile\.)?(?:amazon\.com(?:\.br)?|amzn\.to|a\.co|amzn\.eu|amzn\.asia)(?:[/?#]|$)/i.test(
+          trimmedRaw,
+        )
+      ? `https://${trimmedRaw}`
+      : trimmedRaw;
 
   try {
-    const parsed = new URL(rawUrl);
+    const parsed = new URL(normalizedForParse);
     const host = parsed.hostname.toLowerCase();
 
     // Preserve official Mercado Livre affiliate links (meli.la, /sec/, or /social/...&ref=...) untouched
@@ -120,60 +242,11 @@ export function buildAffiliateUrl(rawUrl: string, store?: StoreConfig | null): s
 
     const isAmazon =
       store.id === 'amazon' ||
-      host.includes('amazon.');
+      host.includes('amazon.') ||
+      AMAZON_SHORT_HOSTS.has(host.replace(/^www\./, ''));
 
     if (isAmazon) {
-      // Canonicalize direct Amazon ASIN URLs cleanly to /dp/ASIN
-      const asinMatch = parsed.pathname.match(
-        /\/(?:dp|gp\/product|gp\/aw\/d|product|exec\/obidos\/ASIN)\/([A-Z0-9]{10})(?:[\/?#]|$)/i,
-      );
-      if (asinMatch?.[1]) {
-        parsed.pathname = `/dp/${asinMatch[1].toUpperCase()}`;
-        parsed.search = '';
-        parsed.hash = '';
-      } else {
-        // Strip /ref=... from pathname on non-ASIN Amazon pages
-        parsed.pathname = parsed.pathname.replace(/\/ref=[^/?#]+/gi, '');
-        // Strip any third-party Amazon affiliate/comparator parameters before injecting our own tag
-        const keysToDelete: string[] = [];
-        parsed.searchParams.forEach((_v, key) => {
-          if (
-            /^(tag|ascsubtag|asc_contentid|asc_campaign|asc_refurl|linkCode|linkId|camp|creative|creativeASIN|ref|ref_|pf_rd_.*|pd_rd_.*|spLa|dib|dib_tag|qid|sr|sprefix|crid|social_share|starsLeft|skipTwisterOG|utm_.*|fbclid|gclid)$/i.test(
-              key,
-            )
-          ) {
-            keysToDelete.push(key);
-          }
-        });
-        for (const key of keysToDelete) {
-          parsed.searchParams.delete(key);
-        }
-      }
-
-      let cleanAmazonTag = tag;
-      if (/^https?:\/\//i.test(cleanAmazonTag)) {
-        try {
-          const tagUrl = new URL(cleanAmazonTag);
-          cleanAmazonTag =
-            tagUrl.searchParams.get('tag') ||
-            tagUrl.searchParams.get('ascsubtag') ||
-            cleanAmazonTag;
-        } catch {
-          // Keep original value if URL parsing fails
-        }
-      } else if (cleanAmazonTag.includes('=')) {
-        const cleanedParams = new URLSearchParams(cleanAmazonTag.replace(/^\?/, ''));
-        cleanAmazonTag =
-          cleanedParams.get('tag') ||
-          cleanedParams.get(param) ||
-          cleanAmazonTag;
-      }
-
-      cleanAmazonTag = cleanAmazonTag.trim();
-      if (cleanAmazonTag && !/^https?:\/\//i.test(cleanAmazonTag)) {
-        parsed.searchParams.set(param || 'tag', cleanAmazonTag);
-      }
-      return parsed.toString();
+      return convertAmazonAffiliateUrl(parsed.toString(), tag);
     }
 
     if (store.affiliateMode === 'template' && store.affiliateTemplate.trim()) {
